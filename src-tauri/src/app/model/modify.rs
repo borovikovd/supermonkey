@@ -41,6 +41,11 @@ impl LabelDelta {
     }
 
     #[must_use]
+    pub fn into_parts(self) -> (Vec<LabelId>, Vec<LabelId>) {
+        (self.add, self.remove)
+    }
+
+    #[must_use]
     pub fn adds_unread_only(&self) -> bool {
         self.remove.is_empty()
             && !self.add.is_empty()

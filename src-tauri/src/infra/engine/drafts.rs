@@ -683,14 +683,6 @@ pub(crate) enum CarriedSource {
 }
 
 #[must_use]
-pub(crate) fn has_carried_sources_needing_download(draft: &DraftRecord) -> bool {
-    draft
-        .attachments
-        .iter()
-        .any(|a| a.path.is_none() && (a.source.is_some() || a.gmail_att_id.is_some()))
-}
-
-#[must_use]
 pub(crate) fn carried_sources_needing_download(
     attachments: Vec<DraftAttachmentItem>,
 ) -> Vec<(String, CarriedSource, String)> {

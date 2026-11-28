@@ -1,29 +1,21 @@
-use std::collections::HashMap;
-
-use crate::app::contract::{
-    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
-    SubKey, Submitted,
-};
-use crate::app::model::query::Query;
+use crate::app::contract::{Action, DraftSave, RejectReason, Rejection, Submitted};
+use crate::app::effects::AppError;
 use crate::app::model::{
-    AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, MessageFacts, Millis,
-    OpKind, OutboxId, PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread,
-    ThreadChange, ThreadModify, UndoEntryId, plan_modify,
-};
-use crate::infra::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
-
-use super::drafts::{
-    CreateDraftArgs, apply_update_fields, build_new_draft, draft_is_untouched,
-    has_carried_sources_needing_download, validate_sendable,
-};
-use super::events::Effect;
-use super::writer_state::{
-    CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef,
-    TrashSentOpPayload, WriterState,
+    AccountId, ActionNo, DraftId, GmailMessageId, Millis, OpKind, OutboxId, SystemLabel,
+    UndoEntryId,
 };
 use crate::app::usecases::outbox::{
     OutboxCommand, OutboxEvent, OutboxSnapshot, step as step_outbox,
 };
+use crate::app::usecases::{accounts, splits, triage, workspace};
+use crate::infra::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
+
+use super::drafts::{
+    CreateDraftArgs, apply_update_fields, build_new_draft, draft_is_untouched, validate_sendable,
+};
+use super::events::Effect;
+use super::interpreter::{EngineView, execute_effects};
+use super::writer_state::{DraftOpPayloadRef, SubOp, TrashSentOpPayload, WriterState};
 
 pub(crate) const SEND_DELAY_MS: i64 = 10_000;
 
@@ -38,13 +30,6 @@ impl ActionReject {
         Self {
             message: msg.into(),
             reason: RejectReason::Other,
-        }
-    }
-
-    fn split_rule(split: SplitId, msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            reason: RejectReason::SplitRule { split },
         }
     }
 }
@@ -63,6 +48,18 @@ impl From<StoreError> for StepErr {
 impl From<ActionReject> for StepErr {
     fn from(value: ActionReject) -> Self {
         Self::Reject(value)
+    }
+}
+
+impl From<AppError<StoreError>> for StepErr {
+    fn from(value: AppError<StoreError>) -> Self {
+        match value {
+            AppError::Refusal(refusal) => Self::Reject(ActionReject {
+                message: refusal.message,
+                reason: refusal.reason,
+            }),
+            AppError::Store(err) => Self::Store(err),
+        }
     }
 }
 
@@ -122,49 +119,43 @@ fn apply_one(
     n: ActionNo,
     action: Action,
 ) -> Result<(), StepErr> {
-    match action {
-        Action::Reset => apply_reset(tx, state),
-        Action::Subscribe { sub, key } => apply_subscribe(tx, state, sub, key),
-        Action::Unsubscribe { sub } => {
-            state.stage_sub(SubOp::Unsubscribe(sub.clone()));
-            state.emit(Effect::Unsubscribe(sub));
-            Ok(())
-        }
-        Action::Modify(m) => apply_modify(tx, state, n, m),
-        Action::Undo { account, entry } => apply_undo(tx, state, account, entry),
+    let effects = match action {
+        Action::Reset => return apply_reset(tx, state),
+        Action::Subscribe { sub, key } => workspace::subscribe(&EngineView(tx.read()), sub, key)?,
+        Action::Unsubscribe { sub } => workspace::unsubscribe(sub),
+        Action::Modify(m) => triage::modify(&EngineView(tx.read()), n, m)?,
+        Action::Undo { account, entry } => return apply_undo(tx, state, account, entry),
         Action::CreateLabel {
             account,
             id,
             name,
             apply,
-        } => apply_create_label(tx, state, n, account, &id, &name, apply),
-        Action::SaveDraft { draft, save } => apply_save_draft(tx, state, draft, save),
-        Action::CloseComposer { draft } => apply_close_composer(tx, state, draft),
-        Action::SendDraft { draft } => apply_send_draft(tx, state, n, draft),
-        Action::DiscardDraft { draft } => apply_discard_draft(tx, state, draft),
-        Action::CloseToast { outbox } => apply_close_toast(tx, state, outbox),
-        Action::AckNotice { notice } => {
-            tx.delete_notice(notice)?;
-            Ok(())
-        }
-        Action::SetSetting(setting) => apply_setting(tx, state, setting),
+        } => triage::create_label(&EngineView(tx.read()), n, account, id, &name, apply)?,
+        Action::SaveDraft { draft, save } => return apply_save_draft(tx, state, draft, save),
+        Action::CloseComposer { draft } => return apply_close_composer(tx, state, draft),
+        Action::SendDraft { draft } => return apply_send_draft(tx, state, n, draft),
+        Action::DiscardDraft { draft } => return apply_discard_draft(tx, state, draft),
+        Action::CloseToast { outbox } => return apply_close_toast(tx, state, outbox),
+        Action::AckNotice { notice } => workspace::ack_notice(notice),
+        Action::SetSetting(setting) => accounts::set_setting(&EngineView(tx.read()), setting)?,
         Action::Pin {
             account,
             kind,
             value,
             split,
-        } => apply_pin(tx, state, n, account, kind, &value, split),
+        } => splits::pin(&EngineView(tx.read()), n, account, kind, &value, split)?,
         Action::SaveSplits {
             account,
             splits,
             deleted,
-        } => apply_save_splits(tx, account, splits, &deleted),
-        Action::RemoveAccount { account } => apply_remove_account(tx, state, account),
-        Action::MoreResults { sub } => {
-            state.emit(Effect::MoreResults { sub });
-            Ok(())
+        } => splits::save_splits(&EngineView(tx.read()), account, splits, deleted)?,
+        Action::RemoveAccount { account } => {
+            accounts::remove_account(&EngineView(tx.read()), account)?
         }
-    }
+        Action::MoreResults { sub } => workspace::more_results(sub),
+    };
+    execute_effects(tx, state, effects)?;
+    Ok(())
 }
 
 fn require_account(
@@ -196,218 +187,6 @@ fn apply_reset(tx: &mut WriteTx<'_>, state: &mut WriterState) -> Result<(), Step
     Ok(())
 }
 
-fn apply_subscribe(
-    tx: &WriteTx<'_>,
-    state: &mut WriterState,
-    sub: SubId,
-    key: SubKey,
-) -> Result<(), StepErr> {
-    match &key {
-        SubKey::Conversation { thread, .. } => {
-            if let Some(row) = tx.read().thread_row(*thread)? {
-                state.emit(Effect::OpenConversation {
-                    account: row.account,
-                    thread: *thread,
-                });
-            }
-        }
-        SubKey::List { account, view } if view.has_gmail_listing() => {
-            state.emit(Effect::SubscribeList {
-                sub: sub.clone(),
-                account: *account,
-                key: key.clone(),
-            });
-        }
-        SubKey::Search { account, .. } => {
-            state.emit(Effect::SubscribeList {
-                sub: sub.clone(),
-                account: *account,
-                key: key.clone(),
-            });
-        }
-        SubKey::Composer { draft } => {
-            if let Some(rec) = tx.read().draft(draft)? {
-                if rec.lifecycle.waits_for.is_some()
-                    && let Some(thread) = rec.thread
-                {
-                    state.emit(Effect::OpenConversation {
-                        account: rec.account,
-                        thread,
-                    });
-                }
-                if has_carried_sources_needing_download(&rec) {
-                    state.emit(Effect::EnsureDraftAttachments {
-                        account: rec.account,
-                        draft: rec.id,
-                    });
-                }
-            }
-        }
-        SubKey::App | SubKey::Account { .. } | SubKey::List { .. } => {}
-    }
-    state.stage_sub(SubOp::Subscribe(sub, key));
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "modify plans per-thread label and snooze deltas, queues ops, and records undo atomically"
-)]
-fn apply_modify(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    n: ActionNo,
-    m: ModifyAction,
-) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), m.account)?;
-    let delta = LabelDelta::new(m.add, m.remove).map_err(|e| ActionReject::other(e.to_string()))?;
-    let snooze_edit = m.snooze.map(|s| match s {
-        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
-        SnoozeChange::Clear => SnoozeEdit::Clear,
-    });
-    let mut changes = Vec::new();
-    let mut any_op = false;
-
-    for tid in m.threads {
-        let Some(row) = tx.read().thread_row(tid)? else {
-            continue;
-        };
-        if row.account != m.account {
-            continue;
-        }
-        let msgs = tx.read().thread_messages(tid)?;
-        let thread = Thread::new(msgs.into_iter().map(into_message_facts).collect());
-        let change = plan_modify(
-            ThreadModify {
-                thread_id: tid,
-                thread: &thread,
-                kind: m.kind,
-                snooze_before: row.snooze_until,
-                snooze_edit,
-            },
-            &delta,
-        );
-        if change.is_noop() {
-            continue;
-        }
-
-        let by_id: HashMap<_, _> = thread.messages().iter().map(|msg| (msg.id, msg)).collect();
-        let mut changed_ids: Vec<&GmailMessageId> = Vec::with_capacity(change.messages.len());
-        for mc in &change.messages {
-            if let Some(msg) = by_id.get(&mc.message) {
-                let labels = mc.apply(&msg.labels);
-                tx.set_message_labels(msg.id, &labels)?;
-                changed_ids.push(&msg.gmail_id);
-            }
-        }
-        if change.snooze_after != change.snooze_before {
-            tx.set_thread_snooze(tid, change.snooze_after)?;
-        }
-        tx.derive_thread(tid)?;
-
-        let gmail_msg_ids: Vec<&GmailMessageId> = if changed_ids.is_empty() {
-            Vec::new()
-        } else if delta.adds_unread_only() {
-            changed_ids
-        } else {
-            let includes_trashed = delta.remove().iter().any(|l| {
-                l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id()
-            });
-            let scope_ids: Vec<&GmailMessageId> = thread
-                .messages()
-                .iter()
-                .filter(|msg| !msg.is_draft && (includes_trashed || msg.is_live()))
-                .map(|msg| &msg.gmail_id)
-                .collect();
-            if scope_ids.is_empty() {
-                changed_ids
-            } else {
-                scope_ids
-            }
-        };
-
-        if !gmail_msg_ids.is_empty() {
-            let payload = ModifyOpPayloadRef {
-                thread: tid,
-                gmail_msg_ids: &gmail_msg_ids,
-                add: delta.add(),
-                remove: delta.remove(),
-                revert: ThreadChangeRef {
-                    thread: change.thread,
-                    messages: &change.messages,
-                    snooze_before: change.snooze_before,
-                    snooze_after: change.snooze_after,
-                },
-            };
-            tx.queue_op(&NewOp {
-                account: m.account,
-                action: Some(n),
-                kind: OpKind::Modify,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &payload,
-            })?;
-            any_op = true;
-        }
-        if m.undoable {
-            changes.push(change);
-        }
-    }
-
-    if m.undoable && !changes.is_empty() {
-        tx.record_undo(
-            UndoEntryId(n.0),
-            m.account,
-            None,
-            &UndoAction::Mail { threads: changes },
-        )?;
-    }
-    if any_op {
-        state.emit(Effect::KickOps(m.account));
-    }
-    state.emit(Effect::KickSnooze);
-    state.emit(Effect::RefreshBadge);
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "create label command unpacks action fields with writer transaction and state"
-)]
-fn apply_create_label(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    n: ActionNo,
-    account: AccountId,
-    id: &LabelId,
-    name: &str,
-    apply: Option<ModifyAction>,
-) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), account)?;
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(ActionReject::other("Label name cannot be empty").into());
-    }
-    tx.create_local_label(account, id, trimmed)?;
-    state.freshness.bump_labels(account);
-    tx.queue_op(&NewOp {
-        account,
-        action: Some(n),
-        kind: OpKind::CreateLabel,
-        draft_id: None,
-        gmail_draft_id: None,
-        payload: &CreateLabelOpPayloadRef {
-            local_id: id,
-            name: trimmed,
-        },
-    })?;
-    state.emit(Effect::KickOps(account));
-    if let Some(modify) = apply {
-        apply_modify(tx, state, n, modify)?;
-    }
-    Ok(())
-}
-
 fn apply_undo(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
@@ -420,111 +199,23 @@ fn apply_undo(
     };
     tx.delete_undo(account, entry)?;
     match rec.action {
-        UndoAction::Mail { threads } => undo_modify(tx, state, account, threads),
+        UndoAction::Mail { threads } => {
+            let effects = triage::undo_modify(&EngineView(tx.read()), account, threads)?;
+            execute_effects(tx, state, effects)?;
+            Ok(())
+        }
         UndoAction::Pin {
             pin_kind,
             value,
             previous,
         } => {
-            let still_there = match previous {
-                Some(split) => tx
-                    .read()
-                    .splits(account)?
-                    .iter()
-                    .any(|s| s.id == split)
-                    .then_some(split),
-                None => None,
-            };
-            if let Some(split) = still_there {
-                tx.set_pin(account, pin_kind, &value, split)?;
-            } else {
-                tx.remove_pin(account, pin_kind, &value)?;
-            }
+            let effects =
+                splits::undo_pin(&EngineView(tx.read()), account, pin_kind, value, previous)?;
+            execute_effects(tx, state, effects)?;
             Ok(())
         }
         UndoAction::Send { outbox } => undo_send(tx, state, account, outbox),
     }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "undo modify reverts label changes grouped by delta and restores prior snooze timestamps"
-)]
-fn undo_modify(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    account: AccountId,
-    changes: Vec<ThreadChange>,
-) -> Result<(), StepErr> {
-    let mut any_op = false;
-    for change in changes {
-        let Some(row) = tx.read().thread_row(change.thread)? else {
-            continue;
-        };
-        if row.account != account {
-            continue;
-        }
-        let prev_before_undo = row.snooze_until;
-        let snooze_now = change.snooze_undone(prev_before_undo);
-        let tid = change.thread;
-        let msgs = tx.read().thread_messages(tid)?;
-        let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id, m)).collect();
-        let mut revert_msgs = Vec::with_capacity(change.messages.len());
-
-        for mc in change.messages {
-            let Some(msg) = by_id.get(&mc.message) else {
-                continue;
-            };
-            let Some(mut rev_mc) = mc.reverted(&msg.labels) else {
-                continue;
-            };
-            let labels = rev_mc.apply(&msg.labels);
-            tx.set_message_labels(msg.id, &labels)?;
-            rev_mc.added.sort_by(|a, b| a.0.cmp(&b.0));
-            rev_mc.removed.sort_by(|a, b| a.0.cmp(&b.0));
-            revert_msgs.push(rev_mc);
-        }
-        tx.set_thread_snooze(tid, snooze_now)?;
-        tx.derive_thread(tid)?;
-
-        let mut by_delta: HashMap<(&[LabelId], &[LabelId]), Vec<&GmailMessageId>> = HashMap::new();
-        for rev_mc in &revert_msgs {
-            by_delta
-                .entry((rev_mc.added.as_slice(), rev_mc.removed.as_slice()))
-                .or_default()
-                .push(&rev_mc.gmail_id);
-        }
-
-        for ((add, remove), gmail_msg_ids) in by_delta {
-            let payload = ModifyOpPayloadRef {
-                thread: tid,
-                gmail_msg_ids: &gmail_msg_ids,
-                add,
-                remove,
-                revert: ThreadChangeRef {
-                    thread: tid,
-                    messages: &revert_msgs,
-                    snooze_before: prev_before_undo,
-                    snooze_after: snooze_now,
-                },
-            };
-            tx.queue_op(&NewOp {
-                account,
-                action: None,
-                kind: OpKind::Modify,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &payload,
-            })?;
-            any_op = true;
-        }
-    }
-    if any_op {
-        state.emit(Effect::KickOps(account));
-    }
-    state.emit(Effect::KickSnooze);
-    state.emit(Effect::RefreshBadge);
-    Ok(())
 }
 
 fn undo_send(
@@ -657,7 +348,7 @@ pub(crate) fn schedule_draft_upsert(
     state: &mut WriterState,
     draft: crate::infra::store::DraftRecord,
 ) -> Result<(), StoreError> {
-    let needs_download = has_carried_sources_needing_download(&draft);
+    let needs_download = draft.needs_carried_download();
     tx.delete_draft_upserts(draft.account, &draft.id)?;
     tx.queue_op(&NewOp {
         account: draft.account,
@@ -835,119 +526,6 @@ fn apply_close_toast(
     Ok(())
 }
 
-fn apply_setting(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    setting: Setting,
-) -> Result<(), StepErr> {
-    match setting {
-        Setting::RemoteImages { on } => {
-            tx.set_setting(None, crate::app::model::SettingKey::RemoteImages, on)?;
-        }
-        Setting::Muted { account, on } => {
-            let _acct = require_account(tx.read(), account)?;
-            tx.set_setting(Some(account), crate::app::model::SettingKey::Muted, on)?;
-            state.emit(Effect::RefreshBadge);
-        }
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pin command unpacks action fields with writer transaction and state"
-)]
-fn apply_pin(
-    tx: &mut WriteTx<'_>,
-    _state: &mut WriterState,
-    n: ActionNo,
-    account: AccountId,
-    kind: PinKind,
-    value: &str,
-    split: SplitId,
-) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), account)?;
-    let trimmed = value.trim();
-    let normalized = match kind {
-        PinKind::Sender | PinKind::Domain => trimmed.to_ascii_lowercase(),
-        PinKind::Label => trimmed.to_owned(),
-    };
-    let prev = tx.set_pin(account, kind, &normalized, split)?;
-    tx.record_undo(
-        UndoEntryId(n.0),
-        account,
-        None,
-        &UndoAction::Pin {
-            pin_kind: kind,
-            value: normalized,
-            previous: prev,
-        },
-    )?;
-    Ok(())
-}
-
-fn apply_save_splits(
-    tx: &mut WriteTx<'_>,
-    account: AccountId,
-    splits: Vec<SplitInfo>,
-    deleted: &[SplitId],
-) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), account)?;
-    let mut converted = Vec::with_capacity(splits.len());
-    for (idx, s) in splits.into_iter().enumerate() {
-        if s.kind == crate::app::model::SplitKind::Custom
-            && !s.query.trim().is_empty()
-            && let Err(err) = Query::parse_rule(&s.query)
-        {
-            return Err(ActionReject::split_rule(s.id, err.to_string()).into());
-        }
-        converted.push(Split {
-            id: s.id,
-            name: s.name,
-            kind: s.kind,
-            position: i32::try_from(idx).unwrap_or(i32::MAX),
-            query: s.query,
-            enabled: s.enabled,
-            hide_when_empty: s.hide_when_empty,
-        });
-    }
-    tx.save_splits(account, &converted, deleted)?;
-    Ok(())
-}
-
-fn apply_remove_account(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    account: AccountId,
-) -> Result<(), StepErr> {
-    let Some(acct) = tx.read().account(account)? else {
-        return Ok(());
-    };
-    let drafts = tx.read().drafts_for_account(account)?;
-    let outbox_rows = tx.read().outbox_for_account(account)?;
-    for d in drafts {
-        state.stage_sub(SubOp::DropComposer(d.id.clone()));
-        state.emit(Effect::RemoveDraftFiles(d.id));
-    }
-    for o in outbox_rows {
-        state.emit(Effect::RemoveDraftFiles(o.item.draft));
-    }
-    let files = tx.read().attachment_files(account)?;
-    if !files.is_empty() {
-        state.emit(Effect::RemoveAttachmentFiles(files));
-    }
-    state.stage_sub(SubOp::StopSearching(account));
-    state.freshness.clear_account(account);
-    tx.remove_account(account)?;
-    state.emit(Effect::RemoveAccount {
-        account,
-        email: acct.email,
-    });
-    state.emit(Effect::RefreshBadge);
-    state.emit(Effect::KickSnooze);
-    Ok(())
-}
-
 fn keep_cancelled_send_as_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
@@ -1018,27 +596,4 @@ pub(crate) fn apply_outbox_snapshot(
     item.delayed = snap.delayed;
     item.gmail_draft_id = snap.gmail_draft_id;
     item.sent_message_id = snap.sent_message_id;
-}
-
-#[must_use]
-fn into_message_facts(rec: crate::infra::store::MessageRecord) -> MessageFacts {
-    MessageFacts {
-        id: rec.id,
-        gmail_id: rec.gmail_id,
-        date: rec.date,
-        from: rec.from,
-        to: rec.to,
-        cc: rec.cc,
-        bcc: rec.bcc,
-        reply_to: rec.reply_to,
-        subject: rec.subject,
-        snippet: rec.snippet,
-        message_id_hdr: rec.message_id_hdr,
-        in_reply_to: rec.in_reply_to,
-        references: rec.references,
-        is_list: rec.is_list,
-        is_draft: rec.is_draft,
-        has_attachments: rec.has_attachments,
-        labels: rec.labels,
-    }
 }

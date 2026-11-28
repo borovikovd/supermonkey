@@ -2,24 +2,16 @@ use std::collections::HashSet;
 
 use parking_lot::Mutex;
 
-use crate::app::model::{AccountId, Millis, SettingKey, ThreadId};
+use crate::app::model::{AccountId, NewMailAlert, SettingKey, ThreadId};
+use crate::app::usecases::notify::{NotifyEffect, NotifyEvent, NotifyModel, update};
 use crate::infra::store::{ReadPool, StoreError};
 
-use super::events::NewMailAlert;
+use super::Platform;
 use super::runtime::Clock;
-use super::{Notification, Platform};
-
-const NOTIFICATION_CLICK_WINDOW_MS: i64 = 30_000;
-
-#[derive(Debug)]
-struct NotifyState {
-    focused: bool,
-    last_alert: Option<(Millis, AccountId, Option<ThreadId>)>,
-}
 
 #[derive(Debug)]
 pub(crate) struct NotificationTracker {
-    state: Mutex<NotifyState>,
+    model: Mutex<NotifyModel>,
 }
 
 impl Default for NotificationTracker {
@@ -32,11 +24,15 @@ impl NotificationTracker {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            state: Mutex::new(NotifyState {
-                focused: true,
-                last_alert: None,
-            }),
+            model: Mutex::new(NotifyModel::new()),
         }
+    }
+
+    fn step(&self, event: NotifyEvent<'_>) -> Vec<NotifyEffect> {
+        let mut model = self.model.lock();
+        let (next, effects) = update(*model, event);
+        *model = next;
+        effects
     }
 
     #[expect(
@@ -53,57 +49,25 @@ impl NotificationTracker {
         clock: &Clock,
         platform: &dyn Platform,
     ) {
-        if muted || items.is_empty() {
-            return;
-        }
-        let focused = self.state.lock().focused;
-        let visible: Vec<NewMailAlert> = items
-            .into_iter()
-            .filter(|i| !(focused && open_threads.contains(&i.thread_id)))
-            .collect();
-        if visible.is_empty() {
-            return;
-        }
-        if visible.len() > 3 {
-            let body = format!("New mail in {email}");
-            platform.notify(Notification {
-                account: email,
-                thread: None,
-                title: format!("{} new messages", visible.len()),
-                body,
-            });
-            self.record_alert_if_unfocused(clock.now(), account, None);
-            return;
-        }
-        let mut last_tid = None;
-        let last_idx = visible.len() - 1;
-        let mut email = Some(email);
-        for (idx, item) in visible.into_iter().enumerate() {
-            let acct_email = if idx == last_idx {
-                email.take().unwrap_or_default()
-            } else {
-                email.clone().unwrap_or_default()
-            };
-            let body = if item.snippet.is_empty() {
-                format!("{} — {acct_email}", item.subject)
-            } else {
-                format!("{} — {} ({acct_email})", item.subject, item.snippet)
-            };
-            platform.notify(Notification {
-                account: acct_email,
-                thread: Some(item.thread_id),
-                title: item.sender,
-                body,
-            });
-            last_tid = Some(item.thread_id);
-        }
-        self.record_alert_if_unfocused(clock.now(), account, last_tid);
-    }
-
-    fn record_alert_if_unfocused(&self, at: Millis, account: AccountId, thread: Option<ThreadId>) {
-        let mut st = self.state.lock();
-        if !st.focused {
-            st.last_alert = Some((at, account, thread));
+        let effects = self.step(NotifyEvent::NewMail {
+            account,
+            email,
+            items,
+            open_threads,
+            muted,
+        });
+        for effect in effects {
+            match effect {
+                NotifyEffect::Show(notification) => platform.notify(notification),
+                NotifyEffect::AlertShown { account, thread } => {
+                    drop(self.step(NotifyEvent::AlertShown {
+                        account,
+                        thread,
+                        now: clock.now(),
+                    }));
+                }
+                NotifyEffect::OpenTarget { .. } => {}
+            }
         }
     }
 
@@ -112,21 +76,15 @@ impl NotificationTracker {
         focused: bool,
         clock: &Clock,
     ) -> Option<(AccountId, Option<ThreadId>)> {
-        let entry = {
-            let mut st = self.state.lock();
-            let was_focused = std::mem::replace(&mut st.focused, focused);
-            if focused && !was_focused {
-                st.last_alert.take()
-            } else {
-                None
-            }
-        };
-        if let Some((at, account, thread)) = entry
-            && clock.now().0.saturating_sub(at.0) <= NOTIFICATION_CLICK_WINDOW_MS
-        {
-            return Some((account, thread));
-        }
-        None
+        self.step(NotifyEvent::FocusChanged {
+            focused,
+            now: clock.now(),
+        })
+        .into_iter()
+        .find_map(|effect| match effect {
+            NotifyEffect::OpenTarget { account, thread } => Some((account, thread)),
+            NotifyEffect::Show(_) | NotifyEffect::AlertShown { .. } => None,
+        })
     }
 }
 
@@ -151,6 +109,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::app::model::{Millis, Notification};
     use crate::infra::engine::CoreError;
 
     struct FocusOnNotify {

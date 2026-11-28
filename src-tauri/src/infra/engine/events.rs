@@ -1,18 +1,11 @@
 use tokio::sync::mpsc;
 
 use crate::app::contract::SubKey;
-use crate::app::model::{AccountId, DraftId, GmailDraftId, GmailThreadId, SubId, ThreadId};
+use crate::app::model::{AccountId, DraftId, GmailDraftId, SubId, ThreadId};
 
 use super::runtime::{Activity, Busy};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NewMailAlert {
-    pub(crate) thread_id: ThreadId,
-    pub(crate) gmail_thread_id: GmailThreadId,
-    pub(crate) sender: String,
-    pub(crate) subject: String,
-    pub(crate) snippet: String,
-}
+pub(crate) use crate::app::model::NewMailAlert;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Effect {

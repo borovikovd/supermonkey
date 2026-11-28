@@ -221,13 +221,15 @@ Assume every `.await` lets the world change.
     - `app/` (pure: no I/O crates, never mentions `infra`):
       `model/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
       `contract/` (wire types generated into `src/bindings`),
-      `usecases/` (pure state machines: outbox).
+      `effects.rs` (the read port `MailView` and the `Effect` vocabulary),
+      `usecases/` (pure rules and state machines: host lifecycle, outbox, notifications,
+      triage, snooze, splits, accounts, workspace).
     - `infra/` (runtime and adapters):
       `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
       `gmail/` (client, quota scheduler, OAuth, token file),
       `store/` (schema, queries, search, contacts, writer actor, read pool),
-      `engine/` (core, writer state, actions, subscriptions, drafts, listings,
-      snooze, network, notifications, unwanted, attachments, sync workers),
+      `engine/` (core, writer state, effect interpreter, actions, subscriptions, drafts,
+      listings, snooze, network, notifications, unwanted, attachments, sync workers),
       `host/` (`Session`, `Host`, optional `web` bridge),
       `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
       `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture).

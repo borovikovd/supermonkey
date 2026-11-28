@@ -1,9 +1,14 @@
 pub(crate) mod actions;
+#[cfg(test)]
+mod actions_old;
 pub(crate) mod attachments;
 mod commands;
+#[cfg(test)]
+mod differential;
 mod dispatch;
 pub(crate) mod drafts;
 pub(crate) mod events;
+pub(crate) mod interpreter;
 pub(crate) mod listings;
 pub(crate) mod network;
 pub(crate) mod notify;
@@ -56,13 +61,7 @@ pub(crate) fn log_err<T, E: std::fmt::Display>(what: &'static str, res: Result<T
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notification {
-    pub account: String,
-    pub thread: Option<ThreadId>,
-    pub title: String,
-    pub body: String,
-}
+pub use crate::app::model::Notification;
 
 pub trait Platform: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), CoreError>;
@@ -274,52 +273,7 @@ impl Core {
             "sweep untouched local drafts at launch",
             self.writer
                 .call(StorePriority::Sync, move |tx, state| {
-                    let accounts = tx.read().accounts()?;
-                    for acct in accounts {
-                        let list = tx.read().drafts_for_account(acct.id)?;
-                        for mut d in list {
-                            if d.in_outbox || d.lifecycle.is_kept() {
-                                continue;
-                            }
-                            if drafts::draft_is_untouched(&d) {
-                                tx.delete_draft(&d.id)?;
-                                if let Some(remote_id) = d.lifecycle.gmail_draft_id {
-                                    let payload = writer_state::DraftOpPayloadRef {
-                                        draft_id: &d.id,
-                                        gmail_draft_id: Some(&remote_id),
-                                    };
-                                    tx.queue_op(&crate::infra::store::NewOp {
-                                        account: acct.id,
-                                        action: None,
-                                        kind: crate::app::model::OpKind::DraftDelete,
-                                        draft_id: Some(&d.id),
-                                        gmail_draft_id: Some(&remote_id),
-                                        payload: &payload,
-                                    })?;
-                                    state.emit(Effect::KickOps(acct.id));
-                                }
-                                state.emit(Effect::RemoveDraftFiles(d.id));
-                            } else {
-                                d.lifecycle.keep();
-                                tx.put_draft(&d.as_write())?;
-                            }
-                        }
-                    }
-                    for mut ob in tx.read().outbox_all()? {
-                        if ob.item.state == crate::app::model::OutboxState::Sent {
-                            tx.delete_undo_for_outbox(ob.item.account, ob.item.id)?;
-                            tx.delete_outbox(ob.item.id)?;
-                            tx.delete_draft(&ob.item.draft)?;
-                            state.emit(Effect::RemoveDraftFiles(ob.item.draft));
-                        } else if ob.item.state == crate::app::model::OutboxState::Waiting
-                            && ob.item.send_after < now
-                            && !ob.item.delayed
-                        {
-                            ob.item.delayed = true;
-                            tx.update_outbox(&ob.item)?;
-                        }
-                    }
-                    Ok::<_, StoreError>(())
+                    sweep_crashed(tx, state, now)
                 })
                 .await,
         );
@@ -599,4 +553,57 @@ async fn dispatch_new_mail_notification(
         &core.clock,
         core.platform.as_ref(),
     );
+}
+
+pub(crate) fn sweep_crashed(
+    tx: &mut crate::infra::store::WriteTx<'_>,
+    state: &mut WriterState,
+    now: crate::app::model::Millis,
+) -> Result<(), StoreError> {
+    let accounts = tx.read().accounts()?;
+    for acct in accounts {
+        let list = tx.read().drafts_for_account(acct.id)?;
+        for mut d in list {
+            if d.in_outbox || d.lifecycle.is_kept() {
+                continue;
+            }
+            if drafts::draft_is_untouched(&d) {
+                tx.delete_draft(&d.id)?;
+                if let Some(remote_id) = d.lifecycle.gmail_draft_id {
+                    let payload = writer_state::DraftOpPayloadRef {
+                        draft_id: &d.id,
+                        gmail_draft_id: Some(&remote_id),
+                    };
+                    tx.queue_op(&crate::infra::store::NewOp {
+                        account: acct.id,
+                        action: None,
+                        kind: crate::app::model::OpKind::DraftDelete,
+                        draft_id: Some(&d.id),
+                        gmail_draft_id: Some(&remote_id),
+                        payload: &payload,
+                    })?;
+                    state.emit(Effect::KickOps(acct.id));
+                }
+                state.emit(Effect::RemoveDraftFiles(d.id));
+            } else {
+                d.lifecycle.keep();
+                tx.put_draft(&d.as_write())?;
+            }
+        }
+    }
+    for mut ob in tx.read().outbox_all()? {
+        if ob.item.state == crate::app::model::OutboxState::Sent {
+            tx.delete_undo_for_outbox(ob.item.account, ob.item.id)?;
+            tx.delete_outbox(ob.item.id)?;
+            tx.delete_draft(&ob.item.draft)?;
+            state.emit(Effect::RemoveDraftFiles(ob.item.draft));
+        } else if ob.item.state == crate::app::model::OutboxState::Waiting
+            && ob.item.send_after < now
+            && !ob.item.delayed
+        {
+            ob.item.delayed = true;
+            tx.update_outbox(&ob.item)?;
+        }
+    }
+    Ok(())
 }

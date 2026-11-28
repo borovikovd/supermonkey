@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Addr, DraftKind, DraftWait, GmailDraftId, GmailMessageId, GmailThreadId, MessageId, Thread,
-    is_forward_subject,
+    AccountId, Addr, AttachmentId, DraftId, DraftKind, DraftWait, GmailAttachmentId, GmailDraftId,
+    GmailMessageId, GmailThreadId, MessageId, Millis, Rev, Thread, ThreadId, is_forward_subject,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,10 +294,73 @@ fn find_by_header(thread: &Thread, message_id: &str) -> Option<MessageId> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftAttachmentItem {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub source: Option<AttachmentId>,
+    #[serde(default)]
+    pub gmail_att_id: Option<GmailAttachmentId>,
+    #[serde(default)]
+    pub added: Option<Rev>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRecord {
+    pub id: DraftId,
+    pub account: AccountId,
+    pub kind: DraftKind,
+    pub reply_all: bool,
+    pub thread: Option<ThreadId>,
+    pub target: Option<MessageId>,
+    pub started_on_latest: bool,
+    pub from: Option<Addr>,
+    pub to: Vec<Addr>,
+    pub cc: Vec<Addr>,
+    pub bcc: Vec<Addr>,
+    pub subject: String,
+    pub body_html: String,
+    pub snippet: String,
+    pub quote_html: Option<String>,
+    pub attachments: Vec<DraftAttachmentItem>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub updated_at: Millis,
+    pub lifecycle: DraftLifecycle,
+    pub rev: Rev,
+    pub in_outbox: bool,
+}
+
+impl DraftRecord {
+    #[must_use]
+    pub fn content_ref(&self) -> DraftContentRef<'_> {
+        DraftContentRef {
+            from: self.from.as_ref(),
+            to: &self.to,
+            cc: &self.cc,
+            bcc: &self.bcc,
+            subject: &self.subject,
+            body_html: &self.body_html,
+        }
+    }
+
+    #[must_use]
+    pub fn needs_carried_download(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|a| a.path.is_none() && (a.source.is_some() || a.gmail_att_id.is_some()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::model::{LabelSet, MessageFacts, Millis, SystemLabel};
+    use crate::app::model::{LabelSet, MessageFacts, SystemLabel};
 
     fn defaults() -> DraftDefaults {
         DraftDefaults {

@@ -25,11 +25,10 @@ pub use mail::{
     AttachmentRecord, ConversationView, MessageBodyRecord, MessageBodyWrite, MessageRecord,
     NewAttachment, NewMessage, ThreadRow, ThreadSyncState,
 };
-pub use queues::{
-    DraftAttachmentItem, DraftRecord, DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxItem,
-    OutboxRecord, UndoAction, UndoRecord,
-};
+pub use queues::{DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxRecord, UndoRecord};
 pub use sql::Db;
+
+pub use crate::app::model::{DraftAttachmentItem, DraftRecord, OutboxItem, UndoAction};
 
 pub const SCHEMA_VERSION: i32 = 8;
 pub const SEARCH_LIMIT: usize = 500;

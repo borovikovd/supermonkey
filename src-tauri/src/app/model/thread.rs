@@ -90,6 +90,11 @@ impl Thread {
     }
 
     #[must_use]
+    pub fn into_messages(self) -> Vec<MessageFacts> {
+        self.0
+    }
+
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
