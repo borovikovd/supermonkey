@@ -1,18 +1,6 @@
 use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mailto {
-    pub to: String,
-    pub subject: String,
-    pub body: String,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ListUnsubscribe {
-    pub one_click: Option<String>,
-    pub mailto: Option<Mailto>,
-    pub url: Option<String>,
-}
+use crate::app::model::{ListUnsubscribe, Mailto};
 
 #[must_use]
 pub fn list_unsubscribe(header: Option<&str>, post_header: Option<&str>) -> ListUnsubscribe {

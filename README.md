@@ -98,9 +98,11 @@ against the real core.
 ### Layout
 
 - `src-tauri/src` — layered Rust backend in two surfaces: `app/` (pure:
-  `model/`, `contract/`, `usecases/`) and `infra/` (`mime/`, `gmail/`, `store/`,
-  `engine/`, `host/`, `shell/`, `testkit/`), plus the `e2e-server` and
-  `perf-fixture` binaries in `bin/`.
+  `model/`, `contract/`, `effects.rs`, `usecases/`) and `infra/` (`mime/`,
+  `gmail/`, `store/`, `engine/`, `host/`, `shell/`, `testkit/`), plus the
+  `e2e-server` and `perf-fixture` binaries in `bin/`. Product rules live in
+  `app/usecases` as pure functions that return effects; `infra/engine` carries
+  the effects out.
 - `src-tauri/crates/sm-fake-gmail` — standalone in-process fake Gmail server.
 - `src` — the React UI: `store/` (mirror and chrome state), `keyboard/`, `ui/`,
   `compose/`, `ipc/`. `src/bindings` is generated from

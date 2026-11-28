@@ -1,17 +1,78 @@
+use crate::app::contract::{DraftFields, RejectReason, Rejection, Submitted};
 use crate::app::effects::{
-    Effect, Effects, MailView, MessageLabels, ModifyThreads, StepOps, ThreadMeta,
+    AppError, DraftStart, Effect, Effects, MailView, MessageLabels, ModifyThreads, StepOps,
+    ThreadMeta,
 };
 use crate::app::model::{
-    AccountId, ActionNo, DraftId, DraftRecord, GmailMessageId, LabelId, Millis, OpKind, OutboxId,
-    OutboxItem, SplitId, Thread, ThreadId, UndoAction, UndoEntryId,
+    AccountId, ActionNo, DraftId, DraftRecord, GmailDraftId, GmailMessageId, Identity, LabelId,
+    Millis, OpKind, OutboxId, OutboxItem, Rev, SplitId, Thread, ThreadId, UndoAction, UndoEntryId,
 };
-use crate::infra::store::{Db, MessageRecord, NewOp, StoreError, WriteTx};
+use crate::app::usecases::{compose, handle_action};
+use crate::infra::store::{
+    AccountRecord, Db, MessageRecord, NewNotice, NewOp, NewOutbox, StoreError, WriteTx,
+};
 
-use super::drafts::is_blank_html;
+use super::drafts::{apply_update_fields, build_new_draft, draft_is_untouched, is_blank_html};
 use super::events;
 use super::writer_state::{
-    CreateLabelOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef, WriterState,
+    CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef,
+    TrashSentOpPayload, WriterState,
 };
+
+pub(crate) fn apply_batch(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    batch: Vec<Submitted>,
+) -> Result<(), StoreError> {
+    let mut last_ack = tx.read().last_action()?;
+    for item in &batch {
+        if item.n > last_ack {
+            state.staged_batch_ns.push(item.n);
+        }
+    }
+
+    for item in batch {
+        if item.n <= last_ack {
+            continue;
+        }
+        last_ack = item.n;
+        match item.action {
+            Err(bad) => {
+                tracing::warn!(n = item.n.0, kind = ?bad.kind, "refused unreadable action");
+                state.staged_rejections.push(Rejection {
+                    n: item.n,
+                    message: "Couldn't do that because of a bug in Supermonkey".to_owned(),
+                    reason: RejectReason::Other,
+                });
+            }
+            Ok(action) => {
+                let mark = state.effects_mark();
+                let now = state.clock.now();
+                let applied = tx.savepoint(|tx| {
+                    let effects = handle_action(&EngineView(tx.read()), item.n, action, now)?;
+                    execute_effects(tx, state, effects)?;
+                    Ok::<(), AppError<StoreError>>(())
+                });
+                match applied {
+                    Ok(()) => {}
+                    Err(AppError::Refusal(refusal)) => {
+                        state.truncate_staged(mark);
+                        state.staged_rejections.push(Rejection {
+                            n: item.n,
+                            message: refusal.message,
+                            reason: refusal.reason,
+                        });
+                    }
+                    Err(AppError::Store(err)) => return Err(err),
+                }
+            }
+        }
+    }
+
+    tx.set_last_action(last_ack)?;
+    state.staged_ack = Some(last_ack);
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EngineView<'c>(pub(crate) Db<'c>);
@@ -29,6 +90,14 @@ impl MailView for EngineView<'_> {
 
     fn account_ids(&self) -> Result<Vec<AccountId>, StoreError> {
         Ok(self.0.accounts()?.into_iter().map(|acct| acct.id).collect())
+    }
+
+    fn identity(&self, account: AccountId) -> Result<Option<Identity>, StoreError> {
+        Ok(self.0.account(account)?.map(AccountRecord::into_identity))
+    }
+
+    fn thread_sender_email(&self, thread: ThreadId) -> Result<Option<String>, StoreError> {
+        Ok(self.0.thread_row(thread)?.map(|row| row.sender_email))
     }
 
     fn thread_meta(&self, thread: ThreadId) -> Result<Option<ThreadMeta>, StoreError> {
@@ -140,6 +209,90 @@ fn execute(
 ) -> Result<(), StoreError> {
     match effect {
         Effect::ModifyThreads(batch) => modify_threads(tx, batch)?,
+        Effect::SetMessageLabels {
+            message,
+            thread,
+            labels,
+        } => {
+            tx.set_message_labels(message, &labels)?;
+            tx.derive_thread(thread)?;
+        }
+        Effect::QueueTrashMessage {
+            account,
+            gmail_msg_id,
+        } => {
+            tx.queue_op(&NewOp {
+                account,
+                action: None,
+                kind: OpKind::TrashMessage,
+                draft_id: None,
+                gmail_draft_id: None,
+                payload: &TrashSentOpPayload { gmail_msg_id },
+            })?;
+        }
+        Effect::CreateDraft(start) => create_draft(tx, state, *start)?,
+        Effect::UpdateDraft {
+            draft,
+            fields,
+            rev,
+            now,
+        } => update_draft(tx, state, *draft, *fields, rev, now)?,
+        Effect::PutDraft(draft) => {
+            tx.put_draft(&draft.as_write())?;
+        }
+        Effect::DiscardDraft {
+            account,
+            draft,
+            gmail_draft_id,
+            keep_upserts,
+            delete_remote,
+        } => {
+            tx.delete_draft(&draft)?;
+            if !keep_upserts {
+                tx.delete_draft_upserts(account, &draft)?;
+            }
+            if delete_remote {
+                queue_draft_op(
+                    tx,
+                    account,
+                    OpKind::DraftDelete,
+                    &draft,
+                    gmail_draft_id.as_ref(),
+                )?;
+            }
+        }
+        Effect::DeleteDraft(draft) => tx.delete_draft(&draft)?,
+        Effect::QueueDraftUpsert {
+            account,
+            draft,
+            gmail_draft_id,
+        } => queue_draft_upsert(tx, account, &draft, gmail_draft_id.as_ref())?,
+        Effect::EnqueueSend {
+            draft,
+            send_after,
+            undo,
+        } => enqueue_send(tx, *draft, send_after, undo)?,
+        Effect::UpdateOutbox(item) => tx.update_outbox(&item)?,
+        Effect::DeleteOutbox(outbox) => tx.delete_outbox(outbox)?,
+        Effect::DeleteUndo { account, entry } => tx.delete_undo(account, entry)?,
+        Effect::DeleteUndoForOutbox { account, outbox } => {
+            tx.delete_undo_for_outbox(account, outbox)?;
+        }
+        Effect::AddNotice {
+            account,
+            kind,
+            message,
+            draft,
+            thread,
+        } => {
+            tx.add_notice(&NewNotice {
+                account,
+                kind,
+                message: &message,
+                draft: draft.as_ref(),
+                thread,
+            })?;
+        }
         Effect::CreateLabel {
             account,
             action,
@@ -326,5 +479,112 @@ fn queue_modify(
             revert: target.revert,
         },
     })?;
+    Ok(())
+}
+
+fn queue_draft_op(
+    tx: &mut WriteTx<'_>,
+    account: AccountId,
+    kind: OpKind,
+    draft: &DraftId,
+    gmail_draft_id: Option<&GmailDraftId>,
+) -> Result<(), StoreError> {
+    tx.queue_op(&NewOp {
+        account,
+        action: None,
+        kind,
+        draft_id: Some(draft),
+        gmail_draft_id,
+        payload: &DraftOpPayloadRef {
+            draft_id: draft,
+            gmail_draft_id,
+        },
+    })?;
+    Ok(())
+}
+
+fn queue_draft_upsert(
+    tx: &mut WriteTx<'_>,
+    account: AccountId,
+    draft: &DraftId,
+    gmail_draft_id: Option<&GmailDraftId>,
+) -> Result<(), StoreError> {
+    tx.delete_draft_upserts(account, draft)?;
+    queue_draft_op(tx, account, OpKind::DraftUpsert, draft, gmail_draft_id)
+}
+
+pub(crate) fn schedule_draft_upsert(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    draft: DraftRecord,
+) -> Result<(), StoreError> {
+    let needs_download = draft.needs_carried_download();
+    queue_draft_upsert(
+        tx,
+        draft.account,
+        &draft.id,
+        draft.lifecycle.gmail_draft_id.as_ref(),
+    )?;
+    if needs_download {
+        state.emit(events::Effect::EnsureDraftAttachments {
+            account: draft.account,
+            draft: draft.id,
+        });
+    }
+    state.emit(events::Effect::KickOps(draft.account));
+    Ok(())
+}
+
+fn create_draft(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    start: DraftStart,
+) -> Result<(), StoreError> {
+    let account = start.account;
+    let new_draft = build_new_draft(tx.read(), start)?;
+    let needs_body = new_draft.lifecycle.waits_for.is_some();
+    let thread = new_draft.thread;
+    tx.put_draft(&new_draft.as_write())?;
+    if needs_body && let Some(thread) = thread {
+        state.emit(events::Effect::OpenConversation { account, thread });
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a draft update carries the record, the edited fields, their revision and the time"
+)]
+fn update_draft(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    mut draft: DraftRecord,
+    fields: DraftFields,
+    rev: Rev,
+    now: Millis,
+) -> Result<(), StoreError> {
+    apply_update_fields(&mut draft, fields, rev, now);
+    tx.put_draft(&draft.as_write())?;
+    let untouched = draft_is_untouched(&draft);
+    execute_effects(tx, state, compose::after_draft_update(&draft, untouched))
+}
+
+fn enqueue_send(
+    tx: &mut WriteTx<'_>,
+    draft: DraftRecord,
+    send_after: Millis,
+    undo: UndoEntryId,
+) -> Result<(), StoreError> {
+    tx.put_draft(&draft.as_write())?;
+    tx.delete_draft_upserts(draft.account, &draft.id)?;
+    let account = draft.account;
+    let outbox = tx.insert_outbox(NewOutbox {
+        account,
+        draft: draft.id,
+        thread: draft.thread,
+        send_after,
+        gmail_draft_id: None,
+    })?;
+    tx.record_undo(undo, account, Some(outbox), &UndoAction::Send { outbox })?;
     Ok(())
 }

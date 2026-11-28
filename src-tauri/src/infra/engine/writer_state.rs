@@ -354,7 +354,7 @@ impl WriterState {
 mod tests {
     use super::*;
     use crate::app::contract::{Action, NumberedAction, SubUpdate, Submitted};
-    use crate::infra::engine::actions::apply_batch;
+    use crate::infra::engine::interpreter::apply_batch;
     use crate::infra::engine::runtime::{Activity, Busy};
     use crate::infra::store::{Priority as StorePriority, StoreError, Writer};
 

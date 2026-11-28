@@ -1,8 +1,8 @@
-use crate::app::contract::{RejectReason, SubKey};
+use crate::app::contract::{DraftFields, RejectReason, SubKey};
 use crate::app::model::{
-    AccountId, ActionNo, DraftId, DraftRecord, GmailDraftId, GmailMessageId, LabelId, LabelSet,
-    MessageId, Millis, NoticeId, OutboxId, OutboxItem, PinKind, SettingKey, Split, SplitId, SubId,
-    Thread, ThreadChange, ThreadId, UndoAction, UndoEntryId,
+    AccountId, ActionNo, DraftId, DraftKind, DraftRecord, GmailDraftId, GmailMessageId, Identity,
+    LabelId, LabelSet, MessageId, Millis, NoticeId, NoticeKind, OutboxId, OutboxItem, PinKind, Rev,
+    SettingKey, Split, SplitId, SubId, Thread, ThreadChange, ThreadId, UndoAction, UndoEntryId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +67,9 @@ pub trait MailView {
     fn account_exists(&self, account: AccountId) -> Result<bool, Self::Error>;
     fn account_email(&self, account: AccountId) -> Result<Option<String>, Self::Error>;
     fn account_ids(&self) -> Result<Vec<AccountId>, Self::Error>;
+    fn identity(&self, account: AccountId) -> Result<Option<Identity>, Self::Error>;
     fn thread_meta(&self, thread: ThreadId) -> Result<Option<ThreadMeta>, Self::Error>;
+    fn thread_sender_email(&self, thread: ThreadId) -> Result<Option<String>, Self::Error>;
     fn thread(&self, thread: ThreadId) -> Result<Thread, Self::Error>;
     fn message_by_gmail(
         &self,
@@ -124,8 +126,72 @@ pub struct ModifyThreads {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftStart {
+    pub id: DraftId,
+    pub account: AccountId,
+    pub kind: DraftKind,
+    pub reply_all: bool,
+    pub thread: Option<ThreadId>,
+    pub target: Option<MessageId>,
+    pub started_on_latest: bool,
+    pub now: Millis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     ModifyThreads(ModifyThreads),
+    SetMessageLabels {
+        message: MessageId,
+        thread: ThreadId,
+        labels: LabelSet,
+    },
+    QueueTrashMessage {
+        account: AccountId,
+        gmail_msg_id: GmailMessageId,
+    },
+    CreateDraft(Box<DraftStart>),
+    UpdateDraft {
+        draft: Box<DraftRecord>,
+        fields: Box<DraftFields>,
+        rev: Rev,
+        now: Millis,
+    },
+    PutDraft(Box<DraftRecord>),
+    DiscardDraft {
+        account: AccountId,
+        draft: DraftId,
+        gmail_draft_id: Option<GmailDraftId>,
+        keep_upserts: bool,
+        delete_remote: bool,
+    },
+    DeleteDraft(DraftId),
+    QueueDraftUpsert {
+        account: AccountId,
+        draft: DraftId,
+        gmail_draft_id: Option<GmailDraftId>,
+    },
+    EnqueueSend {
+        draft: Box<DraftRecord>,
+        send_after: Millis,
+        undo: UndoEntryId,
+    },
+    UpdateOutbox(Box<OutboxItem>),
+    DeleteOutbox(OutboxId),
+    DeleteUndo {
+        account: AccountId,
+        entry: UndoEntryId,
+    },
+    DeleteUndoForOutbox {
+        account: AccountId,
+        outbox: OutboxId,
+    },
+    AddNotice {
+        account: AccountId,
+        kind: NoticeKind,
+        message: String,
+        draft: Option<DraftId>,
+        thread: Option<ThreadId>,
+    },
     CreateLabel {
         account: AccountId,
         action: ActionNo,

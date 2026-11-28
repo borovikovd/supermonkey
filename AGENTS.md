@@ -222,19 +222,28 @@ Assume every `.await` lets the world change.
       `model/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
       `contract/` (wire types generated into `src/bindings`),
       `effects.rs` (the read port `MailView` and the `Effect` vocabulary),
-      `usecases/` (pure rules and state machines: host lifecycle, outbox, notifications,
-      triage, snooze, splits, accounts, workspace).
+      `usecases/` (every product rule: host lifecycle, outbox, notifications, triage,
+      compose, snooze, splits, accounts, workspace, unwanted).
     - `infra/` (runtime and adapters):
       `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
       `gmail/` (client, quota scheduler, OAuth, token file),
       `store/` (schema, queries, search, contacts, writer actor, read pool),
-      `engine/` (core, writer state, effect interpreter, actions, subscriptions, drafts,
+      `engine/` (core, writer state, effect interpreter, subscriptions, drafts,
       listings, snooze, network, notifications, unwanted, attachments, sync workers),
       `host/` (`Session`, `Host`, optional `web` bridge),
       `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
       `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture).
     - `bin/` (`e2e-server`, `perf-fixture`).
   - `src-tauri/crates/sm-fake-gmail`: standalone in-process fake Gmail server.
+- **Review surface:** `src-tauri/src/app/usecases` is where behavior is decided and
+  is meant to be read by a person. A rule takes one of two shapes: a state machine
+  `update(model, event) -> (model, effects)` (host lifecycle, outbox, notifications),
+  or a function that reads through `MailView` and returns `Effects` as data
+  (`handle_action` and the rules behind it). `infra/engine/interpreter.rs` carries the
+  effects out inside the write transaction, one store call or one fixed short sequence
+  per effect, in the listed order. Put a new rule in `usecases` with a unit test on
+  `FakeMail`; add an `Effect` only for a write no existing effect expresses; keep
+  decisions out of the interpreter.
   - `src/`: UI (`store/`, `keyboard/`, `ui/`, `compose/`, `ipc/`); design tokens
     in `src/theme.css`. `src/ui/UntrustedFrame.tsx` is the single path for mail
     HTML (sandbox keeps `allow-scripts` only because WebKit otherwise drops

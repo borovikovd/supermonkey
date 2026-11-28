@@ -14,10 +14,10 @@ use crate::infra::store::{
     ReadPool, StoreError, WriteTx, Writer,
 };
 
-use super::super::actions::schedule_draft_upsert;
 use super::super::attachments::apply_quarantine;
 use super::super::drafts::{complete_waiting_drafts_for_message, sanitize_filename};
 use super::super::events::{Effect, NewMailAlert};
+use super::super::interpreter::schedule_draft_upsert;
 use super::super::runtime::Clock;
 use super::super::writer_state::{ModifyOpPayload, TrashSentOpPayload, WriterState};
 

@@ -1,20 +1,20 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use crate::app::contract::{DraftAttachment, DraftFields};
+use crate::app::contract::DraftFields;
+use crate::app::effects::DraftStart;
 use crate::app::model::{
-    AccountId, AttachmentId, DraftDefaults, DraftId, DraftKind, DraftLifecycle, DraftStage,
-    DraftWait, GmailAttachmentId, Identity, MessageId, Millis, ReplyTarget, Rev, ThreadId,
-    addressing,
+    AttachmentId, DraftDefaults, DraftId, DraftKind, DraftLifecycle, DraftStage, DraftWait,
+    GmailAttachmentId, Identity, MessageId, Millis, ReplyTarget, Rev, ThreadId, addressing,
 };
+use crate::app::usecases::compose::merge_attachments;
 use crate::infra::mime::{
     OutAttachment, Outgoing, QuoteSource, build_mime, data_images_to_cid, forward_quote_html,
-    forward_subject, html_to_text, is_valid_email, reply_quote_html, reply_subject, snippet_text,
-    text_to_html,
+    forward_subject, html_to_text, reply_quote_html, reply_subject, snippet_text, text_to_html,
 };
 use crate::infra::store::{
     Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewDraft, StoreError, WriteTx,
@@ -228,23 +228,11 @@ pub(crate) fn is_blank_html(html: &str) -> bool {
     html_to_text(html).trim().is_empty()
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CreateDraftArgs {
-    pub(crate) id: DraftId,
-    pub(crate) account: AccountId,
-    pub(crate) kind: DraftKind,
-    pub(crate) reply_all: bool,
-    pub(crate) thread: Option<ThreadId>,
-    pub(crate) target: Option<MessageId>,
-    pub(crate) started_on_latest: bool,
-    pub(crate) now: Millis,
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "constructs fresh new, reply, or forward draft with addressing, threading, quote, and carried attachments"
 )]
-pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDraft, StoreError> {
+pub(crate) fn build_new_draft(db: Db<'_>, args: DraftStart) -> Result<NewDraft, StoreError> {
     let acct = db
         .account(args.account)?
         .ok_or(StoreError::NotFound("account"))?;
@@ -521,52 +509,6 @@ pub(crate) fn complete_waiting_drafts_for_message(
     Ok(ready_to_sync)
 }
 
-#[must_use]
-pub(crate) fn merge_attachments(
-    existing: Vec<DraftAttachmentItem>,
-    incoming: Vec<DraftAttachment>,
-    incoming_rev: Rev,
-) -> Vec<DraftAttachmentItem> {
-    let mut slots: Vec<Option<DraftAttachmentItem>> = existing.into_iter().map(Some).collect();
-    let mut index_by_id: HashMap<String, usize> = slots
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.as_ref().map(|a| (a.id.clone(), i)))
-        .collect();
-    let mut out = Vec::with_capacity(incoming.len());
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for item in incoming {
-        if seen.contains(&item.id) {
-            continue;
-        }
-        if let Some(idx) = index_by_id.remove(&item.id)
-            && let Some(prev) = slots[idx].take()
-        {
-            seen.insert(item.id);
-            out.push(prev);
-        } else {
-            seen.insert(item.id.clone());
-            out.push(DraftAttachmentItem {
-                id: item.id,
-                filename: item.filename,
-                mime_type: item.mime_type,
-                size: item.size,
-                path: item.path,
-                source: item.source,
-                gmail_att_id: None,
-                added: None,
-            });
-        }
-    }
-    for prev in slots.into_iter().flatten() {
-        if !seen.contains(&prev.id) && prev.added.is_some_and(|a| a > incoming_rev) {
-            out.push(prev);
-        }
-    }
-    out
-}
-
 pub(crate) fn apply_update_fields(
     draft: &mut DraftRecord,
     fields: DraftFields,
@@ -595,34 +537,6 @@ pub(crate) fn draft_is_untouched(draft: &DraftRecord) -> bool {
         draft.attachments.iter().map(|a| a.id.as_str()),
         is_blank_html(&draft.body_html),
     )
-}
-
-pub(crate) fn validate_sendable(draft: &DraftRecord) -> Result<(), String> {
-    let total = draft.to.len() + draft.cc.len() + draft.bcc.len();
-    if total == 0 {
-        return Err("Add a recipient".to_owned());
-    }
-    let mut bad = Vec::new();
-    for addr in draft.to.iter().chain(&draft.cc).chain(&draft.bcc) {
-        if !is_valid_email(&addr.email) {
-            bad.push(addr.email.as_str());
-        }
-    }
-    if bad.len() == 1 {
-        return Err(format!("Not sent: {} isn't a valid email address", bad[0]));
-    }
-    if bad.len() > 1 {
-        return Err(format!("Fix these addresses: {}", bad.join(", ")));
-    }
-    if let Some(from) = &draft.from
-        && !is_valid_email(&from.email)
-    {
-        return Err(format!(
-            "Not sent: {} isn't a valid email address",
-            from.email
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn build_draft_mime(
@@ -705,83 +619,7 @@ pub(crate) fn carried_sources_needing_download(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::model::Addr;
-
-    #[test]
-    fn merge_attachments_preserves_server_added_after_client_rev() {
-        let existing = vec![
-            DraftAttachmentItem {
-                id: "a1".to_owned(),
-                filename: "old.txt".to_owned(),
-                mime_type: "text/plain".to_owned(),
-                size: 10,
-                path: Some("/tmp/old.txt".to_owned()),
-                source: None,
-                gmail_att_id: None,
-                added: Some(Rev(2)),
-            },
-            DraftAttachmentItem {
-                id: "a2".to_owned(),
-                filename: "late.pdf".to_owned(),
-                mime_type: "application/pdf".to_owned(),
-                size: 20,
-                path: None,
-                source: Some(AttachmentId(5)),
-                gmail_att_id: None,
-                added: Some(Rev(6)),
-            },
-        ];
-        let incoming = vec![DraftAttachment {
-            id: "a3".to_owned(),
-            filename: "user.png".to_owned(),
-            mime_type: "image/png".to_owned(),
-            size: 30,
-            path: Some("/tmp/user.png".to_owned()),
-            source: None,
-        }];
-        let merged = merge_attachments(existing, incoming, Rev(4));
-        let ids: Vec<&str> = merged.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["a3", "a2"]);
-    }
-
-    #[test]
-    fn validate_sendable_reports_exact_recipient_messages() {
-        let mut draft = DraftRecord {
-            id: DraftId("d1".to_owned()),
-            account: AccountId(1),
-            kind: DraftKind::New,
-            reply_all: false,
-            thread: None,
-            target: None,
-            started_on_latest: false,
-            from: None,
-            to: Vec::new(),
-            cc: Vec::new(),
-            bcc: Vec::new(),
-            subject: String::new(),
-            body_html: String::new(),
-            snippet: String::new(),
-            quote_html: None,
-            attachments: Vec::new(),
-            in_reply_to: None,
-            references: Vec::new(),
-            updated_at: Millis(0),
-            lifecycle: DraftLifecycle::kept(),
-            rev: Rev(1),
-            in_outbox: false,
-        };
-        assert_eq!(validate_sendable(&draft).unwrap_err(), "Add a recipient");
-        draft.to = vec![Addr::new("not-an-email")];
-        assert_eq!(
-            validate_sendable(&draft).unwrap_err(),
-            "Not sent: not-an-email isn't a valid email address"
-        );
-        draft.cc = vec![Addr::new("also-bad")];
-        assert_eq!(
-            validate_sendable(&draft).unwrap_err(),
-            "Fix these addresses: not-an-email, also-bad"
-        );
-    }
+    use crate::app::model::{AccountId, Addr};
 
     #[test]
     fn draft_is_untouched_treats_blank_editor_html_as_empty_and_kept_as_touched() {

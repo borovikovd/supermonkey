@@ -16,9 +16,9 @@ pub use parse::{
     WireHeader, WirePart, decode_base64_lenient, decode_encoded_words, parse_address_list,
     parse_message,
 };
-pub use unsubscribe::{ListUnsubscribe, Mailto, list_unsubscribe};
+pub use unsubscribe::list_unsubscribe;
 
-pub use crate::app::model::is_valid_email;
+pub use crate::app::model::{ListUnsubscribe, Mailto, is_valid_email};
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(512));

@@ -10,9 +10,9 @@ use crate::app::model::snooze::snooze_picker;
 use crate::app::model::{AccountId, AttachmentId, DraftId, MessageId, ThreadId};
 use crate::infra::store::{Priority as StorePriority, StoreError};
 
-use super::actions::apply_batch;
 use super::attachments::open_attachment;
 use super::drafts::MAX_ATTACHMENT_BYTES;
+use super::interpreter::apply_batch;
 use super::subs::fetch_rows;
 use super::unwanted::{
     block_sender, list_blocked_senders, sender_threads, unblock_sender, unsubscribe_thread,

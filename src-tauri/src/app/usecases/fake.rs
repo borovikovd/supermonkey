@@ -3,8 +3,8 @@ use std::convert::Infallible;
 
 use crate::app::effects::{MailView, MessageLabels, ThreadMeta};
 use crate::app::model::{
-    AccountId, Addr, DraftId, DraftKind, DraftLifecycle, DraftRecord, GmailMessageId, LabelId,
-    LabelSet, MessageFacts, MessageId, Millis, OutboxId, OutboxItem, Rev, SplitId, Thread,
+    AccountId, Addr, DraftId, DraftKind, DraftLifecycle, DraftRecord, GmailMessageId, Identity,
+    LabelId, LabelSet, MessageFacts, MessageId, Millis, OutboxId, OutboxItem, Rev, SplitId, Thread,
     ThreadId, UndoAction, UndoEntryId,
 };
 
@@ -18,6 +18,7 @@ pub(crate) struct FakeMail {
     pub(crate) drafts: Vec<DraftRecord>,
     pub(crate) outbox: Vec<OutboxItem>,
     pub(crate) files: HashMap<AccountId, Vec<String>>,
+    pub(crate) row_senders: HashMap<ThreadId, String>,
 }
 
 pub(crate) const ANA: AccountId = AccountId(1);
@@ -135,8 +136,20 @@ impl MailView for FakeMail {
         Ok(self.accounts.iter().map(|(id, _)| *id).collect())
     }
 
+    fn identity(&self, account: AccountId) -> Result<Option<Identity>, Infallible> {
+        Ok(self
+            .accounts
+            .iter()
+            .find(|(id, _)| *id == account)
+            .map(|(_, email)| Identity::new(email.clone(), String::new(), Vec::new())))
+    }
+
     fn thread_meta(&self, thread: ThreadId) -> Result<Option<ThreadMeta>, Infallible> {
         Ok(self.threads.get(&thread).map(|(meta, _)| *meta))
+    }
+
+    fn thread_sender_email(&self, thread: ThreadId) -> Result<Option<String>, Infallible> {
+        Ok(self.row_senders.get(&thread).cloned())
     }
 
     fn thread(&self, thread: ThreadId) -> Result<Thread, Infallible> {

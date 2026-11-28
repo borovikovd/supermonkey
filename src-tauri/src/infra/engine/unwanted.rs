@@ -1,31 +1,39 @@
 use crate::app::contract::{BlockResult, BlockedSender, BlockedSenders, Unsubscribed};
-use crate::app::model::{AccountId, Addr, ThreadId, email_domain};
+use crate::app::effects::AppError;
+use crate::app::model::{AccountId, Addr, Identity, ThreadId};
+use crate::app::usecases::unwanted::{
+    BlockOutcome, UnsubscribePlan, UnsubscribeTarget, decide_unsubscribe, map_block_outcome,
+    select_block_pattern, select_sender_email, select_unsubscribe_target,
+};
 use crate::infra::gmail::{HttpClient, Priority as GmailPriority, one_click_unsubscribe};
-use crate::infra::mime::{Mailto, PlainMessage, build_plain, list_unsubscribe};
+use crate::infra::mime::{PlainMessage, build_plain, list_unsubscribe};
 use crate::infra::store::{ReadPool, StoreError};
 
+use super::interpreter::EngineView;
 use super::runtime::Clock;
 use super::sync::{AccountGmail, AccountManager};
 use super::{CoreError, Platform};
 
-async fn send_unsubscribe_mailto(
+fn refused(err: AppError<StoreError>) -> CoreError {
+    match err {
+        AppError::Refusal(refusal) => CoreError::other(refusal.message),
+        AppError::Store(err) => CoreError::other(err.to_string()),
+    }
+}
+
+async fn send_unsubscribe_mail(
     client: &AccountGmail,
-    identity: &crate::app::model::Identity,
-    mailto: Mailto,
+    identity: &Identity,
+    mail: PlainMail<'_>,
     clock: &Clock,
 ) -> Result<(), CoreError> {
     let from = identity.default_from();
-    let to = Addr::new(mailto.to);
-    let subject = if mailto.subject.is_empty() {
-        "Unsubscribe"
-    } else {
-        &mailto.subject
-    };
+    let to = Addr::new(mail.to);
     let raw = build_plain(&PlainMessage {
         from: &from,
         to: &to,
-        subject,
-        body: &mailto.body,
+        subject: mail.subject,
+        body: mail.body,
         date: clock.now(),
     })
     .map_err(|e| CoreError::internal(e.to_string()))?;
@@ -41,43 +49,11 @@ async fn send_unsubscribe_mailto(
     Ok(())
 }
 
-fn newest_from_someone_else(
-    msgs: &[crate::infra::store::MessageRecord],
-    identity: &crate::app::model::Identity,
-) -> Option<usize> {
-    msgs.iter()
-        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email))
-}
-
-fn select_unsubscribe_target(
-    pool: &ReadPool,
-    account: AccountId,
-    thread: ThreadId,
-) -> Result<
-    (
-        crate::app::model::Identity,
-        crate::infra::store::MessageRecord,
-    ),
-    CoreError,
-> {
-    pool.with(|db| {
-        let acct = db
-            .account(account)?
-            .ok_or(StoreError::NotFound("account"))?;
-        let row = db
-            .thread_row(thread)?
-            .ok_or(StoreError::NotFound("thread"))?;
-        if row.account != account {
-            return Err(StoreError::Invalid("thread belongs to another account"));
-        }
-        let mut msgs = db.thread_messages(thread)?;
-        let identity = acct.into_identity();
-        let pos = newest_from_someone_else(&msgs, &identity)
-            .or_else(|| msgs.iter().rposition(|m| !m.is_draft))
-            .ok_or(StoreError::NotFound("message"))?;
-        Ok::<_, StoreError>((identity, msgs.swap_remove(pos)))
-    })
-    .map_err(|e| CoreError::other(e.to_string()))
+#[derive(Clone, Copy)]
+struct PlainMail<'a> {
+    to: &'a str,
+    subject: &'a str,
+    body: &'a str,
 }
 
 #[expect(
@@ -93,13 +69,13 @@ pub(crate) async fn unsubscribe_thread(
     clock: &Clock,
     platform: &dyn Platform,
 ) -> Result<Unsubscribed, CoreError> {
-    let (identity, target_msg) = select_unsubscribe_target(pool, account, thread)?;
-
-    let sender = target_msg
-        .from
-        .name
-        .filter(|n| !n.is_empty())
-        .unwrap_or(target_msg.from.email);
+    let UnsubscribeTarget {
+        identity,
+        sender,
+        gmail_id,
+    } = pool
+        .with(|db| select_unsubscribe_target(&EngineView(db), account, thread))
+        .map_err(refused)?;
     let client = accounts.gmail_session(account, "Sign in again to unsubscribe")?;
     client.ensure_online("Couldn't unsubscribe while offline")?;
 
@@ -108,7 +84,7 @@ pub(crate) async fn unsubscribe_thread(
             client
                 .gmail()
                 .get_message_headers(
-                    &target_msg.gmail_id,
+                    &gmail_id,
                     &["List-Unsubscribe", "List-Unsubscribe-Post"],
                     GmailPriority::P1,
                 )
@@ -117,26 +93,32 @@ pub(crate) async fn unsubscribe_thread(
         .await
         .map_err(|err| CoreError::other(format!("Couldn't unsubscribe: {err}")))?;
 
-    let parsed = list_unsubscribe(
+    let plan = decide_unsubscribe(list_unsubscribe(
         meta.header("List-Unsubscribe"),
         meta.header("List-Unsubscribe-Post"),
-    );
-
-    if let Some(url) = parsed.one_click {
-        one_click_unsubscribe(http, &url)
-            .await
-            .map_err(|e| CoreError::other(format!("Couldn't unsubscribe: {e}")))?;
-        return Ok(Unsubscribed::OneClick { sender });
+    ));
+    match plan {
+        UnsubscribePlan::OneClick { url } => {
+            one_click_unsubscribe(http, &url)
+                .await
+                .map_err(|e| CoreError::other(format!("Couldn't unsubscribe: {e}")))?;
+            Ok(Unsubscribed::OneClick { sender })
+        }
+        UnsubscribePlan::SendMail { to, subject, body } => {
+            let mail = PlainMail {
+                to: &to,
+                subject: &subject,
+                body: &body,
+            };
+            send_unsubscribe_mail(&client, &identity, mail, clock).await?;
+            Ok(Unsubscribed::Emailed { sender })
+        }
+        UnsubscribePlan::OpenPage { url } => {
+            platform.open_url(&url)?;
+            Ok(Unsubscribed::OpenedPage { sender })
+        }
+        UnsubscribePlan::NoLink => Ok(Unsubscribed::NoLink { sender }),
     }
-    if let Some(mailto) = parsed.mailto {
-        send_unsubscribe_mailto(&client, &identity, mailto, clock).await?;
-        return Ok(Unsubscribed::Emailed { sender });
-    }
-    if let Some(url) = parsed.url {
-        platform.open_url(&url)?;
-        return Ok(Unsubscribed::OpenedPage { sender });
-    }
-    Ok(Unsubscribed::NoLink { sender })
 }
 
 pub(crate) fn sender_threads(
@@ -144,25 +126,12 @@ pub(crate) fn sender_threads(
     thread: ThreadId,
     pool: &ReadPool,
 ) -> Result<Vec<ThreadId>, CoreError> {
-    pool.with(|db| {
-        let Some(row) = db.thread_row(thread)? else {
-            return Ok(Vec::new());
-        };
-        if row.account != account {
-            return Ok(Vec::new());
-        }
-        let Some(acct) = db.account(account)? else {
-            return Ok(Vec::new());
-        };
-        let msgs = db.thread_messages(thread)?;
-        let Some(pos) = newest_from_someone_else(&msgs, &acct.into_identity()) else {
-            return Ok(Vec::new());
-        };
-        let Some(sender) = msgs.get(pos) else {
-            return Ok(Vec::new());
-        };
-        db.sender_inbox_threads(account, &sender.from.email)
-    })
+    pool.with(
+        |db| match select_sender_email(&EngineView(db), account, thread)? {
+            Some(email) => db.sender_inbox_threads(account, &email),
+            None => Ok(Vec::new()),
+        },
+    )
     .map_err(|e| CoreError::internal(e.to_string()))
 }
 
@@ -173,37 +142,14 @@ pub(crate) async fn block_sender(
     accounts: &AccountManager,
     pool: &ReadPool,
 ) -> Result<BlockResult, CoreError> {
-    let from_email = pool
-        .with(|db| {
-            let acct = db
-                .account(account)?
-                .ok_or(StoreError::NotFound("account"))?;
-            let row = db
-                .thread_row(thread)?
-                .ok_or(StoreError::NotFound("thread"))?;
-            if row.account != account {
-                return Err(StoreError::Invalid("thread belongs to another account"));
-            }
-            let identity = acct.into_identity();
-            let mut msgs = db.thread_messages(thread)?;
-            let sender = newest_from_someone_else(&msgs, &identity)
-                .map_or(row.sender_email, |pos| msgs.swap_remove(pos).from.email);
-            Ok::<_, StoreError>(sender)
-        })
-        .map_err(|e| CoreError::other(e.to_string()))?;
-
-    let pattern = if domain_wide {
-        let dom = email_domain(&from_email)
-            .ok_or_else(|| CoreError::other("Sender has no domain to block"))?;
-        format!("@{dom}")
-    } else {
-        from_email.trim().to_ascii_lowercase()
-    };
+    let pattern = pool
+        .with(|db| select_block_pattern(&EngineView(db), account, thread, domain_wide))
+        .map_err(refused)?;
 
     let client = accounts.gmail_session(account, "Sign in again to block senders")?;
     client.ensure_online("Couldn't block sender while offline")?;
 
-    match client
+    let outcome = match client
         .check(
             client
                 .gmail()
@@ -212,11 +158,12 @@ pub(crate) async fn block_sender(
         )
         .await
     {
-        Ok(_) => Ok(BlockResult::Blocked { from: pattern }),
-        Err(err) if err.is_duplicate_filter() => Ok(BlockResult::Blocked { from: pattern }),
-        Err(err) if err.is_missing_scope() => Ok(BlockResult::NeedsPermission),
-        Err(err) => Err(CoreError::other(err.to_string())),
-    }
+        Ok(_) => BlockOutcome::Created,
+        Err(err) if err.is_duplicate_filter() => BlockOutcome::Duplicate,
+        Err(err) if err.is_missing_scope() => BlockOutcome::MissingScope,
+        Err(err) => BlockOutcome::Failed(err.to_string()),
+    };
+    map_block_outcome(pattern, outcome).map_err(|refusal| CoreError::other(refusal.message))
 }
 
 pub(crate) async fn list_blocked_senders(

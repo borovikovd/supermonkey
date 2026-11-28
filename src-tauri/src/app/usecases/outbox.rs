@@ -1,17 +1,17 @@
 use crate::app::model::{GmailDraftId, GmailMessageId, GmailThreadId, OutboxState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OutboxSnapshot {
-    pub(crate) state: OutboxState,
-    pub(crate) undo_requested: bool,
-    pub(crate) toast_closed: bool,
-    pub(crate) delayed: bool,
-    pub(crate) gmail_draft_id: Option<GmailDraftId>,
-    pub(crate) sent_message_id: Option<GmailMessageId>,
+pub struct OutboxSnapshot {
+    pub state: OutboxState,
+    pub undo_requested: bool,
+    pub toast_closed: bool,
+    pub delayed: bool,
+    pub gmail_draft_id: Option<GmailDraftId>,
+    pub sent_message_id: Option<GmailMessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OutboxEvent {
+pub enum OutboxEvent {
     Due,
     DeferredOffline,
     UndoRequested,
@@ -33,7 +33,7 @@ pub(crate) enum OutboxEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OutboxCommand {
+pub enum OutboxCommand {
     None,
     Persist,
     CancelToDraft { notice: Option<OutboxNotice> },
@@ -44,13 +44,13 @@ pub(crate) enum OutboxCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OutboxNotice {
+pub enum OutboxNotice {
     Undone,
     Failed(String),
 }
 
 #[must_use]
-pub(crate) fn step(
+pub fn step(
     mut next: OutboxSnapshot,
     event: OutboxEvent,
 ) -> (Option<OutboxSnapshot>, OutboxCommand) {

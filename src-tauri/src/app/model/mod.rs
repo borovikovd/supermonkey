@@ -11,6 +11,7 @@ mod splits;
 mod thread;
 mod types;
 mod undo;
+mod unsubscribe;
 
 pub use alert::{NewMailAlert, Notification};
 pub use draft::{
@@ -42,3 +43,4 @@ pub use types::{
     UnknownKind, View,
 };
 pub use undo::UndoAction;
+pub use unsubscribe::{ListUnsubscribe, Mailto};
