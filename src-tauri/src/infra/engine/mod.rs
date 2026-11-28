@@ -1,6 +1,7 @@
 pub(crate) mod actions;
 pub(crate) mod attachments;
 mod commands;
+mod dispatch;
 pub(crate) mod drafts;
 pub(crate) mod events;
 pub(crate) mod listings;

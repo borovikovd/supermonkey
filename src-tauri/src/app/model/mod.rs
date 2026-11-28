@@ -1,5 +1,6 @@
 pub mod contacts;
 mod draft;
+mod email;
 mod ids;
 mod modify;
 pub mod query;
@@ -12,6 +13,7 @@ pub use draft::{
     DraftAim, DraftContentRef, DraftDefaults, DraftLifecycle, DraftStage, GmailWrite,
     gmail_draft_aim, gmail_draft_kind,
 };
+pub use email::is_valid_email;
 pub use ids::{
     AccountId, ActionNo, AttachmentId, DraftId, FilterId, GmailAttachmentId, GmailDraftId,
     GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId, OpId, OutboxId,

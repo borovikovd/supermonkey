@@ -11,10 +11,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::contract::{AppEvent, Command, CommandError, ErrorKind, LaunchInfo, Reply};
 use crate::app::model::{AccountId, ThreadId};
+use crate::app::usecases::lifecycle::{
+    HostEffect, HostEvent, HostModel, QUIT_DEADLINE_MS, QuitPhase, WINDOW_SHOW_DEADLINE_MS, update,
+};
 use crate::infra::engine::{ChannelSink, Core, CoreError};
 
-const WINDOW_SHOW_DEADLINE: Duration = Duration::from_secs(5);
-const QUIT_DEADLINE: Duration = Duration::from_secs(10);
+const WINDOW_SHOW_DEADLINE: Duration = Duration::from_millis(WINDOW_SHOW_DEADLINE_MS);
+const QUIT_DEADLINE: Duration = Duration::from_millis(QUIT_DEADLINE_MS);
 
 pub trait Host: Send + Sync {
     fn show_window(&self);
@@ -22,26 +25,11 @@ pub trait Host: Send + Sync {
     fn exit(&self);
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum QuitPhase {
-    #[default]
-    Running,
-    Quitting,
-    Exited,
-}
-
-#[derive(Default)]
-struct State {
-    shown: bool,
-    connected: bool,
-    quit: QuitPhase,
-}
-
 struct SessionInner {
     handle: tokio::runtime::Handle,
     core: Arc<Core>,
     host: Box<dyn Host>,
-    state: Mutex<State>,
+    model: Mutex<HostModel>,
     show_cancel: CancellationToken,
     quit_cancel: CancellationToken,
     exited_notify: Notify,
@@ -67,7 +55,7 @@ impl Session {
                 handle,
                 core,
                 host,
-                state: Mutex::new(State::default()),
+                model: Mutex::new(HostModel::default()),
                 show_cancel: CancellationToken::new(),
                 quit_cancel: CancellationToken::new(),
                 exited_notify: Notify::new(),
@@ -84,7 +72,7 @@ impl Session {
                 () = clock.sleep(WINDOW_SHOW_DEADLINE) => {
                     if let Some(inner) = weak.upgrade() {
                         let s = Self { inner };
-                        s.show_window_once();
+                        s.step_spawning(HostEvent::WindowShowDeadline);
                     }
                 }
             }
@@ -108,36 +96,7 @@ impl Session {
     }
 
     pub fn mark_connected_and_show(&self) {
-        let should_show = {
-            let mut st = self.inner.state.lock();
-            st.connected = true;
-            if st.shown {
-                false
-            } else {
-                st.shown = true;
-                true
-            }
-        };
-        if should_show {
-            self.inner.show_cancel.cancel();
-            self.inner.host.show_window();
-        }
-    }
-
-    fn show_window_once(&self) {
-        let should_show = {
-            let mut st = self.inner.state.lock();
-            if st.shown || st.quit == QuitPhase::Exited {
-                false
-            } else {
-                st.shown = true;
-                true
-            }
-        };
-        if should_show {
-            self.inner.show_cancel.cancel();
-            self.inner.host.show_window();
-        }
+        self.step_spawning(HostEvent::Connected);
     }
 
     #[must_use]
@@ -152,46 +111,15 @@ impl Session {
     }
 
     pub fn request_quit(&self) {
-        let connected = {
-            let mut st = self.inner.state.lock();
-            if st.quit != QuitPhase::Running {
-                return;
-            }
-            st.quit = QuitPhase::Quitting;
-            st.connected
-        };
-
-        if !connected {
-            let this = self.clone();
-            self.inner.handle.spawn(async move {
-                this.finish_exit(true).await;
-            });
-            return;
-        }
-
-        self.inner.host.emit(AppEvent::QuitRequested);
-
-        let this = self.clone();
-        self.inner.handle.spawn(async move {
-            tokio::select! {
-                biased;
-                () = this.inner.quit_cancel.cancelled() => {}
-                () = this.inner.core.clock().sleep(QUIT_DEADLINE) => {
-                    this.finish_exit(true).await;
-                }
-            }
-        });
+        self.step_spawning(HostEvent::QuitRequested);
     }
 
     pub fn quit_now(&self) {
-        let this = self.clone();
-        self.inner.handle.spawn(async move {
-            this.finish_exit(true).await;
-        });
+        self.step_spawning(HostEvent::QuitNow);
     }
 
     pub async fn terminate(&self) {
-        self.finish_exit(false).await;
+        self.step_inline(HostEvent::ExternalTerminate).await;
     }
 
     pub async fn wait_exited(&self) {
@@ -199,24 +127,64 @@ impl Session {
             let notified = self.inner.exited_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.state.lock().quit == QuitPhase::Exited {
+            if self.inner.model.lock().quit == QuitPhase::Exited {
                 return;
             }
             notified.await;
         }
     }
 
-    async fn finish_exit(&self, notify_host: bool) {
-        let should_run = {
-            let mut st = self.inner.state.lock();
-            if st.quit == QuitPhase::Exited {
-                false
-            } else {
-                st.quit = QuitPhase::Exited;
-                true
+    fn advance(&self, event: HostEvent) -> Vec<HostEffect> {
+        let mut model = self.inner.model.lock();
+        let (next, effects) = update(*model, event);
+        *model = next;
+        effects
+    }
+
+    fn step(&self, event: HostEvent) -> Option<bool> {
+        let mut exit = None;
+        for effect in self.advance(event) {
+            match effect {
+                HostEffect::CancelShowTimer => self.inner.show_cancel.cancel(),
+                HostEffect::ShowWindow => self.inner.host.show_window(),
+                HostEffect::EmitQuitRequested => self.inner.host.emit(AppEvent::QuitRequested),
+                HostEffect::StartQuitTimer => {
+                    let this = self.clone();
+                    self.inner.handle.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            () = this.inner.quit_cancel.cancelled() => {}
+                            () = this.inner.core.clock().sleep(QUIT_DEADLINE) => {
+                                this.step_inline(HostEvent::QuitDeadline).await;
+                            }
+                        }
+                    });
+                }
+                HostEffect::BeginExit { notify_host } => exit = Some(notify_host),
+                HostEffect::RunExit { .. } => {}
             }
-        };
-        if !should_run {
+        }
+        exit
+    }
+
+    fn step_spawning(&self, event: HostEvent) {
+        if let Some(notify_host) = self.step(event) {
+            let this = self.clone();
+            self.inner.handle.spawn(async move {
+                this.exit(notify_host).await;
+            });
+        }
+    }
+
+    async fn step_inline(&self, event: HostEvent) {
+        if let Some(notify_host) = self.step(event) {
+            self.exit(notify_host).await;
+        }
+    }
+
+    async fn exit(&self, notify_host: bool) {
+        let effects = self.advance(HostEvent::ExitStarted { notify_host });
+        if !effects.contains(&HostEffect::RunExit { notify_host }) {
             return;
         }
         let _busy = self.inner.core.enter_busy();
@@ -229,156 +197,34 @@ impl Session {
         self.inner.exited_notify.notify_waiters();
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "central command dispatcher maps every IPC Command variant to its Core method"
-    )]
     pub async fn dispatch(&self, name: &str, args: Value) -> Result<Reply, CommandError> {
         let cmd = Command::parse(name, args).map_err(|message| CommandError {
             kind: ErrorKind::Other,
             message,
         })?;
-        let core = &self.inner.core;
-        let encoded = match cmd {
-            Command::Connect { reply } => {
-                self.mark_connected_and_show();
-                let info = core.connect().map_err(CoreError::into_command_error)?;
-                reply.send(info)
-            }
-            Command::Submit { actions, reply } => {
-                core.submit(actions)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(())
-            }
-            Command::FetchRows {
-                drafts,
-                keys,
-                reply,
-            } => {
-                let rows = core
-                    .fetch_rows(drafts, keys)
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(rows)
-            }
-            Command::GetBodies { ids, reply } => {
-                let bodies = core
-                    .get_bodies(&ids)
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(bodies)
-            }
-            Command::Autocomplete {
-                account,
-                query,
-                reply,
-            } => {
-                let items = core
-                    .autocomplete(account, &query)
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(items)
-            }
-            Command::AddAccount { reply } => {
-                let id = core
-                    .add_account()
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(id)
-            }
-            Command::SignInAgain { account, reply } => {
-                core.sign_in_again(account)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(())
-            }
-            Command::OpenAttachment { attachment, reply } => {
-                core.open_attachment(attachment)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(())
-            }
-            Command::OpenUrl { url, reply } => {
-                core.open_url(&url).map_err(CoreError::into_command_error)?;
-                reply.send(())
-            }
-            Command::Unsubscribe {
-                account,
-                thread,
-                reply,
-            } => {
-                let res = core
-                    .unsubscribe(account, thread)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(res)
-            }
-            Command::Block {
-                account,
-                thread,
-                domain,
-                reply,
-            } => {
-                let res = core
-                    .block(account, thread, domain)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(res)
-            }
-            Command::BlockedSenders { account, reply } => {
-                let res = core
-                    .blocked_senders(account)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(res)
-            }
-            Command::Unblock { account, id, reply } => {
-                core.unblock(account, &id)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(())
-            }
-            Command::SenderThreads {
-                account,
-                thread,
-                reply,
-            } => {
-                let res = core
-                    .sender_threads(account, thread)
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(res)
-            }
-            Command::AddAttachment {
-                draft,
-                filename,
-                mime_type,
-                data,
-                reply,
-            } => {
-                let res = core
-                    .add_attachment(draft, filename, mime_type, &data)
-                    .await
-                    .map_err(CoreError::into_command_error)?;
-                reply.send(res)
-            }
-            Command::QuitNow { reply } => {
-                self.quit_now();
-                reply.send(())
-            }
-            Command::PerfReport {
-                action,
-                ms,
-                budget,
-                reply,
-            } => {
-                log_perf(&action, ms, budget);
-                reply.send(())
-            }
-            Command::SnoozeOptions { text, reply } => {
-                let choices = core.snooze_options(&text);
-                reply.send(choices)
-            }
-        };
-        encoded.map_err(|err| CoreError::internal(err.to_string()).into_command_error())
+        if let Command::QuitNow { reply } = cmd {
+            self.quit_now();
+            return encode(reply.send(()));
+        }
+        if let Command::PerfReport {
+            action,
+            ms,
+            budget,
+            reply,
+        } = cmd
+        {
+            log_perf(&action, ms, budget);
+            return encode(reply.send(()));
+        }
+        if matches!(cmd, Command::Connect { .. }) {
+            self.mark_connected_and_show();
+        }
+        self.inner.core.dispatch(cmd).await
     }
+}
+
+fn encode(sent: Result<Reply, serde_json::Error>) -> Result<Reply, CommandError> {
+    sent.map_err(|err| CoreError::internal(err.to_string()).into_command_error())
 }
 
 fn log_perf(action: &str, ms: f64, budget: f64) {
