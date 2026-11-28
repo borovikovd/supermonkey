@@ -79,21 +79,50 @@ impl<'a> MatchTarget<'a> {
     }
 }
 
-fn format_addr_lower(addr: &Addr) -> String {
-    match &addr.name {
-        Some(name) if !name.is_empty() => {
-            format!("{} {}", name.to_lowercase(), addr.email.to_lowercase())
+fn push_lower(dst: &mut String, s: &str) {
+    if s.is_ascii() {
+        dst.reserve(s.len());
+        for b in s.bytes() {
+            dst.push(char::from(b.to_ascii_lowercase()));
         }
-        _ => addr.email.to_lowercase(),
+    } else {
+        dst.extend(s.chars().flat_map(char::to_lowercase));
     }
 }
 
+fn push_addr_lower(dst: &mut String, addr: &Addr) {
+    if let Some(name) = &addr.name
+        && !name.is_empty()
+    {
+        push_lower(dst, name);
+        dst.push(' ');
+    }
+    push_lower(dst, &addr.email);
+}
+
+fn format_addr_lower(addr: &Addr) -> String {
+    let cap = addr.email.len() + addr.name.as_ref().map_or(0, |n| n.len() + 1);
+    let mut out = String::with_capacity(cap);
+    push_addr_lower(&mut out, addr);
+    out
+}
+
 fn format_addrs_lower(addrs: &[Addr]) -> String {
-    addrs
+    if addrs.is_empty() {
+        return String::new();
+    }
+    let cap: usize = addrs
         .iter()
-        .map(format_addr_lower)
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(|a| a.email.len() + a.name.as_ref().map_or(0, |n| n.len() + 1) + 1)
+        .sum();
+    let mut out = String::with_capacity(cap);
+    for (i, addr) in addrs.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_addr_lower(&mut out, addr);
+    }
+    out
 }
 
 pub(super) fn scope(expr: &Expr) -> Scope {
@@ -343,13 +372,11 @@ fn match_term(term: &Term, target: &MatchTarget<'_>) -> bool {
         Term::InDrafts => target.message.is_draft,
         Term::InAnywhere => true,
         Term::HasAttachment => target.message.has_attachments,
-        Term::Category(cat) => {
-            let full = format!("CATEGORY_{cat}");
-            target
-                .labels
-                .iter()
-                .any(|l| l.as_str().eq_ignore_ascii_case(&full))
-        }
+        Term::Category(cat) => target.labels.iter().any(|l| {
+            l.as_str().split_at_checked(9).is_some_and(|(head, rest)| {
+                head.eq_ignore_ascii_case("CATEGORY_") && rest.eq_ignore_ascii_case(cat)
+            })
+        }),
         Term::After(ms) => target.message.date >= *ms,
         Term::Before(ms) => target.message.date < *ms,
     }

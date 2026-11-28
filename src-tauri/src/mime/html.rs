@@ -36,17 +36,33 @@ impl CidImages {
         self.by_cid.is_empty()
     }
 
+    fn write_data_uri(&self, cid_ref: &str, dst: &mut String) -> bool {
+        let Some(raw) = cid_ref
+            .strip_prefix("cid:")
+            .or_else(|| cid_ref.strip_prefix("CID:"))
+        else {
+            return false;
+        };
+        let Some(norm) = normalize_cid(raw) else {
+            return false;
+        };
+        let Some((mime, bytes)) = self.by_cid.get(&norm) else {
+            return false;
+        };
+        if !mime.starts_with("image/") {
+            return false;
+        }
+        dst.push_str("data:");
+        dst.push_str(mime);
+        dst.push_str(";base64,");
+        STANDARD.encode_string(bytes, dst);
+        true
+    }
+
     #[must_use]
     pub fn data_uri(&self, cid_ref: &str) -> Option<String> {
-        let raw = cid_ref
-            .strip_prefix("cid:")
-            .or_else(|| cid_ref.strip_prefix("CID:"))?;
-        let norm = normalize_cid(raw)?;
-        let (mime, bytes) = self.by_cid.get(&norm)?;
-        if !mime.starts_with("image/") {
-            return None;
-        }
-        Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+        let mut out = String::new();
+        self.write_data_uri(cid_ref, &mut out).then_some(out)
     }
 }
 
@@ -155,21 +171,28 @@ pub fn sanitize_html(html: &str, cids: &CidImages) -> String {
     }
 }
 
+struct CidAttrReplacer<'a>(&'a CidImages);
+
+impl regex::Replacer for CidAttrReplacer<'_> {
+    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+        let prefix = caps.get(1).map_or("", |m| m.as_str());
+        let cid_val = caps.get(2).map_or("", |m| m.as_str());
+        let suffix = caps.get(3).map_or("", |m| m.as_str());
+        dst.push_str(prefix);
+        if !self.0.write_data_uri(cid_val, dst) {
+            dst.push_str(cid_val);
+        }
+        dst.push_str(suffix);
+    }
+}
+
 fn replace_cid_attrs<'a>(html: &'a str, cids: &CidImages) -> Cow<'a, str> {
     static CID_ATTR: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r#"(?i)(\b(?:src|background)=")(cid:[^"]+)(")"#).ok());
     let Some(re) = CID_ATTR.as_ref() else {
         return Cow::Borrowed(html);
     };
-    re.replace_all(html, |caps: &regex::Captures<'_>| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let cid_val = caps.get(2).map_or("", |m| m.as_str());
-        let suffix = caps.get(3).map_or("", |m| m.as_str());
-        cids.data_uri(cid_val).map_or_else(
-            || format!("{prefix}{cid_val}{suffix}"),
-            |uri| format!("{prefix}{uri}{suffix}"),
-        )
-    })
+    re.replace_all(html, CidAttrReplacer(cids))
 }
 
 fn ammonia_builder() -> ammonia::Builder<'static> {
@@ -238,39 +261,71 @@ fn filter_attribute<'a>(tag: &str, attr: &str, value: &'a str) -> Option<Cow<'a,
 }
 
 fn is_safe_image_data_uri(uri: &str) -> bool {
-    let lower = uri.trim_start().to_ascii_lowercase();
-    lower.starts_with("data:image/png;")
-        || lower.starts_with("data:image/jpeg;")
-        || lower.starts_with("data:image/jpg;")
-        || lower.starts_with("data:image/gif;")
-        || lower.starts_with("data:image/webp;")
+    const PREFIXES: [&str; 5] = [
+        "data:image/png;",
+        "data:image/jpeg;",
+        "data:image/jpg;",
+        "data:image/gif;",
+        "data:image/webp;",
+    ];
+    let trimmed = uri.trim_start();
+    PREFIXES.iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn url_scheme_allowed(url: &str, allow_ftp: bool) -> bool {
+    let mut prefix = [0u8; 8];
+    let mut len = 0usize;
+    let mut has_colon = false;
+    for ch in url
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+    {
+        if len == 0 && ch == '#' {
+            return true;
+        }
+        has_colon |= ch == ':';
+        if len < prefix.len() {
+            prefix[len] = u8::try_from(u32::from(ch))
+                .ok()
+                .map_or(0, |b| b.to_ascii_lowercase());
+            len += 1;
+        } else if has_colon {
+            break;
+        }
+    }
+    if !has_colon {
+        return true;
+    }
+    let head = &prefix[..len];
+    head.starts_with(b"http://")
+        || head.starts_with(b"https://")
+        || head.starts_with(b"mailto:")
+        || (allow_ftp && head.starts_with(b"ftp://"))
 }
 
 fn is_safe_url(url: &str) -> bool {
-    let compact: String = url
-        .chars()
-        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if lower.starts_with('#') || !lower.contains(':') {
-        return true;
-    }
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    url_scheme_allowed(url, false)
 }
 
 fn is_safe_link_url(url: &str) -> bool {
-    let compact: String = url
-        .chars()
-        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if lower.starts_with('#') || !lower.contains(':') {
-        return true;
+    url_scheme_allowed(url, true)
+}
+
+struct StyleBlockReplacer;
+
+impl regex::Replacer for StyleBlockReplacer {
+    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
+        let open = caps.get(1).map_or("", |m| m.as_str());
+        let css = caps.get(2).map_or("", |m| m.as_str());
+        let close = caps.get(3).map_or("", |m| m.as_str());
+        dst.push_str(open);
+        dst.push_str(&sanitize_css(css));
+        dst.push_str(close);
     }
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("ftp://")
 }
 
 fn sanitize_style_blocks(html: &str) -> Cow<'_, str> {
@@ -279,12 +334,7 @@ fn sanitize_style_blocks(html: &str) -> Cow<'_, str> {
     let Some(re) = STYLE_RE.as_ref() else {
         return Cow::Borrowed(html);
     };
-    re.replace_all(html, |caps: &regex::Captures<'_>| {
-        let open = caps.get(1).map_or("", |m| m.as_str());
-        let css = caps.get(2).map_or("", |m| m.as_str());
-        let close = caps.get(3).map_or("", |m| m.as_str());
-        format!("{open}{}{close}", sanitize_css(css))
-    })
+    re.replace_all(html, StyleBlockReplacer)
 }
 
 struct CssUrlReplacer;
