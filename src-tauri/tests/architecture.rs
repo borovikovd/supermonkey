@@ -18,7 +18,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn prod_source(src: &str) -> &str {
-    src.split("#[cfg(test)]").next().unwrap_or(src)
+    src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src)
 }
 
 fn mentions_crate(source: &str, name: &str) -> bool {
@@ -33,9 +33,135 @@ fn mentions_crate(source: &str, name: &str) -> bool {
     })
 }
 
-fn mentions_module(source: &str, module: &str) -> bool {
-    let pattern = format!("crate::{module}");
+fn mentions_path(source: &str, path: &str) -> bool {
+    let pattern = format!("crate::{path}");
     source.lines().any(|line| line.contains(&pattern))
+}
+
+fn check_app_surface(rel: &str, sub: &str, prod: &str) {
+    assert!(
+        !mentions_path(prod, "infra"),
+        "Surface 1 app/ must never depend on infra/ (found in {rel})"
+    );
+    for forbidden_crate in [
+        "rusqlite",
+        "reqwest",
+        "tokio",
+        "tokio_util",
+        "tauri",
+        "axum",
+        "ammonia",
+        "html5ever",
+        "mail_builder",
+        "encoding_rs",
+        "base64",
+        "parking_lot",
+        "xattr",
+        "tracing",
+        "std::fs",
+        "std::net",
+        "std::process",
+        "std::env",
+    ] {
+        assert!(
+            !mentions_crate(prod, forbidden_crate),
+            "Surface 1 app/ must stay pure and not use {forbidden_crate} (found in {rel})"
+        );
+    }
+    match sub {
+        "model" => {
+            for forbidden in ["app::contract", "app::effects", "app::usecases"] {
+                assert!(
+                    !mentions_path(prod, forbidden),
+                    "app/model/ must not depend on {forbidden} (found in {rel})"
+                );
+            }
+        }
+        "contract" => {
+            for forbidden in ["app::effects", "app::usecases"] {
+                assert!(
+                    !mentions_path(prod, forbidden),
+                    "app/contract/ must not depend on {forbidden} (found in {rel})"
+                );
+            }
+        }
+        "effects.rs" => {
+            assert!(
+                !mentions_path(prod, "app::usecases"),
+                "app/effects.rs must not depend on app::usecases (found in {rel})"
+            );
+        }
+        _ => {}
+    }
+}
+
+const INFRA_EDGES: [(&str, &[&str]); 5] = [
+    (
+        "mime",
+        &[
+            "infra::gmail",
+            "infra::store",
+            "infra::engine",
+            "infra::host",
+            "infra::shell",
+            "infra::testkit",
+            "app::contract",
+            "app::effects",
+            "app::usecases",
+        ],
+    ),
+    (
+        "gmail",
+        &[
+            "infra::store",
+            "infra::engine",
+            "infra::host",
+            "infra::shell",
+            "infra::testkit",
+            "app::contract",
+            "app::effects",
+            "app::usecases",
+        ],
+    ),
+    (
+        "store",
+        &[
+            "infra::mime",
+            "infra::gmail",
+            "infra::engine",
+            "infra::host",
+            "infra::shell",
+            "infra::testkit",
+            "app::contract",
+            "app::effects",
+            "app::usecases",
+        ],
+    ),
+    ("engine", &["infra::host", "infra::shell", "infra::testkit"]),
+    (
+        "host",
+        &[
+            "infra::mime",
+            "infra::gmail",
+            "infra::store",
+            "infra::shell",
+            "infra::testkit",
+        ],
+    ),
+];
+
+fn check_infra_surface(rel: &str, sub: &str, prod: &str) {
+    for (module, forbidden) in INFRA_EDGES {
+        if module != sub {
+            continue;
+        }
+        for path in forbidden {
+            assert!(
+                !mentions_path(prod, path),
+                "infra/{module}/ must not depend on {path} (found in {rel})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -64,12 +190,7 @@ fn workspace_has_only_app_and_fake_gmail() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "single table-driven pass enforces external crate and module layering across src-tauri/src"
-)]
-fn module_and_external_crate_boundaries_hold() {
+fn two_surface_and_external_crate_boundaries_hold() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
@@ -84,102 +205,45 @@ fn module_and_external_crate_boundaries_hold() {
         let full = fs::read_to_string(&path).expect("read source file");
         let prod = prod_source(&full);
 
-        let top = rel.split('/').next().unwrap_or("");
+        let mut parts = rel.split('/');
+        let top = parts.next().unwrap_or("");
+        let sub = parts.next().unwrap_or("");
 
         if mentions_crate(prod, "rusqlite") {
             assert_eq!(
-                top, "store",
-                "rusqlite may only be used in store/ (found in {rel})"
+                (top, sub),
+                ("infra", "store"),
+                "rusqlite may only be used in infra/store/ (found in {rel})"
             );
         }
         if mentions_crate(prod, "reqwest") {
             assert_eq!(
-                top, "gmail",
-                "reqwest may only be used in gmail/ (found in {rel})"
+                (top, sub),
+                ("infra", "gmail"),
+                "reqwest may only be used in infra/gmail/ (found in {rel})"
             );
         }
         if mentions_crate(prod, "tauri") {
             assert_eq!(
-                top, "shell",
-                "tauri may only be used in shell/ (found in {rel})"
+                (top, sub),
+                ("infra", "shell"),
+                "tauri may only be used in infra/shell/ (found in {rel})"
             );
         }
         if mentions_crate(prod, "axum") {
             assert!(
-                rel == "session/web.rs"
-                    || top == "testkit"
+                rel == "infra/host/web.rs"
+                    || (top == "infra" && sub == "testkit")
                     || rel == "bin/e2e_server.rs"
-                    || rel == "shell/mod.rs",
-                "axum may only be used in session/web.rs, shell/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
+                    || rel == "infra/shell/mod.rs",
+                "axum may only be used in infra/host/web.rs, infra/shell/mod.rs dev bridge, infra/testkit/, or e2e_server (found in {rel})"
             );
         }
 
-        match top {
-            "domain" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "domain/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "mime" => {
-                for forbidden in [
-                    "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "mime/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "gmail" => {
-                for forbidden in ["store", "ipc", "core", "session", "shell", "testkit"] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "gmail/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "store" => {
-                for forbidden in [
-                    "mime", "gmail", "ipc", "core", "session", "shell", "testkit",
-                ] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "store/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "ipc" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "core", "session", "shell", "testkit",
-                ] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "ipc/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "core" => {
-                for forbidden in ["session", "shell", "testkit"] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "core/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "session" => {
-                for forbidden in ["mime", "gmail", "store", "shell", "testkit"] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "session/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            _ => {}
+        if top == "app" {
+            check_app_surface(&rel, sub, prod);
+        } else if top == "infra" {
+            check_infra_surface(&rel, sub, prod);
         }
     }
 }

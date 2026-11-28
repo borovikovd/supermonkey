@@ -38,12 +38,12 @@ specific to this repository is in [Project specifics](#project-specifics).
   in an architecture test.
 - **Cohesive modules, narrow facades.** Keep internal submodules `pub(crate)`
   behind a small facade. Split by responsibility (no catch-all "features" or
-  "utils"), keep pure state machines in `domain`, and centralize repeated guards
-  and worker loops.
+  "utils"), keep pure state machines in the pure layer, and centralize repeated
+  guards and worker loops.
 - **Pure IPC, shared session.** Define wire types once in Rust, generate UI
-  bindings (committed; gate fails if stale), and keep `ipc` depending only on
-  `domain`. Put session/host glue above `core` so the native shell and test
-  harness share one entry path.
+  bindings (committed; gate fails if stale), and keep the wire types depending
+  only on the domain model. Put session/host glue above the engine so the native
+  shell and test harness share one entry path.
 - **Single ownership of concerns.** Rust owns truth (UI mirrors state + pending
   actions); one writer actor owns SQLite writes (reads use a pool); one client
   per external service owns auth, rate limits, retries, and error mapping;
@@ -218,17 +218,20 @@ Assume every `.await` lets the world change.
 
 - **Layout:**
   - `src-tauri/src` (edges checked by `src-tauri/tests/architecture.rs`):
-    `domain/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
-    `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
-    `gmail/` (client, quota scheduler, OAuth, token file),
-    `store/` (schema, queries, search, contacts, writer actor, read pool),
-    `ipc/` (pure wire types generated into `src/bindings`),
-    `core/` (engine, writer state, actions, subscriptions, drafts, outbox, listings,
-    snooze, network, notifications, unwanted, attachments, sync workers),
-    `session/` (`Session`, `Host`, optional `web` bridge),
-    `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
-    `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture),
-    `bin/` (`e2e-server`, `perf-fixture`).
+    - `app/` (pure: no I/O crates, never mentions `infra`):
+      `model/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
+      `contract/` (wire types generated into `src/bindings`),
+      `usecases/` (pure state machines: outbox).
+    - `infra/` (runtime and adapters):
+      `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
+      `gmail/` (client, quota scheduler, OAuth, token file),
+      `store/` (schema, queries, search, contacts, writer actor, read pool),
+      `engine/` (core, writer state, actions, subscriptions, drafts, listings,
+      snooze, network, notifications, unwanted, attachments, sync workers),
+      `host/` (`Session`, `Host`, optional `web` bridge),
+      `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
+      `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture).
+    - `bin/` (`e2e-server`, `perf-fixture`).
   - `src-tauri/crates/sm-fake-gmail`: standalone in-process fake Gmail server.
   - `src/`: UI (`store/`, `keyboard/`, `ui/`, `compose/`, `ipc/`); design tokens
     in `src/theme.css`. `src/ui/UntrustedFrame.tsx` is the single path for mail

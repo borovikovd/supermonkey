@@ -5,19 +5,19 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use proptest::prelude::*;
-use supermonkey_lib::core::{
-    ChannelSink, Clock, Core, CoreConfig, CoreError, Notification, Platform, diff_list,
-};
-use supermonkey_lib::domain::{
-    AccountId, ActionNo, Addr, Millis, ModifyKind, SplitId, SubId, SystemLabel,
-};
-use supermonkey_lib::gmail::{OAuthConfig, QuotaConfig};
-use supermonkey_lib::ipc::{
+use supermonkey_lib::app::contract::{
     Action, AppEvent, ChannelMessage, ListEntry, ListMove, ModifyAction, NumberedAction,
     RejectReason, SnoozeChange, SplitInfo, SubKey, SubUpdate, Submitted,
 };
-use supermonkey_lib::session::{Host, Session};
-use supermonkey_lib::store::{NewMessage, Priority as StorePriority, StoreError};
+use supermonkey_lib::app::model::{
+    AccountId, ActionNo, Addr, Millis, ModifyKind, SplitId, SubId, SystemLabel,
+};
+use supermonkey_lib::infra::engine::{
+    ChannelSink, Clock, Core, CoreConfig, CoreError, Notification, Platform, diff_list,
+};
+use supermonkey_lib::infra::gmail::{OAuthConfig, QuotaConfig};
+use supermonkey_lib::infra::host::{Host, Session};
+use supermonkey_lib::infra::store::{NewMessage, Priority as StorePriority, StoreError};
 
 #[derive(Default)]
 struct TestPlatform {
@@ -158,14 +158,14 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
             let acct = tx.create_account("ana@acme.test", "Ana")?;
             let tid = tx.place_thread(
                 acct.id,
-                &supermonkey_lib::domain::GmailThreadId("gt1".to_owned()),
+                &supermonkey_lib::app::model::GmailThreadId("gt1".to_owned()),
                 None,
             )?;
             tx.upsert_message(
                 acct.id,
                 tid,
                 &NewMessage {
-                    gmail_id: supermonkey_lib::domain::GmailMessageId("gm1".to_owned()),
+                    gmail_id: supermonkey_lib::app::model::GmailMessageId("gm1".to_owned()),
                     date: Millis(900_000),
                     from: Addr::named("Bob", "bob@x.test"),
                     to: vec![Addr::new("ana@acme.test")],
@@ -200,7 +200,7 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
         splits: vec![SplitInfo {
             id: SplitId(99),
             name: "Bad".to_owned(),
-            kind: supermonkey_lib::domain::SplitKind::Custom,
+            kind: supermonkey_lib::app::model::SplitKind::Custom,
             query: "from:bob -venue".to_owned(),
             enabled: true,
             hide_when_empty: false,
@@ -465,7 +465,7 @@ impl ChaosEnv {
                 token_url: fake.token_url(),
                 revoke_url: fake.revoke_url(),
             },
-            quota: QuotaConfig::for_budget(supermonkey_lib::gmail::Units(60_000)),
+            quota: QuotaConfig::for_budget(supermonkey_lib::infra::gmail::Units(60_000)),
             clock,
         }
     }
@@ -484,8 +484,8 @@ impl ChaosEnv {
     }
 
     async fn seed() -> Result<(Self, sm_fake_gmail::AddedMessage), Box<dyn std::error::Error>> {
-        use supermonkey_lib::gmail::{RefreshToken, TokenFile};
-        use supermonkey_lib::store::with_write_tx;
+        use supermonkey_lib::infra::gmail::{RefreshToken, TokenFile};
+        use supermonkey_lib::infra::store::with_write_tx;
 
         let dir = tempfile::tempdir()?;
         let fake = sm_fake_gmail::FakeGmail::start();
@@ -688,7 +688,7 @@ impl ChaosEnv {
     }
 
     fn assert_converged(&self) -> Result<(), StoreError> {
-        use supermonkey_lib::domain::OpQueue;
+        use supermonkey_lib::app::model::OpQueue;
 
         let (mail_op, draft_op, outbox) = self.core.read_pool().with(|db| {
             Ok::<_, StoreError>((
@@ -722,7 +722,7 @@ impl ChaosEnv {
         gtid: &str,
         msgs: &[sm_fake_gmail::FakeMessage],
     ) -> Result<(), StoreError> {
-        use supermonkey_lib::domain::GmailThreadId;
+        use supermonkey_lib::app::model::GmailThreadId;
 
         let live: Vec<&sm_fake_gmail::FakeMessage> = msgs
             .iter()
@@ -789,8 +789,8 @@ impl ChaosEnv {
         seed: u64,
         att_added: &sm_fake_gmail::AddedMessage,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use supermonkey_lib::domain::{DraftId, DraftKind, GmailThreadId};
-        use supermonkey_lib::ipc::DraftSave;
+        use supermonkey_lib::app::contract::DraftSave;
+        use supermonkey_lib::app::model::{DraftId, DraftKind, GmailThreadId};
 
         let draft_id = DraftId(format!("chaos-draft-{seed}"));
         self.submit(Action::SaveDraft {
@@ -863,7 +863,7 @@ impl ChaosEnv {
 fn random_modify_action(
     rng: &mut ChaosRng,
     account: AccountId,
-    tid: supermonkey_lib::domain::ThreadId,
+    tid: supermonkey_lib::app::model::ThreadId,
     now: Millis,
 ) -> Action {
     let inbox = SystemLabel::Inbox.label_id();
@@ -927,10 +927,11 @@ async fn stateful_chaos_converges_local_state_to_gmail_and_cleans_up() {
 fn missing_body_threads(
     core: &Core,
     account: AccountId,
-) -> Result<Vec<supermonkey_lib::domain::GmailThreadId>, StoreError> {
+) -> Result<Vec<supermonkey_lib::app::model::GmailThreadId>, StoreError> {
     core.read_pool().with(|db| {
         let states = db.thread_sync_states(account)?;
-        let tids: Vec<supermonkey_lib::domain::ThreadId> = states.iter().map(|s| s.id).collect();
+        let tids: Vec<supermonkey_lib::app::model::ThreadId> =
+            states.iter().map(|s| s.id).collect();
         let needing = db.threads_needing_bodies(&tids)?;
         Ok(states
             .into_iter()
@@ -959,8 +960,8 @@ fn seed_body_recovery_fixture(
     fake: &sm_fake_gmail::FakeGmail,
     base_ms: i64,
 ) -> Result<(sm_fake_gmail::FakeUser, AccountId), Box<dyn std::error::Error>> {
-    use supermonkey_lib::gmail::{RefreshToken, TokenFile};
-    use supermonkey_lib::store::with_write_tx;
+    use supermonkey_lib::infra::gmail::{RefreshToken, TokenFile};
+    use supermonkey_lib::infra::store::with_write_tx;
 
     let user = fake.add_user("ana@acme.test");
     user.set_display_name("Ana");
@@ -1021,7 +1022,7 @@ async fn sync_fetches_missing_bodies_after_transient_thread_failure_resync_and_r
     settle_with_retries(&core).await;
     assert_eq!(
         missing_body_threads(&core, account).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::app::model::GmailThreadId>::new(),
         "every inbox and starred thread gets a body after a transient first-sync failure"
     );
 
@@ -1044,7 +1045,7 @@ async fn sync_fetches_missing_bodies_after_transient_thread_failure_resync_and_r
     settle_with_retries(&core).await;
     assert_eq!(
         missing_body_threads(&core, account).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::app::model::GmailThreadId>::new(),
         "every new thread gets a body after a transient full-resync failure"
     );
     assert!(
@@ -1085,7 +1086,7 @@ async fn reopening_mid_first_sync_downloads_remaining_bodies() {
     );
     assert_eq!(
         missing_body_threads(&reopened, account2).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::app::model::GmailThreadId>::new(),
         "reopening after mid-first-sync quit still downloads bodies for all inbox and starred threads"
     );
     assert!(

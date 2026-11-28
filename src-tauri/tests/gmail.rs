@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sm_fake_gmail::FakeGmail;
-use supermonkey_lib::gmail::{
+use supermonkey_lib::infra::gmail::{
     Gmail, HttpClient, OAuthConfig, Priority, QuotaConfig, RefreshToken, Scheduler, SignIn, Tokens,
     Units, one_click_unsubscribe,
 };
@@ -207,7 +207,7 @@ fn a_token_stored_under_a_mixed_case_address_is_found() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tokens.json");
     std::fs::write(&path, r#"{"Me@Acme.com":"1//earlier"}"#).unwrap();
-    let tokens = supermonkey_lib::gmail::TokenFile::new(path);
+    let tokens = supermonkey_lib::infra::gmail::TokenFile::new(path);
     let found = tokens.load("me@acme.com").unwrap();
     assert_eq!(
         found.map(|t| t.expose().to_owned()),
@@ -217,37 +217,38 @@ fn a_token_stored_under_a_mixed_case_address_is_found() {
 
 #[test]
 fn only_a_filter_that_trashes_all_mail_from_a_sender_counts_as_a_block() {
-    let filters: Vec<supermonkey_lib::gmail::Filter> = serde_json::from_value(serde_json::json!([
-        {
-            "id": "block",
-            "criteria": { "from": "news@news.test" },
-            "action": { "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"] }
-        },
-        {
-            "id": "narrow-subject",
-            "criteria": { "from": "boss@corp.test", "subject": "lunch menu" },
-            "action": { "addLabelIds": ["TRASH"] }
-        },
-        {
-            "id": "narrow-attachment",
-            "criteria": { "from": "scans@corp.test", "hasAttachment": true },
-            "action": { "addLabelIds": ["TRASH"] }
-        },
-        {
-            "id": "label-only",
-            "criteria": { "from": "list@corp.test" },
-            "action": { "addLabelIds": ["Label_1"] }
-        },
-        {
-            "id": "no-sender",
-            "criteria": { "query": "unsubscribe" },
-            "action": { "addLabelIds": ["TRASH"] }
-        }
-    ]))
-    .unwrap();
+    let filters: Vec<supermonkey_lib::infra::gmail::Filter> =
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": "block",
+                "criteria": { "from": "news@news.test" },
+                "action": { "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"] }
+            },
+            {
+                "id": "narrow-subject",
+                "criteria": { "from": "boss@corp.test", "subject": "lunch menu" },
+                "action": { "addLabelIds": ["TRASH"] }
+            },
+            {
+                "id": "narrow-attachment",
+                "criteria": { "from": "scans@corp.test", "hasAttachment": true },
+                "action": { "addLabelIds": ["TRASH"] }
+            },
+            {
+                "id": "label-only",
+                "criteria": { "from": "list@corp.test" },
+                "action": { "addLabelIds": ["Label_1"] }
+            },
+            {
+                "id": "no-sender",
+                "criteria": { "query": "unsubscribe" },
+                "action": { "addLabelIds": ["TRASH"] }
+            }
+        ]))
+        .unwrap();
     let blocked: Vec<&str> = filters
         .iter()
-        .filter_map(supermonkey_lib::gmail::Filter::blocked_sender)
+        .filter_map(supermonkey_lib::infra::gmail::Filter::blocked_sender)
         .collect();
     assert_eq!(blocked, vec!["news@news.test"]);
 }

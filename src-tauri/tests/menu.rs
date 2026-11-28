@@ -3,7 +3,7 @@
     reason = "menu integration test fails via expect when standard menu setup breaks"
 )]
 
-use supermonkey_lib::shell::menu::{QUIT_ID, build};
+use supermonkey_lib::infra::shell::menu::{QUIT_ID, build};
 use tauri::menu::{MenuItemKind, Submenu};
 
 fn inspect_submenu<R: tauri::Runtime>(

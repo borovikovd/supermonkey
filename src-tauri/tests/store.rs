@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
-use supermonkey_lib::domain::query::Query;
-use supermonkey_lib::domain::{
+use supermonkey_lib::app::model::query::Query;
+use supermonkey_lib::app::model::{
     AccountId, AttachmentId, DraftId, GmailAttachmentId, Millis, OpKind, OutboxState, PinKind, Rev,
     SettingKey, SplitKind, ThreadId,
 };
-use supermonkey_lib::store::{
+use supermonkey_lib::infra::store::{
     LEGACY_DB_FILE, Priority, ReadPool, SCHEMA_VERSION, StoreError, UndoAction, Writer,
     import_legacy, open_writer,
 };
@@ -75,7 +75,7 @@ fn writer_savepoints_rollbacks_panics_rev_and_idempotent_stop() {
     clippy::unwrap_used,
     reason = "test helper closure preserves higher-ranked lifetime over Db<'_>"
 )]
-fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::store::AccountRecord> {
+fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::infra::store::AccountRecord> {
     pool.with(|db| db.accounts()).unwrap()
 }
 

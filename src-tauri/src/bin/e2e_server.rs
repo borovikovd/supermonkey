@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::net::SocketAddr;
 
-use supermonkey_lib::testkit::server::{E2eServer, resolve_dist_dir};
+use supermonkey_lib::infra::testkit::server::{E2eServer, resolve_dist_dir};
 use tokio::net::TcpListener;
 
 #[expect(
@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 )]
 #[tokio::main]
 async fn main() {
-    supermonkey_lib::shell::logging::init();
+    supermonkey_lib::infra::shell::logging::init();
 
     let (port, now_ms) = parse_args();
     let dist_dir = resolve_dist_dir();

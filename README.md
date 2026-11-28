@@ -97,13 +97,14 @@ against the real core.
 
 ### Layout
 
-- `src-tauri/src` — layered Rust backend (`domain/`, `mime/`, `gmail/`,
-  `store/`, `ipc/`, `core/`, `session/`, `shell/`, `testkit/`), plus the
-  `e2e-server` and `perf-fixture` binaries in `bin/`.
+- `src-tauri/src` — layered Rust backend in two surfaces: `app/` (pure:
+  `model/`, `contract/`, `usecases/`) and `infra/` (`mime/`, `gmail/`, `store/`,
+  `engine/`, `host/`, `shell/`, `testkit/`), plus the `e2e-server` and
+  `perf-fixture` binaries in `bin/`.
 - `src-tauri/crates/sm-fake-gmail` — standalone in-process fake Gmail server.
 - `src` — the React UI: `store/` (mirror and chrome state), `keyboard/`, `ui/`,
-  `compose/`, `ipc/`. `src/bindings` is generated from `src-tauri/src/ipc` by
-  ts-rs.
+  `compose/`, `ipc/`. `src/bindings` is generated from
+  `src-tauri/src/app/contract` by ts-rs.
 - `checks` — fast static checks (`tokens.test.ts`, `deps.test.ts`).
 - `e2e` — Playwright WebKit end-to-end suite.
 
