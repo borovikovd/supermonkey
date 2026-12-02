@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 use crate::impl_::gmail::{
     Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority, ThreadQuery,
 };
+use crate::impl_::query::{Query, gmail_query};
 use crate::impl_::store::{Priority as StorePriority, ReadPool, StoreError, Writer};
 use crate::spec::contract::SubKey;
-use crate::spec::vocabulary::query::{Query, gmail_query};
 use crate::spec::vocabulary::{
     AccountId, GmailListing, GmailThreadId, PageToken, SubId, SystemLabel, ThreadId,
 };

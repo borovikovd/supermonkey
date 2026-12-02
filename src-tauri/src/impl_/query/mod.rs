@@ -1,12 +1,14 @@
 mod eval;
 mod parse;
+mod router;
 
 use chrono::{DateTime, TimeZone};
 use thiserror::Error;
 
-use super::Millis;
+use crate::spec::vocabulary::Millis;
 
 pub use eval::{ListRequirement, MatchTarget, gmail_query};
+pub use router::{Router, check_split_rule};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]

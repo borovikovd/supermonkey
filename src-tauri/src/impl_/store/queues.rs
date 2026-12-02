@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 
 use rusqlite::{Row, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::spec::vocabulary::{
-    AccountId, ActionNo, Addr, AttachmentId, DraftContentRef, DraftDefaults, DraftId, DraftKind,
-    DraftLifecycle, DraftStage, DraftWait, GmailAttachmentId, GmailDraftId, GmailMessageId,
-    MessageId, Millis, OpId, OpKind, OpQueue, OutboxId, OutboxState, PinKind, Rev, SplitId,
-    ThreadChange, ThreadId, UndoEntryId,
+    AccountId, ActionNo, Addr, DraftAttachmentItem, DraftDefaults, DraftId, DraftKind,
+    DraftLifecycle, DraftRecord, DraftStage, DraftWait, GmailDraftId, MessageId, Millis, OpId,
+    OpKind, OpQueue, OutboxId, OutboxItem, OutboxState, Rev, ThreadId, UndoAction, UndoEntryId,
 };
 
 use super::sql::{id_list, json_col, json_col_opt, to_json};
@@ -19,61 +18,7 @@ macro_rules! draft_cols {
     };
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DraftAttachmentItem {
-    pub id: String,
-    pub filename: String,
-    pub mime_type: String,
-    pub size: i64,
-    pub path: Option<String>,
-    #[serde(default)]
-    pub source: Option<AttachmentId>,
-    #[serde(default)]
-    pub gmail_att_id: Option<GmailAttachmentId>,
-    #[serde(default)]
-    pub added: Option<Rev>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DraftRecord {
-    pub id: DraftId,
-    pub account: AccountId,
-    pub kind: DraftKind,
-    pub reply_all: bool,
-    pub thread: Option<ThreadId>,
-    pub target: Option<MessageId>,
-    pub started_on_latest: bool,
-    pub from: Option<Addr>,
-    pub to: Vec<Addr>,
-    pub cc: Vec<Addr>,
-    pub bcc: Vec<Addr>,
-    pub subject: String,
-    pub body_html: String,
-    pub snippet: String,
-    pub quote_html: Option<String>,
-    pub attachments: Vec<DraftAttachmentItem>,
-    pub in_reply_to: Option<String>,
-    pub references: Vec<String>,
-    pub updated_at: Millis,
-    pub lifecycle: DraftLifecycle,
-    pub rev: Rev,
-    pub in_outbox: bool,
-}
-
 impl DraftRecord {
-    #[must_use]
-    pub fn content_ref(&self) -> DraftContentRef<'_> {
-        DraftContentRef {
-            from: self.from.as_ref(),
-            to: &self.to,
-            cc: &self.cc,
-            bcc: &self.bcc,
-            subject: &self.subject,
-            body_html: &self.body_html,
-        }
-    }
-
     #[must_use]
     pub fn as_write(&self) -> DraftWrite<'_> {
         DraftWrite {
@@ -238,22 +183,6 @@ pub struct DraftWrite<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutboxItem {
-    pub id: OutboxId,
-    pub account: AccountId,
-    pub draft: DraftId,
-    pub thread: Option<ThreadId>,
-    pub send_after: Millis,
-    pub state: OutboxState,
-    pub gmail_draft_id: Option<GmailDraftId>,
-    pub sent_message_id: Option<GmailMessageId>,
-    pub undo_requested: bool,
-    pub toast_closed: bool,
-    pub delayed: bool,
-    pub rev: Rev,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxRecord {
     pub item: OutboxItem,
     pub to: Vec<Addr>,
@@ -320,22 +249,6 @@ impl OpRecord {
     pub fn parse_payload<T: serde::de::DeserializeOwned>(&self) -> Result<T, StoreError> {
         serde_json::from_str(&self.payload).map_err(StoreError::Json)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UndoAction {
-    Mail {
-        threads: Vec<ThreadChange>,
-    },
-    Send {
-        outbox: OutboxId,
-    },
-    Pin {
-        pin_kind: PinKind,
-        value: String,
-        previous: Option<SplitId>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

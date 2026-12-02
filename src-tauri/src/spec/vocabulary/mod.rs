@@ -1,17 +1,20 @@
 pub mod contacts;
 mod draft;
+mod email;
 mod ids;
 mod modify;
-pub mod query;
+mod outbox;
 pub mod snooze;
 mod splits;
 mod thread;
 mod types;
+mod undo;
 
 pub use draft::{
-    DraftAim, DraftContentRef, DraftDefaults, DraftLifecycle, DraftStage, GmailWrite,
-    gmail_draft_aim, gmail_draft_kind,
+    DraftAim, DraftAttachmentItem, DraftContentRef, DraftDefaults, DraftLifecycle, DraftRecord,
+    DraftStage, GmailWrite, gmail_draft_aim, gmail_draft_kind,
 };
+pub use email::is_valid_email;
 pub use ids::{
     AccountId, ActionNo, AttachmentId, DraftId, FilterId, GmailAttachmentId, GmailDraftId,
     GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId, OpId, OutboxId,
@@ -21,9 +24,10 @@ pub use modify::{
     LabelDelta, MessageChange, ModifyError, SnoozeEdit, ThreadChange, ThreadModify, plan_modify,
     snooze_after,
 };
+pub use outbox::OutboxItem;
 pub use splits::{
-    IMPORTANT_POSITION, OTHER_POSITION, Pin, Router, STARTER_SPLITS, Split, StarterSplit,
-    check_split_rule, email_domain, is_person_to_person, split_position,
+    IMPORTANT_POSITION, OTHER_POSITION, Pin, STARTER_SPLITS, Split, StarterSplit, email_domain,
+    is_person_to_person, split_position,
 };
 pub use thread::{
     Addressing, GmailListing, MessageFacts, ReplyTarget, Thread, ThreadDigest, addressing,
@@ -34,3 +38,4 @@ pub use types::{
     OutboxState, PinKind, SendAsAddress, SettingKey, SplitKind, SyncStatus, SystemLabel,
     UnknownKind, View,
 };
+pub use undo::UndoAction;

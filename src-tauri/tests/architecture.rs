@@ -29,7 +29,19 @@ const SPEC_FORBIDDEN_CRATES: [&str; 18] = [
 
 const SPEC_FORBIDDEN_TOKENS: [&str; 4] = ["async ", ".await", "Mutex", "Arc<"];
 
-const IMPL_EDGES: [(&str, &[&str]); 7] = [
+const IMPL_EDGES: [(&str, &[&str]); 9] = [
+    (
+        "query",
+        &[
+            "mime", "gmail", "store", "runtime", "screens", "sync", "host", "shell", "testkit",
+        ],
+    ),
+    (
+        "snooze_text",
+        &[
+            "mime", "gmail", "store", "runtime", "screens", "sync", "host", "shell", "testkit",
+        ],
+    ),
     (
         "mime",
         &[
@@ -54,7 +66,7 @@ const IMPL_EDGES: [(&str, &[&str]); 7] = [
     ("host", &["mime", "gmail", "store", "shell", "testkit"]),
 ];
 
-const CONTRACT_FREE: [&str; 3] = ["mime", "gmail", "store"];
+const CONTRACT_FREE: [&str; 5] = ["mime", "gmail", "store", "query", "snooze_text"];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read directory").flatten() {

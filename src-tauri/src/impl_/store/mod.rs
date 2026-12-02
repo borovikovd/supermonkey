@@ -15,7 +15,8 @@ use std::time::Duration;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction};
 use thiserror::Error;
 
-use crate::spec::vocabulary::{AccountId, DraftId, Identity, LabelId, Rev, Router, ThreadId};
+use crate::impl_::query::Router;
+use crate::spec::vocabulary::{AccountId, DraftId, Identity, LabelId, Rev, ThreadId};
 
 pub use accounts::{AccountRecord, LabelRecord, NewNotice, NoticeRecord};
 pub use actor::{Pending, Priority, ReadPool, Writer};
@@ -25,11 +26,10 @@ pub use mail::{
     AttachmentRecord, ConversationView, MessageBodyRecord, MessageBodyWrite, MessageRecord,
     NewAttachment, NewMessage, ThreadRow, ThreadSyncState,
 };
-pub use queues::{
-    DraftAttachmentItem, DraftRecord, DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxItem,
-    OutboxRecord, UndoAction, UndoRecord,
-};
+pub use queues::{DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxRecord, UndoRecord};
 pub use sql::Db;
+
+pub use crate::spec::vocabulary::{DraftAttachmentItem, DraftRecord, OutboxItem, UndoAction};
 
 pub const SCHEMA_VERSION: i32 = 8;
 pub const SEARCH_LIMIT: usize = 500;

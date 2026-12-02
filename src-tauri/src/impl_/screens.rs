@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::impl_::query::Query;
 use crate::impl_::store::{
     AccountRecord, Changes, Db, DraftRecord, MessageRecord, OutboxRecord, StoreError, Table,
     ThreadRow,
@@ -10,7 +11,6 @@ use crate::spec::contract::{
     MessageSummary, Notice, OutboxRow, SendAs, SplitInfo, SubKey, SubUpdate, UndoEntryInfo,
     avatar_hue,
 };
-use crate::spec::vocabulary::query::Query;
 use crate::spec::vocabulary::{
     AccountId, DraftId, Identity, Rev, SettingKey, SplitId, SubId, SystemLabel, ThreadId, View,
 };

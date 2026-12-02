@@ -222,9 +222,11 @@ Assume every `.await` lets the world change.
   - `src-tauri/src` (edges checked by `src-tauri/tests/architecture.rs`):
     - `spec/` (reviewed; no I/O crates, never mentions `impl_`):
       `contract/` (wire types generated into `src/bindings`),
-      `vocabulary/` (newtypes, mail/draft models, views, splits, snooze, contacts,
-      query language).
+      `vocabulary/` (newtypes, mail/draft/outbox/undo records, views, splits,
+      snooze presets, contacts).
     - `impl_/` (everything else):
+      `query/` (search and split-rule language, split router),
+      `snooze_text.rs` (free-text snooze times),
       `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
       `gmail/` (client, quota scheduler, OAuth, token file),
       `store/` (schema, queries, search, contacts, writer actor, read pool),

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
+use supermonkey_lib::impl_::query::Query;
 use supermonkey_lib::impl_::store::{
     LEGACY_DB_FILE, Priority, ReadPool, SCHEMA_VERSION, StoreError, UndoAction, Writer,
     import_legacy, open_writer,
 };
-use supermonkey_lib::spec::vocabulary::query::Query;
 use supermonkey_lib::spec::vocabulary::{
     AccountId, AttachmentId, DraftId, GmailAttachmentId, Millis, OpKind, OutboxState, PinKind, Rev,
     SettingKey, SplitKind, ThreadId,

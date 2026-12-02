@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
+use crate::impl_::query::Query;
 use crate::impl_::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
 use crate::spec::contract::{
     Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
     SubKey, Submitted,
 };
-use crate::spec::vocabulary::query::Query;
 use crate::spec::vocabulary::{
     AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, MessageFacts, Millis,
     OpKind, OutboxId, PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread,

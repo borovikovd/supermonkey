@@ -13,8 +13,8 @@ pub use outgoing::{
 };
 pub use parse::{
     DRAFT_HEADER, InlineFetch, MessageHeaders, ParsedMessage, Part, PayloadError, WireBody,
-    WireHeader, WirePart, decode_base64_lenient, decode_encoded_words, is_valid_email,
-    parse_address_list, parse_message,
+    WireHeader, WirePart, decode_base64_lenient, decode_encoded_words, parse_address_list,
+    parse_message,
 };
 pub use unsubscribe::{ListUnsubscribe, Mailto, list_unsubscribe};
 
@@ -37,3 +37,5 @@ pub(crate) fn collapse_whitespace(text: &str) -> String {
     }
     out
 }
+
+pub use crate::spec::vocabulary::is_valid_email;

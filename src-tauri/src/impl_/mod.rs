@@ -1,9 +1,11 @@
 pub mod gmail;
 pub mod host;
 pub mod mime;
+pub mod query;
 pub mod runtime;
 pub(crate) mod screens;
 pub mod shell;
+pub mod snooze_text;
 pub mod store;
 pub(crate) mod sync;
 #[cfg(feature = "fake")]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rusqlite::params;
 
-use crate::spec::vocabulary::query::{ListRequirement, MatchTarget, Query, Scope};
+use crate::impl_::query::{ListRequirement, MatchTarget, Query, Scope};
 use crate::spec::vocabulary::{
     AccountId, Addr, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId,
 };

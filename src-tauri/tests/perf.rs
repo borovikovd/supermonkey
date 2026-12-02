@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use chrono::{TimeZone as _, Utc};
+use supermonkey_lib::impl_::query::Query;
 use supermonkey_lib::impl_::store::ReadPool;
 use supermonkey_lib::spec::vocabulary::contacts::{contact_matches, is_excluded, rank};
-use supermonkey_lib::spec::vocabulary::query::Query;
 use supermonkey_lib::spec::vocabulary::{AccountId, Millis};
 
 const SEARCH_BUDGET_MS: u128 = 100;

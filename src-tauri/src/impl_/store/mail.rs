@@ -3,10 +3,11 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Row, params};
 
+use crate::impl_::query::Router;
 use crate::spec::vocabulary::{
     AccountId, Addr, AttachmentId, DraftId, GmailAttachmentId, GmailMessageId, GmailThreadId,
-    HistoryId, LabelId, LabelSet, MessageFacts, MessageId, Millis, Rev, Router, SplitId,
-    SystemLabel, Thread, ThreadId, View,
+    HistoryId, LabelId, LabelSet, MessageFacts, MessageId, Millis, Rev, SplitId, SystemLabel,
+    Thread, ThreadId, View,
 };
 
 use super::sql::{id_list, json_col, to_json};

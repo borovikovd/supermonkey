@@ -5,18 +5,19 @@ use chrono::{TimeZone as _, Timelike as _, Utc};
 use chrono_tz::{America::New_York, Europe::Berlin};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use supermonkey_lib::impl_::query::{
+    ListRequirement, MatchTarget, Query, Router, Scope, gmail_query,
+};
+use supermonkey_lib::impl_::snooze_text::parse_snooze_text;
 use supermonkey_lib::impl_::store::{
     Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
 };
 use supermonkey_lib::spec::contract::{Command, Submitted};
-use supermonkey_lib::spec::vocabulary::query::{
-    ListRequirement, MatchTarget, Query, Scope, gmail_query,
-};
-use supermonkey_lib::spec::vocabulary::snooze::{parse_snooze_text, snooze_options, snooze_picker};
+use supermonkey_lib::spec::vocabulary::snooze::{snooze_options, snooze_picker};
 use supermonkey_lib::spec::vocabulary::{
     AccountId, Addr, GmailMessageId, GmailThreadId, IMPORTANT_POSITION, Identity, LabelId,
-    MessageFacts, MessageId, Millis, OTHER_POSITION, Pin, Router, SendAsAddress, Split, SplitId,
-    SplitKind, SystemLabel, Thread, ThreadId,
+    MessageFacts, MessageId, Millis, OTHER_POSITION, Pin, SendAsAddress, Split, SplitId, SplitKind,
+    SystemLabel, Thread, ThreadId,
 };
 
 struct OracleMsg {
@@ -719,7 +720,7 @@ fn assert_snooze_fuzz_invariants(anchor: &chrono::DateTime<chrono_tz::Tz>) {
                 "parsed snooze {s:?} must be strictly in the future"
             );
         }
-        let _picks = snooze_picker(&s, anchor);
+        let _picks = snooze_picker(&s, anchor, parse_snooze_text(&s, anchor));
     }
 }
 
@@ -750,7 +751,11 @@ fn snooze_parser_and_picker_hold_invariants_across_dst_and_fuzz() {
             30,
             "wall-clock minute preserved across NY DST"
         );
-        let picks = snooze_picker("tomorrow 9am", &now);
+        let picks = snooze_picker(
+            "tomorrow 9am",
+            &now,
+            parse_snooze_text("tomorrow 9am", &now),
+        );
         assert!(
             !picks.is_empty(),
             "picker matches tomorrow 9am across NY DST"

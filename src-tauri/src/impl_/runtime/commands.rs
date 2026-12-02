@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
+use crate::impl_::snooze_text::parse_snooze_text;
 use crate::impl_::store::{Priority as StorePriority, StoreError};
 use crate::spec::contract::{
     BlockResult, BlockedSenders, ContactSuggestion, DraftAttachment, LaunchInfo, ListRow,
@@ -243,7 +244,8 @@ impl Core {
     }
 
     pub fn snooze_options(&self, text: &str) -> Vec<SnoozeChoice> {
-        snooze_picker(text, &self.clock.local_now())
+        let now = self.clock.local_now();
+        snooze_picker(text, &now, parse_snooze_text(text, &now))
             .into_iter()
             .map(|p| SnoozeChoice {
                 label: p.label,
