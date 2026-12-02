@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use supermonkey_lib::testkit::fixture::generate_perf_db;
+use supermonkey_lib::impl_::testkit::fixture::generate_perf_db;
 
 #[expect(
     clippy::print_stdout,

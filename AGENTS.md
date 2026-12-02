@@ -38,12 +38,12 @@ specific to this repository is in [Project specifics](#project-specifics).
   in an architecture test.
 - **Cohesive modules, narrow facades.** Keep internal submodules `pub(crate)`
   behind a small facade. Split by responsibility (no catch-all "features" or
-  "utils"), keep pure state machines in `domain`, and centralize repeated guards
-  and worker loops.
+  "utils"), keep rules and pure state machines in `spec`, and centralize repeated
+  guards and worker loops.
 - **Pure IPC, shared session.** Define wire types once in Rust, generate UI
-  bindings (committed; gate fails if stale), and keep `ipc` depending only on
-  `domain`. Put session/host glue above `core` so the native shell and test
-  harness share one entry path.
+  bindings (committed; gate fails if stale), and keep the contract depending only
+  on the vocabulary. Put host glue above the runtime so the native shell and
+  test harness share one entry path.
 - **Single ownership of concerns.** Rust owns truth (UI mirrors state + pending
   actions); one writer actor owns SQLite writes (reads use a pool); one client
   per external service owns auth, rate limits, retries, and error mapping;
@@ -201,8 +201,10 @@ Assume every `.await` lets the world change.
 
 - **Product:** Supermonkey, a keyboard-first Gmail client for macOS (Tauri 2,
   React 19 + React Compiler, TypeScript 7, Tailwind 4, Vite+, Rust + SQLite).
-- **Spec:** Behavior lives in the E2E suite (`e2e/*.spec.ts`) and Rust tests
-  (no separate spec doc). Behavior changes start by updating or adding a test.
+- **Spec:** `src-tauri/src/spec` is the part meant to be read by a person: the
+  wire contract and the vocabulary. The E2E suite (`e2e/*.spec.ts`) and Rust
+  tests pin behavior (no separate spec doc). Behavior changes start by updating
+  or adding a test.
 - **Commands:** Use `vp` (Vite+) for JS tooling — never `npm`, `pnpm`, or `npx`.
   Run `cargo` from `src-tauri/`.
 
@@ -218,17 +220,22 @@ Assume every `.await` lets the world change.
 
 - **Layout:**
   - `src-tauri/src` (edges checked by `src-tauri/tests/architecture.rs`):
-    `domain/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
-    `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
-    `gmail/` (client, quota scheduler, OAuth, token file),
-    `store/` (schema, queries, search, contacts, writer actor, read pool),
-    `ipc/` (pure wire types generated into `src/bindings`),
-    `core/` (engine, writer state, actions, subscriptions, drafts, outbox, listings,
-    snooze, network, notifications, unwanted, attachments, sync workers),
-    `session/` (`Session`, `Host`, optional `web` bridge),
-    `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
-    `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture),
-    `bin/` (`e2e-server`, `perf-fixture`).
+    - `spec/` (reviewed; no I/O crates, never mentions `impl_`):
+      `contract/` (wire types generated into `src/bindings`),
+      `vocabulary/` (newtypes, mail/draft models, views, splits, snooze, contacts,
+      query language).
+    - `impl_/` (everything else):
+      `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
+      `gmail/` (client, quota scheduler, OAuth, token file),
+      `store/` (schema, queries, search, contacts, writer actor, read pool),
+      `runtime/` (core, writer state, actions, drafts, outbox, listings, snooze,
+      network, notifications, unwanted, attachments),
+      `screens.rs` (subscriptions and what each one shows),
+      `sync/` (account workers, ingest, op queues, outbox, drafts),
+      `host/` (`Session`, `Host`, optional `web` bridge),
+      `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
+      `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture).
+    - `bin/` (`e2e-server`, `perf-fixture`).
   - `src-tauri/crates/sm-fake-gmail`: standalone in-process fake Gmail server.
   - `src/`: UI (`store/`, `keyboard/`, `ui/`, `compose/`, `ipc/`); design tokens
     in `src/theme.css`. `src/ui/UntrustedFrame.tsx` is the single path for mail
