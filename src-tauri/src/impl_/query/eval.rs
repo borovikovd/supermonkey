@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use super::parse::{TokenKind, lex};
 use super::{Expr, Field, Scope, Term};
-use crate::spec::vocabulary::{Addr, Identity, LabelId, LabelSet, MessageFacts, SystemLabel};
+use crate::spec::mail::MessageFacts;
+use crate::spec::vocabulary::{Addr, Identity, LabelId, LabelSet, SystemLabel};
 
 #[derive(Debug)]
 pub struct MatchTarget<'a> {

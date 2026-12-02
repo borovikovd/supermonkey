@@ -231,3 +231,56 @@ pub(super) fn json_col_opt<T: DeserializeOwned>(
 pub(super) fn id_list<T: Serialize>(ids: &[T]) -> Result<String, StoreError> {
     to_json(ids)
 }
+
+#[cfg(test)]
+impl Db<'_> {
+    pub(crate) fn dump(self) -> Result<Vec<String>, StoreError> {
+        const TABLES: [&str; 18] = [
+            "meta",
+            "accounts",
+            "labels",
+            "splits",
+            "split_overrides",
+            "threads",
+            "thread_labels",
+            "messages",
+            "attachments",
+            "messages_fts",
+            "contacts",
+            "contact_sources",
+            "drafts",
+            "outbox",
+            "ops",
+            "undo_entries",
+            "notices",
+            "settings",
+        ];
+        let mut out = Vec::new();
+        for table in TABLES {
+            let sql = if table == "messages_fts" {
+                "SELECT rowid FROM messages_fts".to_owned()
+            } else {
+                format!("SELECT * FROM {table}")
+            };
+            let mut stmt = self
+                .0
+                .prepare(&sql)
+                .map_err(StoreError::sql("dump table"))?;
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([]).map_err(StoreError::sql("dump table"))?;
+            let mut lines = Vec::new();
+            while let Some(row) = rows.next().map_err(StoreError::sql("dump table"))? {
+                let mut cells = Vec::with_capacity(cols);
+                for idx in 0..cols {
+                    let value: rusqlite::types::Value =
+                        row.get(idx).map_err(StoreError::sql("dump table"))?;
+                    cells.push(format!("{value:?}"));
+                }
+                lines.push(format!("{table}: {}", cells.join(" | ")));
+            }
+            lines.sort();
+            out.extend(lines);
+        }
+        Ok(out)
+    }
+}

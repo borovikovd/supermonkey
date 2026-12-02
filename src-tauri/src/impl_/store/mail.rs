@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Row, params};
 
 use crate::impl_::query::Router;
+use crate::spec::mail::{MessageFacts, Thread, is_live};
 use crate::spec::vocabulary::{
     AccountId, Addr, AttachmentId, DraftId, GmailAttachmentId, GmailMessageId, GmailThreadId,
-    HistoryId, LabelId, LabelSet, MessageFacts, MessageId, Millis, Rev, SplitId, SystemLabel,
-    Thread, ThreadId, View,
+    HistoryId, LabelId, LabelSet, MessageId, Millis, Rev, SplitId, SystemLabel, ThreadId, View,
 };
 
 use super::sql::{id_list, json_col, to_json};
@@ -970,8 +970,7 @@ impl WriteTx<'_> {
             return Ok(Some(msg.thread));
         }
         let rev = self.stamp();
-        let is_live =
-            !msg.is_draft && !labels.has(SystemLabel::Trash) && !labels.has(SystemLabel::Spam);
+        let is_live = is_live(msg.is_draft, labels);
         let encoded = to_json(labels)?;
         self.read().execute(
             "UPDATE messages SET label_ids = ?2, is_live = ?3, rev = ?4 WHERE id = ?1",
@@ -1262,9 +1261,7 @@ struct EncodedMessage {
 impl EncodedMessage {
     fn encode(msg: &NewMessage, rev: Rev) -> Result<Self, StoreError> {
         Ok(Self {
-            is_live: !msg.is_draft
-                && !msg.labels.has(SystemLabel::Trash)
-                && !msg.labels.has(SystemLabel::Spam),
+            is_live: is_live(msg.is_draft, &msg.labels),
             rev,
             to: to_json(&msg.to)?,
             cc: to_json(&msg.cc)?,

@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::impl_::store::{Commit, Db};
 use crate::spec::contract::{ChannelMessage, RejectReason, Rejection, SubKey};
+use crate::spec::triage::{MessageChange, ThreadChange};
 use crate::spec::vocabulary::{
-    AccountId, ActionNo, DraftId, GmailDraftId, GmailMessageId, HistoryId, LabelId, MessageChange,
-    Millis, Rev, SubId, ThreadChange, ThreadId,
+    AccountId, ActionNo, DraftId, GmailDraftId, GmailMessageId, HistoryId, LabelId, Millis, Rev,
+    SubId, ThreadId,
 };
 
 use super::events::{Effect, EffectBus};

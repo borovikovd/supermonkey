@@ -1,4 +1,5 @@
-use super::{MessageFacts, PinKind, SplitId, SplitKind, SystemLabel};
+use super::{PinKind, SplitId, SplitKind, SystemLabel};
+use crate::spec::mail::MessageFacts;
 
 pub const IMPORTANT_POSITION: i32 = 10_000;
 pub const OTHER_POSITION: i32 = 20_000;

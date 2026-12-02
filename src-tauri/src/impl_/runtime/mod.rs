@@ -1,12 +1,16 @@
 pub(crate) mod actions;
+#[cfg(test)]
+mod actions_old;
 pub(crate) mod attachments;
 mod commands;
+#[cfg(test)]
+mod differential;
 pub(crate) mod drafts;
 pub(crate) mod events;
 pub(crate) mod listings;
+mod mailbox;
 pub(crate) mod network;
 pub(crate) mod notify;
-pub(crate) mod outbox;
 pub(crate) mod snooze;
 pub(crate) mod tasks;
 pub(crate) mod unwanted;

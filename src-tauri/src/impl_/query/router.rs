@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use super::{MatchTarget, Query, RuleError};
+use crate::spec::mail::{MessageFacts, Thread};
 use crate::spec::vocabulary::{
-    Identity, LabelId, LabelSet, MessageFacts, Pin, PinKind, Split, SplitId, SplitKind, Thread,
-    email_domain, is_person_to_person,
+    Identity, LabelId, LabelSet, Pin, PinKind, Split, SplitId, SplitKind, email_domain,
+    is_person_to_person,
 };
 
 pub fn check_split_rule(query: &str) -> Result<(), RuleError> {

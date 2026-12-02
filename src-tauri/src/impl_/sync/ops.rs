@@ -8,8 +8,9 @@ use crate::impl_::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority 
 use crate::impl_::store::{
     NewNotice, OpRecord, Priority as StorePriority, ReadPool, StoreError, WriteTx,
 };
+use crate::spec::triage::ThreadChange;
 use crate::spec::vocabulary::{
-    AccountId, GmailMessageId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange,
+    AccountId, GmailMessageId, LabelId, OpId, OpKind, OpQueue, SystemLabel,
 };
 
 use super::outbox::execute_draft_op;

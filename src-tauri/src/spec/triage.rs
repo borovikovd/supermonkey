@@ -1,9 +1,95 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{
-    GmailMessageId, LabelId, LabelSet, MessageId, Millis, ModifyKind, SystemLabel, Thread, ThreadId,
+use super::accounts::ACCOUNT_GONE;
+use super::contract::{ModifyAction, SnoozeChange};
+use super::mail::{MessageFacts, Thread, ThreadState};
+use super::mailbox::{GmailChange, Mailbox, Verdict, refuse};
+use super::undo::UndoAction;
+use super::vocabulary::{
+    AccountId, GmailMessageId, LabelId, LabelSet, MessageId, Millis, ModifyKind, SystemLabel,
+    ThreadId,
 };
+
+pub fn change(mail: &mut dyn Mailbox, ask: ModifyAction) -> Verdict {
+    if !mail.has_account(ask.account)? {
+        return refuse(ACCOUNT_GONE);
+    }
+    let delta = match LabelDelta::new(ask.add, ask.remove) {
+        Ok(delta) => delta,
+        Err(err) => return refuse(err.to_string()),
+    };
+    let snooze_edit = ask.snooze.map(|s| match s {
+        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
+        SnoozeChange::Clear => SnoozeEdit::Clear,
+    });
+    let mut undoable = Vec::new();
+    for id in ask.threads {
+        let Some(now) = mail.thread(ask.account, id)? else {
+            continue;
+        };
+        let change = plan_modify(
+            ThreadModify {
+                thread_id: id,
+                thread: &now.thread,
+                kind: ask.kind,
+                snooze_before: now.snoozed_until,
+                snooze_edit,
+            },
+            &delta,
+        );
+        if change.is_noop() {
+            continue;
+        }
+        let gmail = GmailChange {
+            messages: &sent_to_gmail(&now.thread, &change, &delta),
+            add: delta.add(),
+            remove: delta.remove(),
+        };
+        mail.change_thread(ask.account, &now, &change, gmail)?;
+        if ask.undoable {
+            undoable.push(change);
+        }
+    }
+    if undoable.is_empty() {
+        return Ok(());
+    }
+    mail.offer_undo(ask.account, &UndoAction::Mail { threads: undoable })
+}
+
+pub fn revert(mail: &mut dyn Mailbox, account: AccountId, changes: Vec<ThreadChange>) -> Verdict {
+    for change in changes {
+        let Some(now) = mail.thread(account, change.thread)? else {
+            continue;
+        };
+        let back = change.undone(&now);
+        mail.revert_thread(account, &now, &back)?;
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn sent_to_gmail(
+    thread: &Thread,
+    change: &ThreadChange,
+    delta: &LabelDelta,
+) -> Vec<GmailMessageId> {
+    let changed = || change.messages.iter().map(|m| m.gmail_id.clone()).collect();
+    if change.messages.is_empty() || delta.adds_unread_only() {
+        return changed();
+    }
+    let leaves_trash = delta
+        .remove()
+        .iter()
+        .any(|l| l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id());
+    let scope: Vec<GmailMessageId> = thread
+        .messages()
+        .iter()
+        .filter(|m| !m.is_draft && (leaves_trash || m.is_live()))
+        .map(|m| m.gmail_id.clone())
+        .collect();
+    if scope.is_empty() { changed() } else { scope }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ModifyError {
@@ -152,6 +238,32 @@ impl ThreadChange {
             current
         }
     }
+
+    #[must_use]
+    pub fn undone(self, now: &ThreadState) -> Self {
+        let snooze_after = self.snooze_undone(now.snoozed_until);
+        let messages = self
+            .messages
+            .into_iter()
+            .filter_map(|change| {
+                let message = now
+                    .thread
+                    .messages()
+                    .iter()
+                    .find(|m| m.id == change.message)?;
+                let mut back = change.reverted(&message.labels)?;
+                back.added.sort_by(|a, b| a.0.cmp(&b.0));
+                back.removed.sort_by(|a, b| a.0.cmp(&b.0));
+                Some(back)
+            })
+            .collect();
+        Self {
+            thread: self.thread,
+            messages,
+            snooze_before: now.snoozed_until,
+            snooze_after,
+        }
+    }
 }
 
 #[must_use]
@@ -177,7 +289,7 @@ pub fn plan_modify(input: ThreadModify<'_>, delta: &LabelDelta) -> ThreadChange 
     }
 }
 
-fn push_change(out: &mut Vec<MessageChange>, msg: &super::MessageFacts, delta: &LabelDelta) {
+fn push_change(out: &mut Vec<MessageChange>, msg: &MessageFacts, delta: &LabelDelta) {
     let added: Vec<LabelId> = delta
         .add()
         .iter()

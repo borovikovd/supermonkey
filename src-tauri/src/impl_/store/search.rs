@@ -3,9 +3,8 @@ use std::collections::HashMap;
 use rusqlite::params;
 
 use crate::impl_::query::{ListRequirement, MatchTarget, Query, Scope};
-use crate::spec::vocabulary::{
-    AccountId, Addr, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId,
-};
+use crate::spec::mail::MessageFacts;
+use crate::spec::vocabulary::{AccountId, Addr, Identity, LabelId, Millis, SystemLabel, ThreadId};
 
 use super::sql::{id_list, json_col};
 use super::{CANDIDATE_LIMIT, Db, SEARCH_LIMIT, StoreError};

@@ -7,8 +7,7 @@ use uuid::Uuid;
 
 use crate::impl_::mime::{
     OutAttachment, Outgoing, QuoteSource, build_mime, data_images_to_cid, forward_quote_html,
-    forward_subject, html_to_text, is_valid_email, reply_quote_html, reply_subject, snippet_text,
-    text_to_html,
+    forward_subject, html_to_text, reply_quote_html, reply_subject, snippet_text, text_to_html,
 };
 use crate::impl_::store::{
     Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewDraft, StoreError, WriteTx,
@@ -597,34 +596,6 @@ pub(crate) fn draft_is_untouched(draft: &DraftRecord) -> bool {
     )
 }
 
-pub(crate) fn validate_sendable(draft: &DraftRecord) -> Result<(), String> {
-    let total = draft.to.len() + draft.cc.len() + draft.bcc.len();
-    if total == 0 {
-        return Err("Add a recipient".to_owned());
-    }
-    let mut bad = Vec::new();
-    for addr in draft.to.iter().chain(&draft.cc).chain(&draft.bcc) {
-        if !is_valid_email(&addr.email) {
-            bad.push(addr.email.as_str());
-        }
-    }
-    if bad.len() == 1 {
-        return Err(format!("Not sent: {} isn't a valid email address", bad[0]));
-    }
-    if bad.len() > 1 {
-        return Err(format!("Fix these addresses: {}", bad.join(", ")));
-    }
-    if let Some(from) = &draft.from
-        && !is_valid_email(&from.email)
-    {
-        return Err(format!(
-            "Not sent: {} isn't a valid email address",
-            from.email
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn build_draft_mime(
     draft: &DraftRecord,
     identity: &Identity,
@@ -750,45 +721,6 @@ mod tests {
         let merged = merge_attachments(existing, incoming, Rev(4));
         let ids: Vec<&str> = merged.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["a3", "a2"]);
-    }
-
-    #[test]
-    fn validate_sendable_reports_exact_recipient_messages() {
-        let mut draft = DraftRecord {
-            id: DraftId("d1".to_owned()),
-            account: AccountId(1),
-            kind: DraftKind::New,
-            reply_all: false,
-            thread: None,
-            target: None,
-            started_on_latest: false,
-            from: None,
-            to: Vec::new(),
-            cc: Vec::new(),
-            bcc: Vec::new(),
-            subject: String::new(),
-            body_html: String::new(),
-            snippet: String::new(),
-            quote_html: None,
-            attachments: Vec::new(),
-            in_reply_to: None,
-            references: Vec::new(),
-            updated_at: Millis(0),
-            lifecycle: DraftLifecycle::kept(),
-            rev: Rev(1),
-            in_outbox: false,
-        };
-        assert_eq!(validate_sendable(&draft).unwrap_err(), "Add a recipient");
-        draft.to = vec![Addr::new("not-an-email")];
-        assert_eq!(
-            validate_sendable(&draft).unwrap_err(),
-            "Not sent: not-an-email isn't a valid email address"
-        );
-        draft.cc = vec![Addr::new("also-bad")];
-        assert_eq!(
-            validate_sendable(&draft).unwrap_err(),
-            "Fix these addresses: not-an-email, also-bad"
-        );
     }
 
     #[test]

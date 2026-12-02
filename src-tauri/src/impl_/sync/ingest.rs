@@ -9,9 +9,10 @@ use crate::impl_::store::{
     ContactSighting, MessageBodyWrite, NewAttachment, NewMessage, Priority as StorePriority,
     ReadPool, StoreError, WriteTx, Writer,
 };
+use crate::spec::mail::Thread;
 use crate::spec::vocabulary::{
     AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, Identity, LabelId, LabelSet, Millis,
-    OpKind, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
+    OpKind, Rev, SystemLabel, ThreadId, gmail_draft_aim, is_forward_subject,
 };
 
 use crate::impl_::runtime::actions::schedule_draft_upsert;

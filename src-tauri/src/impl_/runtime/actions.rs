@@ -1,29 +1,22 @@
-use std::collections::HashMap;
-
 use crate::impl_::query::Query;
-use crate::impl_::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
+use crate::impl_::store::{Db, NewNotice, NewOp, StoreError, UndoAction, WriteTx};
 use crate::spec::contract::{
-    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
-    SubKey, Submitted,
+    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SplitInfo, SubKey, Submitted,
 };
+use crate::spec::mail::MessageFacts;
 use crate::spec::vocabulary::{
-    AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, MessageFacts, Millis,
-    OpKind, OutboxId, PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread,
-    ThreadChange, ThreadModify, UndoEntryId, plan_modify,
+    AccountId, ActionNo, DraftId, LabelId, OpKind, OutboxId, PinKind, Split, SplitId, SubId,
+    UndoEntryId,
 };
+use crate::spec::{sending, triage, undo};
 
 use super::drafts::{
     CreateDraftArgs, apply_update_fields, build_new_draft, draft_is_untouched,
-    has_carried_sources_needing_download, validate_sendable,
+    has_carried_sources_needing_download,
 };
 use super::events::Effect;
-use super::outbox::{OutboxCommand, OutboxEvent, OutboxSnapshot, step as step_outbox};
-use super::writer_state::{
-    CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef,
-    TrashSentOpPayload, WriterState,
-};
-
-pub(crate) const SEND_DELAY_MS: i64 = 10_000;
+use super::mailbox::{Stopped, run};
+use super::writer_state::{CreateLabelOpPayloadRef, DraftOpPayloadRef, SubOp, WriterState};
 
 #[derive(Debug)]
 struct ActionReject {
@@ -61,6 +54,18 @@ impl From<StoreError> for StepErr {
 impl From<ActionReject> for StepErr {
     fn from(value: ActionReject) -> Self {
         Self::Reject(value)
+    }
+}
+
+impl From<Stopped> for StepErr {
+    fn from(value: Stopped) -> Self {
+        match value {
+            Stopped::Refused(refusal) => {
+                let (message, reason) = refusal.into_parts();
+                Self::Reject(ActionReject { message, reason })
+            }
+            Stopped::Store(err) => Self::Store(err),
+        }
     }
 }
 
@@ -129,7 +134,9 @@ fn apply_one(
             Ok(())
         }
         Action::Modify(m) => apply_modify(tx, state, n, m),
-        Action::Undo { account, entry } => apply_undo(tx, state, account, entry),
+        Action::Undo { account, entry } => Ok(run(tx, state, n, false, |mail| {
+            undo::undo(mail, account, entry)
+        })?),
         Action::CreateLabel {
             account,
             id,
@@ -138,9 +145,13 @@ fn apply_one(
         } => apply_create_label(tx, state, n, account, &id, &name, apply),
         Action::SaveDraft { draft, save } => apply_save_draft(tx, state, draft, save),
         Action::CloseComposer { draft } => apply_close_composer(tx, state, draft),
-        Action::SendDraft { draft } => apply_send_draft(tx, state, n, draft),
+        Action::SendDraft { draft } => Ok(run(tx, state, n, false, |mail| {
+            sending::send(mail, &draft)
+        })?),
         Action::DiscardDraft { draft } => apply_discard_draft(tx, state, draft),
-        Action::CloseToast { outbox } => apply_close_toast(tx, state, outbox),
+        Action::CloseToast { outbox } => Ok(run(tx, state, n, false, |mail| {
+            sending::close_toast(mail, outbox)
+        })?),
         Action::AckNotice { notice } => {
             tx.delete_notice(notice)?;
             Ok(())
@@ -247,125 +258,13 @@ fn apply_subscribe(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "modify plans per-thread label and snooze deltas, queues ops, and records undo atomically"
-)]
 fn apply_modify(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     n: ActionNo,
     m: ModifyAction,
 ) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), m.account)?;
-    let delta = LabelDelta::new(m.add, m.remove).map_err(|e| ActionReject::other(e.to_string()))?;
-    let snooze_edit = m.snooze.map(|s| match s {
-        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
-        SnoozeChange::Clear => SnoozeEdit::Clear,
-    });
-    let mut changes = Vec::new();
-    let mut any_op = false;
-
-    for tid in m.threads {
-        let Some(row) = tx.read().thread_row(tid)? else {
-            continue;
-        };
-        if row.account != m.account {
-            continue;
-        }
-        let msgs = tx.read().thread_messages(tid)?;
-        let thread = Thread::new(msgs.into_iter().map(into_message_facts).collect());
-        let change = plan_modify(
-            ThreadModify {
-                thread_id: tid,
-                thread: &thread,
-                kind: m.kind,
-                snooze_before: row.snooze_until,
-                snooze_edit,
-            },
-            &delta,
-        );
-        if change.is_noop() {
-            continue;
-        }
-
-        let by_id: HashMap<_, _> = thread.messages().iter().map(|msg| (msg.id, msg)).collect();
-        let mut changed_ids: Vec<&GmailMessageId> = Vec::with_capacity(change.messages.len());
-        for mc in &change.messages {
-            if let Some(msg) = by_id.get(&mc.message) {
-                let labels = mc.apply(&msg.labels);
-                tx.set_message_labels(msg.id, &labels)?;
-                changed_ids.push(&msg.gmail_id);
-            }
-        }
-        if change.snooze_after != change.snooze_before {
-            tx.set_thread_snooze(tid, change.snooze_after)?;
-        }
-        tx.derive_thread(tid)?;
-
-        let gmail_msg_ids: Vec<&GmailMessageId> = if changed_ids.is_empty() {
-            Vec::new()
-        } else if delta.adds_unread_only() {
-            changed_ids
-        } else {
-            let includes_trashed = delta.remove().iter().any(|l| {
-                l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id()
-            });
-            let scope_ids: Vec<&GmailMessageId> = thread
-                .messages()
-                .iter()
-                .filter(|msg| !msg.is_draft && (includes_trashed || msg.is_live()))
-                .map(|msg| &msg.gmail_id)
-                .collect();
-            if scope_ids.is_empty() {
-                changed_ids
-            } else {
-                scope_ids
-            }
-        };
-
-        if !gmail_msg_ids.is_empty() {
-            let payload = ModifyOpPayloadRef {
-                thread: tid,
-                gmail_msg_ids: &gmail_msg_ids,
-                add: delta.add(),
-                remove: delta.remove(),
-                revert: ThreadChangeRef {
-                    thread: change.thread,
-                    messages: &change.messages,
-                    snooze_before: change.snooze_before,
-                    snooze_after: change.snooze_after,
-                },
-            };
-            tx.queue_op(&NewOp {
-                account: m.account,
-                action: Some(n),
-                kind: OpKind::Modify,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &payload,
-            })?;
-            any_op = true;
-        }
-        if m.undoable {
-            changes.push(change);
-        }
-    }
-
-    if m.undoable && !changes.is_empty() {
-        tx.record_undo(
-            UndoEntryId(n.0),
-            m.account,
-            None,
-            &UndoAction::Mail { threads: changes },
-        )?;
-    }
-    if any_op {
-        state.emit(Effect::KickOps(m.account));
-    }
-    state.emit(Effect::KickSnooze);
-    state.emit(Effect::RefreshBadge);
-    Ok(())
+    Ok(run(tx, state, n, true, |mail| triage::change(mail, m))?)
 }
 
 #[expect(
@@ -403,193 +302,6 @@ fn apply_create_label(
     if let Some(modify) = apply {
         apply_modify(tx, state, n, modify)?;
     }
-    Ok(())
-}
-
-fn apply_undo(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    account: AccountId,
-    entry: UndoEntryId,
-) -> Result<(), StepErr> {
-    let _acct = require_account(tx.read(), account)?;
-    let Some(rec) = tx.read().undo_entry(account, entry)? else {
-        return Err(ActionReject::other("That change can no longer be undone").into());
-    };
-    tx.delete_undo(account, entry)?;
-    match rec.action {
-        UndoAction::Mail { threads } => undo_modify(tx, state, account, threads),
-        UndoAction::Pin {
-            pin_kind,
-            value,
-            previous,
-        } => {
-            let still_there = match previous {
-                Some(split) => tx
-                    .read()
-                    .splits(account)?
-                    .iter()
-                    .any(|s| s.id == split)
-                    .then_some(split),
-                None => None,
-            };
-            if let Some(split) = still_there {
-                tx.set_pin(account, pin_kind, &value, split)?;
-            } else {
-                tx.remove_pin(account, pin_kind, &value)?;
-            }
-            Ok(())
-        }
-        UndoAction::Send { outbox } => undo_send(tx, state, account, outbox),
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "undo modify reverts label changes grouped by delta and restores prior snooze timestamps"
-)]
-fn undo_modify(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    account: AccountId,
-    changes: Vec<ThreadChange>,
-) -> Result<(), StepErr> {
-    let mut any_op = false;
-    for change in changes {
-        let Some(row) = tx.read().thread_row(change.thread)? else {
-            continue;
-        };
-        if row.account != account {
-            continue;
-        }
-        let prev_before_undo = row.snooze_until;
-        let snooze_now = change.snooze_undone(prev_before_undo);
-        let tid = change.thread;
-        let msgs = tx.read().thread_messages(tid)?;
-        let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id, m)).collect();
-        let mut revert_msgs = Vec::with_capacity(change.messages.len());
-
-        for mc in change.messages {
-            let Some(msg) = by_id.get(&mc.message) else {
-                continue;
-            };
-            let Some(mut rev_mc) = mc.reverted(&msg.labels) else {
-                continue;
-            };
-            let labels = rev_mc.apply(&msg.labels);
-            tx.set_message_labels(msg.id, &labels)?;
-            rev_mc.added.sort_by(|a, b| a.0.cmp(&b.0));
-            rev_mc.removed.sort_by(|a, b| a.0.cmp(&b.0));
-            revert_msgs.push(rev_mc);
-        }
-        tx.set_thread_snooze(tid, snooze_now)?;
-        tx.derive_thread(tid)?;
-
-        let mut by_delta: HashMap<(&[LabelId], &[LabelId]), Vec<&GmailMessageId>> = HashMap::new();
-        for rev_mc in &revert_msgs {
-            by_delta
-                .entry((rev_mc.added.as_slice(), rev_mc.removed.as_slice()))
-                .or_default()
-                .push(&rev_mc.gmail_id);
-        }
-
-        for ((add, remove), gmail_msg_ids) in by_delta {
-            let payload = ModifyOpPayloadRef {
-                thread: tid,
-                gmail_msg_ids: &gmail_msg_ids,
-                add,
-                remove,
-                revert: ThreadChangeRef {
-                    thread: tid,
-                    messages: &revert_msgs,
-                    snooze_before: prev_before_undo,
-                    snooze_after: snooze_now,
-                },
-            };
-            tx.queue_op(&NewOp {
-                account,
-                action: None,
-                kind: OpKind::Modify,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &payload,
-            })?;
-            any_op = true;
-        }
-    }
-    if any_op {
-        state.emit(Effect::KickOps(account));
-    }
-    state.emit(Effect::KickSnooze);
-    state.emit(Effect::RefreshBadge);
-    Ok(())
-}
-
-fn undo_send(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    account: AccountId,
-    outbox: OutboxId,
-) -> Result<(), StepErr> {
-    let Some(mut rec) = tx.read().outbox_row(outbox)? else {
-        return Err(ActionReject::other("That change can no longer be undone").into());
-    };
-    let snap = outbox_snapshot(&rec.item);
-    let (next, cmd) = step_outbox(snap, OutboxEvent::UndoRequested);
-    match cmd {
-        OutboxCommand::CancelToDraft { .. } => {
-            tx.delete_outbox(outbox)?;
-            keep_cancelled_send_as_draft(tx, state, &rec.item)?;
-        }
-        OutboxCommand::Persist => {
-            if let Some(next_snap) = next {
-                apply_outbox_snapshot(&mut rec.item, next_snap);
-                tx.update_outbox(&rec.item)?;
-                state.emit(Effect::KickOutbox(account));
-            }
-        }
-        OutboxCommand::TrashSentAndDelete { message_id } => {
-            tx.delete_outbox(outbox)?;
-            tx.delete_draft(&rec.item.draft)?;
-            state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-            trash_local_sent_message(tx, account, &message_id)?;
-            tx.queue_op(&NewOp {
-                account,
-                action: None,
-                kind: OpKind::TrashMessage,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &TrashSentOpPayload {
-                    gmail_msg_id: message_id,
-                },
-            })?;
-            state.emit(Effect::KickOps(account));
-            state.emit(Effect::RefreshBadge);
-        }
-        OutboxCommand::DeleteRowAndUndo => {
-            tx.delete_outbox(outbox)?;
-            tx.delete_draft(&rec.item.draft)?;
-            state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-        }
-        OutboxCommand::None | OutboxCommand::FetchSentThread { .. } | OutboxCommand::RetrySend => {}
-    }
-    Ok(())
-}
-
-fn trash_local_sent_message(
-    tx: &mut WriteTx<'_>,
-    account: AccountId,
-    gmail_msg_id: &GmailMessageId,
-) -> Result<(), StoreError> {
-    let Some(msg) = tx.read().message_by_gmail(account, gmail_msg_id)? else {
-        return Ok(());
-    };
-    let labels = msg
-        .labels
-        .without(&[SystemLabel::Inbox.label_id()])
-        .and(&[SystemLabel::Trash.label_id()]);
-    tx.set_message_labels(msg.id, &labels)?;
-    tx.derive_thread(msg.thread)?;
     Ok(())
 }
 
@@ -708,44 +420,6 @@ fn apply_close_composer(
     Ok(())
 }
 
-fn apply_send_draft(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    n: ActionNo,
-    draft: DraftId,
-) -> Result<(), StepErr> {
-    let Some(mut rec) = tx.read().draft(&draft)? else {
-        return Err(ActionReject::other("That draft is gone").into());
-    };
-    if rec.in_outbox {
-        return Err(ActionReject::other("That draft is already sending").into());
-    }
-    if let Err(msg) = validate_sendable(&rec) {
-        return Err(ActionReject::other(msg).into());
-    }
-    state.stage_sub(SubOp::DropComposer(draft));
-    rec.lifecycle.keep();
-    rec.lifecycle.gmail_change_skipped = false;
-    tx.put_draft(&rec.as_write())?;
-    tx.delete_draft_upserts(rec.account, &rec.id)?;
-    let send_after = Millis(state.clock.now().0.saturating_add(SEND_DELAY_MS));
-    let outbox_id = tx.insert_outbox(NewOutbox {
-        account: rec.account,
-        draft: rec.id,
-        thread: rec.thread,
-        send_after,
-        gmail_draft_id: None,
-    })?;
-    tx.record_undo(
-        UndoEntryId(n.0),
-        rec.account,
-        Some(outbox_id),
-        &UndoAction::Send { outbox: outbox_id },
-    )?;
-    state.emit(Effect::KickOutbox(rec.account));
-    Ok(())
-}
-
 fn apply_discard_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
@@ -785,51 +459,6 @@ fn discard_draft_record(
         state.emit(Effect::KickOps(rec.account));
     }
     state.emit(Effect::RemoveDraftFiles(rec.id));
-    Ok(())
-}
-
-fn apply_close_toast(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    outbox: OutboxId,
-) -> Result<(), StepErr> {
-    let Some(mut rec) = tx.read().outbox_row(outbox)? else {
-        return Ok(());
-    };
-    let snap = outbox_snapshot(&rec.item);
-    let (next, cmd) = step_outbox(snap, OutboxEvent::ToastClosed);
-    match cmd {
-        OutboxCommand::DeleteRowAndUndo => {
-            tx.delete_undo_for_outbox(rec.item.account, outbox)?;
-            let awaiting_thread_msg = rec.item.thread.is_some()
-                && rec.item.sent_message_id.as_ref().is_some_and(|gmid| {
-                    tx.read()
-                        .message_by_gmail(rec.item.account, gmid)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                });
-            if awaiting_thread_msg {
-                rec.item.toast_closed = true;
-                tx.update_outbox(&rec.item)?;
-            } else {
-                tx.delete_outbox(outbox)?;
-                tx.delete_draft(&rec.item.draft)?;
-                state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-            }
-        }
-        OutboxCommand::Persist => {
-            if let Some(next_snap) = next {
-                apply_outbox_snapshot(&mut rec.item, next_snap);
-                tx.update_outbox(&rec.item)?;
-            }
-        }
-        OutboxCommand::None
-        | OutboxCommand::CancelToDraft { .. }
-        | OutboxCommand::TrashSentAndDelete { .. }
-        | OutboxCommand::FetchSentThread { .. }
-        | OutboxCommand::RetrySend => {}
-    }
     Ok(())
 }
 
@@ -950,7 +579,7 @@ fn apply_remove_account(
     Ok(())
 }
 
-fn keep_cancelled_send_as_draft(
+pub(crate) fn keep_cancelled_send_as_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     item: &crate::impl_::store::OutboxItem,
@@ -970,7 +599,7 @@ pub(crate) fn restore_draft_from_outbox(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     outbox: OutboxId,
-    notice: Option<&super::outbox::OutboxNotice>,
+    notice: Option<&crate::spec::outbox::OutboxNotice>,
 ) -> Result<(), StoreError> {
     let Some(rec) = tx.read().outbox_row(outbox)? else {
         return Ok(());
@@ -980,10 +609,10 @@ pub(crate) fn restore_draft_from_outbox(
     keep_cancelled_send_as_draft(tx, state, &rec.item)?;
     if let Some(n) = notice {
         let (kind, msg) = match n {
-            super::outbox::OutboxNotice::Undone => {
+            crate::spec::outbox::OutboxNotice::Undone => {
                 (crate::spec::vocabulary::NoticeKind::SendUndone, "")
             }
-            super::outbox::OutboxNotice::Failed(m) => {
+            crate::spec::outbox::OutboxNotice::Failed(m) => {
                 (crate::spec::vocabulary::NoticeKind::SendFailed, m.as_str())
             }
         };
@@ -999,31 +628,7 @@ pub(crate) fn restore_draft_from_outbox(
 }
 
 #[must_use]
-pub(crate) fn outbox_snapshot(item: &crate::impl_::store::OutboxItem) -> OutboxSnapshot {
-    OutboxSnapshot {
-        state: item.state,
-        undo_requested: item.undo_requested,
-        toast_closed: item.toast_closed,
-        delayed: item.delayed,
-        gmail_draft_id: item.gmail_draft_id.clone(),
-        sent_message_id: item.sent_message_id.clone(),
-    }
-}
-
-pub(crate) fn apply_outbox_snapshot(
-    item: &mut crate::impl_::store::OutboxItem,
-    snap: OutboxSnapshot,
-) {
-    item.state = snap.state;
-    item.undo_requested = snap.undo_requested;
-    item.toast_closed = snap.toast_closed;
-    item.delayed = snap.delayed;
-    item.gmail_draft_id = snap.gmail_draft_id;
-    item.sent_message_id = snap.sent_message_id;
-}
-
-#[must_use]
-fn into_message_facts(rec: crate::impl_::store::MessageRecord) -> MessageFacts {
+pub(crate) fn into_message_facts(rec: crate::impl_::store::MessageRecord) -> MessageFacts {
     MessageFacts {
         id: rec.id,
         gmail_id: rec.gmail_id,

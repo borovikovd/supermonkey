@@ -3,10 +3,11 @@ use std::collections::HashSet;
 use rusqlite::{Row, params};
 use serde::Serialize;
 
+use crate::spec::undo::UndoAction;
 use crate::spec::vocabulary::{
     AccountId, ActionNo, Addr, DraftAttachmentItem, DraftDefaults, DraftId, DraftKind,
     DraftLifecycle, DraftRecord, DraftStage, DraftWait, GmailDraftId, MessageId, Millis, OpId,
-    OpKind, OpQueue, OutboxId, OutboxItem, OutboxState, Rev, ThreadId, UndoAction, UndoEntryId,
+    OpKind, OpQueue, OutboxId, OutboxItem, OutboxState, Rev, ThreadId, UndoEntryId,
 };
 
 use super::sql::{id_list, json_col, json_col_opt, to_json};

@@ -187,6 +187,10 @@ fn spec_reads_nothing_from_impl_and_does_no_io() {
             boilerplate || !mentions(&prod, "macro_rules!"),
             "spec/ rule files must not define macros (found in {rel})"
         );
+        assert!(
+            boilerplate || rel == "spec/mod.rs" || !mentions(&prod, "#[cfg(test)]"),
+            "spec/ rule files keep their tests in tests/spec (found in {rel})"
+        );
         if rel.starts_with("spec/vocabulary/") {
             assert!(
                 !mentions(&prod, "crate::spec::contract"),

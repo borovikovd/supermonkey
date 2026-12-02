@@ -134,7 +134,8 @@ Assume every `.await` lets the world change.
   hide `Arc` or `Box` behind a type alias; take `&Arc<T>` only to clone into a
   task. Use `parking_lot` locks; justify any async mutex held across `.await`.
 - **Clear types.** Wrap IDs and units in newtypes (convert only at SQL/serde/IPC
-  edges). Avoid single-implementation traits. Return slices or `Cow` from
+  edges). Avoid single-implementation traits (the one exception is
+  `spec::mailbox::Mailbox`, see Project specifics). Return slices or `Cow` from
   parsers. Read helpers take a DB handle, not app context.
 - **Explicit errors and clean logs.** Return errors or log with context (`let _ =`
   only for closed channels). Emit one-line event logs without user content or
@@ -202,9 +203,20 @@ Assume every `.await` lets the world change.
 - **Product:** Supermonkey, a keyboard-first Gmail client for macOS (Tauri 2,
   React 19 + React Compiler, TypeScript 7, Tailwind 4, Vite+, Rust + SQLite).
 - **Spec:** `src-tauri/src/spec` is the part meant to be read by a person: the
-  wire contract and the vocabulary. The E2E suite (`e2e/*.spec.ts`) and Rust
-  tests pin behavior (no separate spec doc). Behavior changes start by updating
-  or adding a test.
+  wire contract, the vocabulary, and one file per feature that states its rules,
+  numbers and user-visible texts. The E2E suite (`e2e/*.spec.ts`) and Rust tests
+  pin behavior (no separate spec doc). Behavior changes start by updating or
+  adding a test.
+- **Writing a rule:** a rule in `spec/` is a table (`views.rs`), a plain
+  decision function (`sendable`), a state machine (`outbox.rs`), or a short
+  script for a user action written against `spec::mailbox::Mailbox`
+  (`sending::send`). `Mailbox` is the one list of verbs rules may use;
+  `impl_/runtime/mailbox.rs` is its only implementation, and each verb there
+  owns its storage writes, Gmail op and wake-ups, so a rule never mentions them.
+  Rule files carry no tests (they live in `src-tauri/tests/spec/`), no macros,
+  no `async` and no locks. Add a verb only for something no existing verb
+  says; keep decisions out of `impl_`. Action handlers still in
+  `impl_/runtime/actions.rs` have not been moved yet.
 - **Commands:** Use `vp` (Vite+) for JS tooling — never `npm`, `pnpm`, or `npx`.
   Run `cargo` from `src-tauri/`.
 
@@ -222,16 +234,22 @@ Assume every `.await` lets the world change.
   - `src-tauri/src` (edges checked by `src-tauri/tests/architecture.rs`):
     - `spec/` (reviewed; no I/O crates, never mentions `impl_`):
       `contract/` (wire types generated into `src/bindings`),
-      `vocabulary/` (newtypes, mail/draft/outbox/undo records, views, splits,
-      snooze presets, contacts).
+      `vocabulary/` (newtypes, draft and outbox records, addressing, splits,
+      snooze presets, contacts),
+      `mailbox.rs` (the verbs rules may use),
+      `mail.rs` (live message, thread labels and digest),
+      `views.rs` (what each view lists and in what order),
+      `triage.rs` (label and snooze changes, what goes to Gmail),
+      `undo.rs`, `sending.rs` (send, undo send, close toast),
+      `outbox.rs` (sending state machine), `splits.rs`, `accounts.rs`.
     - `impl_/` (everything else):
       `query/` (search and split-rule language, split router),
       `snooze_text.rs` (free-text snooze times),
       `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
       `gmail/` (client, quota scheduler, OAuth, token file),
       `store/` (schema, queries, search, contacts, writer actor, read pool),
-      `runtime/` (core, writer state, actions, drafts, outbox, listings, snooze,
-      network, notifications, unwanted, attachments),
+      `runtime/` (core, writer state, the `Mailbox` verbs, actions, drafts,
+      listings, snooze, network, notifications, unwanted, attachments),
       `screens.rs` (subscriptions and what each one shows),
       `sync/` (account workers, ingest, op queues, outbox, drafts),
       `host/` (`Session`, `Host`, optional `web` bridge),
@@ -245,8 +263,8 @@ Assume every `.await` lets the world change.
     parent listeners; its CSP executes nothing).
 - **Tests:** E2E tests live in `e2e/*.spec.ts` using `e2e/app.ts`,
   `e2e/control.ts`, and `e2e/seeds.ts` (`app.advance()`, `app.settle()`).
-  Rust invariant/chaos tests live in `src-tauri/tests/invariants.rs` and
-  `src-tauri/tests/engine.rs`; static and mirror checks (`checks/*.test.ts`,
+  Rule tests live in `src-tauri/tests/spec/`; Rust invariant/chaos tests live in
+  `src-tauri/tests/invariants.rs` and `src-tauri/tests/engine.rs`; static and mirror checks (`checks/*.test.ts`,
   `src/store/mirror-core.test.ts`) run fast via `vp run check:static`.
 - **Releases:** `.github/workflows/release.yml` manages a "release X.Y.Z" PR on
   `main` (merged only by the user) using `GOOGLE_OAUTH_CLIENT_JSON`. Versions

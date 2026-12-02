@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AccountId, Addr, AttachmentId, DraftId, DraftKind, DraftWait, GmailAttachmentId, GmailDraftId,
-    GmailMessageId, GmailThreadId, MessageId, Millis, Rev, Thread, ThreadId, is_forward_subject,
+    GmailMessageId, GmailThreadId, MessageId, Millis, Rev, ThreadId, is_forward_subject,
 };
+use crate::spec::mail::Thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DraftContentRef<'a> {
@@ -353,7 +354,8 @@ impl DraftRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::vocabulary::{LabelSet, MessageFacts, SystemLabel};
+    use crate::spec::mail::MessageFacts;
+    use crate::spec::vocabulary::{LabelSet, SystemLabel};
 
     fn defaults() -> DraftDefaults {
         DraftDefaults {

@@ -4,7 +4,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::impl_::store::{NewOp, Priority as StorePriority, ReadPool, StoreError, Writer};
-use crate::spec::vocabulary::{OpKind, SystemLabel, ThreadChange};
+use crate::spec::mail::is_live;
+use crate::spec::triage::ThreadChange;
+use crate::spec::vocabulary::{OpKind, SystemLabel};
 
 use super::events::Effect;
 use super::tasks::{Activity, Clock, Kick, WaitOutcome};
@@ -23,11 +25,7 @@ pub(crate) async fn wake_due_snoozes(
                 let msgs = tx.read().thread_messages(tid)?;
                 let mut gmail_msg_ids = Vec::new();
                 for msg in msgs {
-                    if !msg.is_draft
-                        && !msg.labels.has(SystemLabel::Trash)
-                        && !msg.labels.has(SystemLabel::Spam)
-                        && !msg.labels.has(SystemLabel::Inbox)
-                    {
+                    if is_live(msg.is_draft, &msg.labels) && !msg.labels.has(SystemLabel::Inbox) {
                         let next = msg.labels.and(&[SystemLabel::Inbox.label_id()]);
                         tx.set_message_labels(msg.id, &next)?;
                         gmail_msg_ids.push(msg.gmail_id);

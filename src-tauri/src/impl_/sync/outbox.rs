@@ -17,13 +17,11 @@ use super::drafts::download_carried_draft_attachments;
 use super::ops::{OpOutcome, apply_worker_outcome, classify_error, delete_op_now, wait_kick};
 use super::queue::FetchPriority;
 use super::worker::AccountSlot;
-use crate::impl_::runtime::actions::{
-    apply_outbox_snapshot, outbox_snapshot, restore_draft_from_outbox,
-};
+use crate::impl_::runtime::actions::restore_draft_from_outbox;
 use crate::impl_::runtime::drafts::build_draft_mime;
 use crate::impl_::runtime::events::Effect;
-use crate::impl_::runtime::outbox::{OutboxCommand, OutboxEvent, step as step_outbox};
 use crate::impl_::runtime::writer_state::{DraftOpPayload, DraftOpPayloadRef, TrashSentOpPayload};
+use crate::spec::outbox::{OutboxCommand, OutboxEvent, OutboxSnapshot, step as step_outbox};
 
 fn ready_outbox_rows(slot: &AccountSlot) -> Vec<OutboxRecord> {
     slot.pool
@@ -549,11 +547,11 @@ async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecor
                             tx.put_draft(&rec.as_write())?;
                         }
                         if let Some(mut ob) = tx.read().outbox_row(outbox_id)? {
-                            let snap = outbox_snapshot(&ob.item);
+                            let snap = OutboxSnapshot::of(&ob.item);
                             let (next, _) =
                                 step_outbox(snap, OutboxEvent::DraftWritten(draft_id_copy));
                             if let Some(n) = next {
-                                apply_outbox_snapshot(&mut ob.item, n);
+                                n.write_to(&mut ob.item);
                                 tx.update_outbox(&ob.item)?;
                             }
                         }
@@ -746,20 +744,20 @@ async fn apply_outbox_event(
             let Some(mut rec) = tx.read().outbox_row(outbox_id)? else {
                 return Ok::<_, StoreError>(OutboxStep::Other);
             };
-            let snap = outbox_snapshot(&rec.item);
+            let snap = OutboxSnapshot::of(&rec.item);
             let (next, cmd) = step_outbox(snap, event);
             let step = match cmd {
                 OutboxCommand::None => OutboxStep::Other,
                 OutboxCommand::Persist => {
                     if let Some(n) = next {
-                        apply_outbox_snapshot(&mut rec.item, n);
+                        n.write_to(&mut rec.item);
                         tx.update_outbox(&rec.item)?;
                     }
                     OutboxStep::Persist
                 }
                 OutboxCommand::RetrySend => {
                     if let Some(n) = next {
-                        apply_outbox_snapshot(&mut rec.item, n);
+                        n.write_to(&mut rec.item);
                         tx.update_outbox(&rec.item)?;
                     }
                     OutboxStep::RetrySend
@@ -796,7 +794,7 @@ async fn apply_outbox_event(
                 }
                 OutboxCommand::FetchSentThread { .. } => {
                     if let Some(n) = next {
-                        apply_outbox_snapshot(&mut rec.item, n);
+                        n.write_to(&mut rec.item);
                         tx.update_outbox(&rec.item)?;
                     } else {
                         tx.delete_undo_for_outbox(acct, outbox_id)?;

@@ -13,11 +13,12 @@ use supermonkey_lib::impl_::store::{
     Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
 };
 use supermonkey_lib::spec::contract::{Command, Submitted};
+use supermonkey_lib::spec::mail::{MessageFacts, Thread};
 use supermonkey_lib::spec::vocabulary::snooze::{snooze_options, snooze_picker};
 use supermonkey_lib::spec::vocabulary::{
     AccountId, Addr, GmailMessageId, GmailThreadId, IMPORTANT_POSITION, Identity, LabelId,
-    MessageFacts, MessageId, Millis, OTHER_POSITION, Pin, SendAsAddress, Split, SplitId, SplitKind,
-    SystemLabel, Thread, ThreadId,
+    MessageId, Millis, OTHER_POSITION, Pin, SendAsAddress, Split, SplitId, SplitKind, SystemLabel,
+    ThreadId,
 };
 
 struct OracleMsg {

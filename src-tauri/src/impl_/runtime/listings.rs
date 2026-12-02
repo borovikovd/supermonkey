@@ -12,9 +12,8 @@ use crate::impl_::gmail::{
 use crate::impl_::query::{Query, gmail_query};
 use crate::impl_::store::{Priority as StorePriority, ReadPool, StoreError, Writer};
 use crate::spec::contract::SubKey;
-use crate::spec::vocabulary::{
-    AccountId, GmailListing, GmailThreadId, PageToken, SubId, SystemLabel, ThreadId,
-};
+use crate::spec::views::GmailListing;
+use crate::spec::vocabulary::{AccountId, GmailThreadId, PageToken, SubId, SystemLabel, ThreadId};
 
 use super::network::Network;
 use super::tasks::{Activity, Clock, Tasks};

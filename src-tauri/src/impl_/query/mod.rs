@@ -169,8 +169,9 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::spec::mail::MessageFacts;
     use crate::spec::vocabulary::{
-        Addr, GmailMessageId, Identity, LabelId, LabelSet, MessageFacts, MessageId, SystemLabel,
+        Addr, GmailMessageId, Identity, LabelId, LabelSet, MessageId, SystemLabel,
     };
 
     fn sample_msg() -> MessageFacts {

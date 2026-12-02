@@ -1,2 +1,11 @@
+pub mod accounts;
 pub mod contract;
+pub mod mail;
+pub mod mailbox;
+pub mod outbox;
+pub mod sending;
+pub mod splits;
+pub mod triage;
+pub mod undo;
+pub mod views;
 pub mod vocabulary;

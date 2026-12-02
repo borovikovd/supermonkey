@@ -29,7 +29,8 @@ pub use mail::{
 pub use queues::{DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxRecord, UndoRecord};
 pub use sql::Db;
 
-pub use crate::spec::vocabulary::{DraftAttachmentItem, DraftRecord, OutboxItem, UndoAction};
+pub use crate::spec::undo::UndoAction;
+pub use crate::spec::vocabulary::{DraftAttachmentItem, DraftRecord, OutboxItem};
 
 pub const SCHEMA_VERSION: i32 = 8;
 pub const SEARCH_LIMIT: usize = 500;
