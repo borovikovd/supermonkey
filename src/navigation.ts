@@ -85,16 +85,7 @@ export function markReadOnOpen(thread: number) {
   const { account } = chrome();
   const row = rowOf(String(thread));
   if (account === null || (row && !row.unread)) return;
-  act({
-    type: "modify",
-    account,
-    kind: "read",
-    threads: [thread],
-    add: [],
-    remove: ["UNREAD"],
-    snooze: null,
-    undoable: false,
-  });
+  act({ type: "triage", account, threads: [thread], intent: { kind: "seen" } });
 }
 
 function markReadWhenLoaded(thread: number) {

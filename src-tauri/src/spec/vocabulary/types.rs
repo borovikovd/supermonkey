@@ -217,6 +217,12 @@ impl SystemLabel {
     }
 }
 
+impl From<SystemLabel> for LabelId {
+    fn from(label: SystemLabel) -> Self {
+        label.label_id()
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct LabelSet(BTreeSet<LabelId>);
@@ -427,24 +433,6 @@ db_enum! {
         SendFailed => "send_failed",
         SendUndone => "send_undone",
         DraftGone => "draft_gone",
-    }
-}
-
-db_enum! {
-    #[derive(TS)]
-    #[ts(export)]
-    pub enum ModifyKind("modify kind") {
-        Done => "done",
-        ReturnToInbox => "return_to_inbox",
-        Snooze => "snooze",
-        Trash => "trash",
-        Spam => "spam",
-        Star => "star",
-        Unstar => "unstar",
-        Read => "read",
-        Unread => "unread",
-        Label => "label",
-        RemoveLabel => "remove_label",
     }
 }
 

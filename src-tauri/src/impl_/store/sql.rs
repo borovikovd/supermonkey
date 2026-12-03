@@ -7,9 +7,9 @@ use serde::de::DeserializeOwned;
 
 use crate::spec::vocabulary::{
     AccountId, ActionNo, AttachmentId, DraftId, DraftKind, DraftWait, GmailAttachmentId,
-    GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, ModifyKind,
-    NoticeId, NoticeKind, OpId, OpKind, OutboxId, OutboxState, PinKind, Rev, SettingKey, SplitId,
-    SplitKind, SyncStatus, ThreadId, UndoEntryId,
+    GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId,
+    NoticeKind, OpId, OpKind, OutboxId, OutboxState, PinKind, Rev, SettingKey, SplitId, SplitKind,
+    SyncStatus, ThreadId, UndoEntryId,
 };
 
 use super::StoreError;
@@ -100,7 +100,6 @@ sql_text_enum!(
     PinKind,
     SyncStatus,
     NoticeKind,
-    ModifyKind,
     SettingKey,
     OpKind,
     DraftWait

@@ -1,12 +1,13 @@
 use crate::impl_::query::Query;
 use crate::impl_::store::{Db, NewNotice, NewOp, StoreError, UndoAction, WriteTx};
 use crate::spec::contract::{
-    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SplitInfo, SubKey, Submitted,
+    Action, DraftSave, Intent, RejectReason, Rejection, Setting, SplitInfo, SubKey, Submitted,
+    Triage,
 };
 use crate::spec::mail::MessageFacts;
 use crate::spec::vocabulary::{
     AccountId, ActionNo, DraftId, LabelId, OpKind, OutboxId, PinKind, Split, SplitId, SubId,
-    UndoEntryId,
+    ThreadId, UndoEntryId,
 };
 use crate::spec::{sending, triage, undo};
 
@@ -133,7 +134,7 @@ fn apply_one(
             state.emit(Effect::Unsubscribe(sub));
             Ok(())
         }
-        Action::Modify(m) => apply_modify(tx, state, n, m),
+        Action::Triage(ask) => apply_triage(tx, state, n, ask),
         Action::Undo { account, entry } => Ok(run(tx, state, n, false, |mail| {
             undo::undo(mail, account, entry)
         })?),
@@ -141,8 +142,8 @@ fn apply_one(
             account,
             id,
             name,
-            apply,
-        } => apply_create_label(tx, state, n, account, &id, &name, apply),
+            threads,
+        } => apply_create_label(tx, state, n, account, id, &name, threads),
         Action::SaveDraft { draft, save } => apply_save_draft(tx, state, draft, save),
         Action::CloseComposer { draft } => apply_close_composer(tx, state, draft),
         Action::SendDraft { draft } => Ok(run(tx, state, n, false, |mail| {
@@ -258,13 +259,13 @@ fn apply_subscribe(
     Ok(())
 }
 
-fn apply_modify(
+fn apply_triage(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     n: ActionNo,
-    m: ModifyAction,
+    ask: Triage,
 ) -> Result<(), StepErr> {
-    Ok(run(tx, state, n, true, |mail| triage::change(mail, m))?)
+    Ok(run(tx, state, n, true, |mail| triage::change(mail, ask))?)
 }
 
 #[expect(
@@ -276,16 +277,16 @@ fn apply_create_label(
     state: &mut WriterState,
     n: ActionNo,
     account: AccountId,
-    id: &LabelId,
+    id: LabelId,
     name: &str,
-    apply: Option<ModifyAction>,
+    threads: Vec<ThreadId>,
 ) -> Result<(), StepErr> {
     let _acct = require_account(tx.read(), account)?;
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(ActionReject::other("Label name cannot be empty").into());
     }
-    tx.create_local_label(account, id, trimmed)?;
+    tx.create_local_label(account, &id, trimmed)?;
     state.freshness.bump_labels(account);
     tx.queue_op(&NewOp {
         account,
@@ -294,15 +295,25 @@ fn apply_create_label(
         draft_id: None,
         gmail_draft_id: None,
         payload: &CreateLabelOpPayloadRef {
-            local_id: id,
+            local_id: &id,
             name: trimmed,
         },
     })?;
     state.emit(Effect::KickOps(account));
-    if let Some(modify) = apply {
-        apply_modify(tx, state, n, modify)?;
+    if threads.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let intent = Intent::Label { label: id };
+    apply_triage(
+        tx,
+        state,
+        n,
+        Triage {
+            account,
+            threads,
+            intent,
+        },
+    )
 }
 
 fn apply_save_draft(

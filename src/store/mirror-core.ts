@@ -1,3 +1,4 @@
+import { LABEL, TRIAGE_TABLE } from "../bindings/TriageTable";
 import type {
   AccountSummary,
   Action,
@@ -5,11 +6,12 @@ import type {
   ChannelMessage,
   ConversationData,
   DraftState,
+  Intent,
   ListEntry,
   ListMove,
   ListRow,
-  ModifyAction,
   SubKey,
+  Triage,
   View,
 } from "../ipc/types";
 
@@ -218,13 +220,13 @@ export const viewLabel = (view: View): string | null => {
   }
 };
 
-function removesFrom(m: ModifyAction, key: SubKey): boolean {
+function removesFrom({ intent }: Triage, key: SubKey): boolean {
   if (key.type === "search") {
-    return m.kind === "trash" || m.kind === "spam";
+    return intent.kind === "trash" || intent.kind === "spam";
   }
   if (key.type !== "list") return false;
   const v = key.view.kind;
-  switch (m.kind) {
+  switch (intent.kind) {
     case "done":
       return v === "inbox" || v === "snoozed";
     case "returnToInbox":
@@ -237,49 +239,46 @@ function removesFrom(m: ModifyAction, key: SubKey): boolean {
       return v !== "spam";
     case "unstar":
       return v === "starred";
-    case "removeLabel": {
-      const label = viewLabel(key.view);
-      return label !== null && m.remove.includes(label);
-    }
+    case "removeLabel":
+      return viewLabel(key.view) === intent.label;
     case "label":
     case "read":
+    case "seen":
     case "star":
     case "unread":
       return false;
   }
 }
 
-function modifyOf(a: Action): ModifyAction | null {
-  if (a.type === "modify") return a;
-  if (a.type === "createLabel") return a.apply;
+function triageOf(a: Action): Triage | null {
+  if (a.type === "triage") return a;
+  if (a.type === "createLabel" && a.threads.length > 0) {
+    return { account: a.account, threads: a.threads, intent: { kind: "label", label: a.id } };
+  }
   return null;
 }
 
-function flag(m: ModifyAction, label: string, current: boolean): boolean {
-  if (m.add.includes(label)) return true;
-  if (m.remove.includes(label)) return false;
-  return current;
+function labelsOf(intent: Intent, change: "add" | "remove"): readonly string[] {
+  const labels = TRIAGE_TABLE[intent.kind][change];
+  return "label" in intent ? labels.map((l) => (l === LABEL ? intent.label : l)) : labels;
 }
 
-function patchRow(row: ListRow, m: ModifyAction): ListRow {
+function patchRow(row: ListRow, { intent }: Triage): ListRow {
+  const added = labelsOf(intent, "add");
+  const removed = labelsOf(intent, "remove");
   const labels = new Set(row.labels);
-  for (const l of m.remove) labels.delete(l);
-  for (const l of m.add) labels.add(l);
+  for (const l of removed) labels.delete(l);
+  for (const l of added) labels.add(l);
+  const flag = (label: string, current: boolean) =>
+    added.includes(label) || (!removed.includes(label) && current);
   let snoozeUntil = row.snoozeUntil;
-  if (m.snooze?.kind === "set") snoozeUntil = m.snooze.at;
-  else if (
-    m.snooze?.kind === "clear" ||
-    m.kind === "done" ||
-    m.kind === "trash" ||
-    m.kind === "spam"
-  ) {
-    snoozeUntil = null;
-  }
+  if (intent.kind === "snooze") snoozeUntil = intent.until;
+  else if (TRIAGE_TABLE[intent.kind].snooze === "clear") snoozeUntil = null;
   return {
     ...row,
     labels: [...labels],
-    unread: flag(m, "UNREAD", row.unread),
-    starred: flag(m, "STARRED", row.starred),
+    unread: flag("UNREAD", row.unread),
+    starred: flag("STARRED", row.starred),
     snoozeUntil,
   };
 }
@@ -311,7 +310,8 @@ export function undoTarget(s: MirrorState, account: number): number | null {
       if (i >= 0) entries.splice(i, 1);
       continue;
     }
-    const addsEntry = (a.type === "modify" && a.undoable) || a.type === "pin";
+    const addsEntry =
+      (a.type === "triage" && TRIAGE_TABLE[a.intent.kind].undoable) || a.type === "pin";
     if (addsEntry && a.account === account) entries.push(n);
   }
   return entries.length > 0 ? Math.max(...entries) : null;
@@ -332,7 +332,7 @@ export function viewList(s: MirrorState, subId: string): ListView {
     }
   };
   for (const { action: a } of s.pending) {
-    const m = modifyOf(a);
+    const m = triageOf(a);
     if (m) {
       for (const t of m.threads) {
         const k = String(t);
@@ -366,8 +366,8 @@ export function viewList(s: MirrorState, subId: string): ListView {
 }
 
 function recordRemovals(s: MirrorState, p: Pending): Removal[] {
-  const m = modifyOf(p.action);
-  if (!m?.undoable) return [];
+  const m = triageOf(p.action);
+  if (!m || !TRIAGE_TABLE[m.intent.kind].undoable) return [];
   const drop = new Set(m.threads.map(String));
   const out: Removal[] = [];
   for (const [subId, sub] of Object.entries(s.subs)) {

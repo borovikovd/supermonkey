@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use crate::impl_::query::Query;
 use crate::impl_::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
 use crate::spec::contract::{
-    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
-    SubKey, Submitted,
+    Action, DraftSave, Intent, RejectReason, Rejection, Setting, SplitInfo, SubKey, Submitted,
+    Triage,
 };
 use crate::spec::mail::{MessageFacts, Thread};
-use crate::spec::triage::{LabelDelta, SnoozeEdit, ThreadChange, ThreadModify, plan_modify};
+use crate::spec::triage::{MessageChange, SnoozeEdit, ThreadChange};
 use crate::spec::vocabulary::{
     AccountId, ActionNo, DraftId, GmailMessageId, LabelId, Millis, OpKind, OutboxId, PinKind,
-    Split, SplitId, SubId, SystemLabel, UndoEntryId,
+    Split, SplitId, SubId, SystemLabel, ThreadId, UndoEntryId,
 };
 
 use super::drafts::{
@@ -129,14 +129,25 @@ fn apply_one(
             state.emit(Effect::Unsubscribe(sub));
             Ok(())
         }
-        Action::Modify(m) => apply_modify(tx, state, n, m),
+        Action::Triage(ask) => apply_modify(tx, state, n, as_sent_before(ask)),
         Action::Undo { account, entry } => apply_undo(tx, state, account, entry),
         Action::CreateLabel {
             account,
             id,
             name,
-            apply,
-        } => apply_create_label(tx, state, n, account, &id, &name, apply),
+            threads,
+        } => {
+            let apply = (!threads.is_empty()).then(|| ModifyAction {
+                account,
+                kind: ModifyKind::Label,
+                threads,
+                add: vec![id.clone()],
+                remove: Vec::new(),
+                snooze: None,
+                undoable: true,
+            });
+            apply_create_label(tx, state, n, account, &id, &name, apply)
+        }
         Action::SaveDraft { draft, save } => apply_save_draft(tx, state, draft, save),
         Action::CloseComposer { draft } => apply_close_composer(tx, state, draft),
         Action::SendDraft { draft } => apply_send_draft(tx, state, n, draft),
@@ -260,10 +271,7 @@ fn apply_modify(
 ) -> Result<(), StepErr> {
     let _acct = require_account(tx.read(), m.account)?;
     let delta = LabelDelta::new(m.add, m.remove).map_err(|e| ActionReject::other(e.to_string()))?;
-    let snooze_edit = m.snooze.map(|s| match s {
-        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
-        SnoozeChange::Clear => SnoozeEdit::Clear,
-    });
+    let snooze_edit = m.snooze.map(|SnoozeChange::Set(at)| SnoozeEdit::Set(at));
     let mut changes = Vec::new();
     let mut any_op = false;
 
@@ -1076,4 +1084,186 @@ fn validate_sendable(draft: &crate::impl_::store::DraftRecord) -> Result<(), Str
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifyKind {
+    Done,
+    ReturnToInbox,
+    Snooze,
+    Trash,
+    Spam,
+    Star,
+    Unstar,
+    Read,
+    Unread,
+    Label,
+    RemoveLabel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnoozeChange {
+    Set(Millis),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModifyAction {
+    account: AccountId,
+    kind: ModifyKind,
+    threads: Vec<ThreadId>,
+    add: Vec<LabelId>,
+    remove: Vec<LabelId>,
+    snooze: Option<SnoozeChange>,
+    undoable: bool,
+}
+
+fn as_sent_before(ask: Triage) -> ModifyAction {
+    use ModifyKind as K;
+    let l =
+        |ids: &[&str]| -> Vec<LabelId> { ids.iter().map(|id| LabelId((*id).to_owned())).collect() };
+    let snooze = if let Intent::Snooze { until } = &ask.intent {
+        Some(SnoozeChange::Set(*until))
+    } else {
+        None
+    };
+    let undoable = !matches!(ask.intent, Intent::Seen);
+    let (kind, add, remove) = match ask.intent {
+        Intent::Done => (K::Done, l(&[]), l(&["INBOX", "UNREAD"])),
+        Intent::ReturnToInbox => (K::ReturnToInbox, l(&["INBOX"]), l(&["TRASH", "SPAM"])),
+        Intent::Trash => (K::Trash, l(&["TRASH"]), l(&["INBOX", "SPAM"])),
+        Intent::Spam => (K::Spam, l(&["SPAM"]), l(&["INBOX", "TRASH"])),
+        Intent::Snooze { .. } => (K::Snooze, l(&[]), l(&["INBOX"])),
+        Intent::Star => (K::Star, l(&["STARRED"]), l(&[])),
+        Intent::Unstar => (K::Unstar, l(&[]), l(&["STARRED"])),
+        Intent::Read | Intent::Seen => (K::Read, l(&[]), l(&["UNREAD"])),
+        Intent::Unread => (K::Unread, l(&["UNREAD"]), l(&[])),
+        Intent::Label { label } => (K::Label, vec![label], l(&[])),
+        Intent::RemoveLabel { label } => (K::RemoveLabel, l(&[]), vec![label]),
+    };
+    ModifyAction {
+        account: ask.account,
+        kind,
+        threads: ask.threads,
+        add,
+        remove,
+        snooze,
+        undoable,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum ModifyError {
+    #[error("UNREAD can't be mixed with other label changes")]
+    UnreadMixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelDelta {
+    add: Vec<LabelId>,
+    remove: Vec<LabelId>,
+}
+
+impl LabelDelta {
+    fn new(add: Vec<LabelId>, remove: Vec<LabelId>) -> Result<Self, ModifyError> {
+        let adds_unread = add.iter().any(|l| l.0 == SystemLabel::Unread.id());
+        let has_other = add
+            .iter()
+            .chain(&remove)
+            .any(|l| l.0 != SystemLabel::Unread.id());
+        if adds_unread && has_other {
+            return Err(ModifyError::UnreadMixed);
+        }
+        Ok(Self { add, remove })
+    }
+
+    fn add(&self) -> &[LabelId] {
+        &self.add
+    }
+
+    fn remove(&self) -> &[LabelId] {
+        &self.remove
+    }
+
+    fn adds_unread_only(&self) -> bool {
+        self.remove.is_empty()
+            && !self.add.is_empty()
+            && self.add.iter().all(|l| l.0 == SystemLabel::Unread.id())
+    }
+}
+
+const fn snooze_after(
+    kind: ModifyKind,
+    current: Option<Millis>,
+    edit: Option<SnoozeEdit>,
+) -> Option<Millis> {
+    match edit {
+        Some(SnoozeEdit::Set(at)) => Some(at),
+        Some(SnoozeEdit::Clear) => None,
+        None => match kind {
+            ModifyKind::Done | ModifyKind::ReturnToInbox | ModifyKind::Trash | ModifyKind::Spam => {
+                None
+            }
+            ModifyKind::Snooze
+            | ModifyKind::Star
+            | ModifyKind::Unstar
+            | ModifyKind::Read
+            | ModifyKind::Unread
+            | ModifyKind::Label
+            | ModifyKind::RemoveLabel => current,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThreadModify<'a> {
+    thread_id: ThreadId,
+    thread: &'a Thread,
+    kind: ModifyKind,
+    snooze_before: Option<Millis>,
+    snooze_edit: Option<SnoozeEdit>,
+}
+
+fn plan_modify(input: ThreadModify<'_>, delta: &LabelDelta) -> ThreadChange {
+    let snooze_next = snooze_after(input.kind, input.snooze_before, input.snooze_edit);
+    let mut messages = Vec::new();
+
+    if delta.adds_unread_only() {
+        if let Some(target) = input.thread.latest_live() {
+            push_change(&mut messages, target, delta);
+        }
+    } else {
+        for msg in input.thread.messages().iter().filter(|m| !m.is_draft) {
+            push_change(&mut messages, msg, delta);
+        }
+    }
+
+    ThreadChange {
+        thread: input.thread_id,
+        messages,
+        snooze_before: input.snooze_before,
+        snooze_after: snooze_next,
+    }
+}
+
+fn push_change(out: &mut Vec<MessageChange>, msg: &MessageFacts, delta: &LabelDelta) {
+    let added: Vec<LabelId> = delta
+        .add()
+        .iter()
+        .filter(|l| !msg.labels.contains(l.as_str()))
+        .cloned()
+        .collect();
+    let removed: Vec<LabelId> = delta
+        .remove()
+        .iter()
+        .filter(|l| msg.labels.contains(l.as_str()))
+        .cloned()
+        .collect();
+    if !added.is_empty() || !removed.is_empty() {
+        out.push(MessageChange {
+            message: msg.id,
+            gmail_id: msg.gmail_id.clone(),
+            added,
+            removed,
+        });
+    }
 }

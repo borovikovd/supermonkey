@@ -3,8 +3,8 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::spec::vocabulary::{
-    AccountId, ActionNo, DraftId, LabelId, Millis, ModifyKind, NoticeId, OutboxId, PinKind,
-    SplitId, SubId, ThreadId, UndoEntryId,
+    AccountId, ActionNo, DraftId, LabelId, Millis, NoticeId, OutboxId, PinKind, SplitId, SubId,
+    ThreadId, UndoEntryId,
 };
 
 use super::{DraftSave, SplitInfo, SubKey};
@@ -69,7 +69,7 @@ pub enum Action {
     Unsubscribe {
         sub: SubId,
     },
-    Modify(ModifyAction),
+    Triage(Triage),
     Undo {
         account: AccountId,
         entry: UndoEntryId,
@@ -78,7 +78,8 @@ pub enum Action {
         account: AccountId,
         id: LabelId,
         name: String,
-        apply: Option<ModifyAction>,
+        #[ts(type = "number[]")]
+        threads: Vec<ThreadId>,
     },
     SaveDraft {
         draft: DraftId,
@@ -131,21 +132,27 @@ pub enum Setting {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct ModifyAction {
+pub struct Triage {
     pub account: AccountId,
-    pub kind: ModifyKind,
     #[ts(type = "number[]")]
     pub threads: Vec<ThreadId>,
-    pub add: Vec<LabelId>,
-    pub remove: Vec<LabelId>,
-    pub snooze: Option<SnoozeChange>,
-    pub undoable: bool,
+    pub intent: Intent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", content = "at", rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
-pub enum SnoozeChange {
-    Set(Millis),
-    Clear,
+pub enum Intent {
+    Done,
+    ReturnToInbox,
+    Trash,
+    Spam,
+    Snooze { until: Millis },
+    Star,
+    Unstar,
+    Read,
+    Unread,
+    Seen,
+    Label { label: LabelId },
+    RemoveLabel { label: LabelId },
 }

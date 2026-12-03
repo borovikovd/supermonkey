@@ -10,7 +10,7 @@ import {
   signInAgain,
   unsubscribeFrom,
 } from "./ipc/bridge";
-import type { ListRow, ModifyAction, ModifyKind } from "./ipc/types";
+import type { Intent, ListRow } from "./ipc/types";
 import { moveOn, openPalette } from "./navigation";
 import { fixedTargets, stillShown, targetsOf } from "./acting";
 import { useChrome } from "./store/chrome";
@@ -34,31 +34,13 @@ export function targets(): number[] {
   );
 }
 
-export function modify(
-  kind: ModifyKind,
-  add: string[],
-  remove: string[],
-  opts: {
-    snooze?: ModifyAction["snooze"];
-    account?: number;
-    threads?: number[];
-  } = {},
-) {
+export function triage(intent: Intent, opts: { account?: number; threads?: number[] } = {}) {
   const c = useChrome.getState();
   const account = opts.account ?? c.account;
   if (account === null) return;
   const threads = opts.threads ?? targets();
   if (threads.length === 0) return;
-  act({
-    type: "modify",
-    account,
-    kind,
-    threads,
-    add,
-    remove,
-    snooze: opts.snooze ?? null,
-    undoable: true,
-  });
+  act({ type: "triage", account, threads, intent });
   if (account !== c.account) return;
   c.setSelection([]);
   moveOn(threads);
@@ -85,50 +67,36 @@ function withRows(resolve: (acting: Acting) => void) {
     });
 }
 
-const isSnoozed = (threads: number[]) => threads.some((t) => rowOf(String(t))?.snoozeUntil != null);
-
 export const markDone = () => {
   if (currentView()?.kind === "done") return;
-  modify("done", [], ["INBOX", "UNREAD"]);
+  triage({ kind: "done" });
 };
 
-export const returnToInbox = () =>
-  withRows(({ account, threads }) => {
-    const rows = threads.map((t) => rowOf(String(t)));
-    const remove = ["TRASH", "SPAM"].filter((l) => rows.some((r) => r?.labels.includes(l)));
-    modify("returnToInbox", ["INBOX"], remove, {
-      account,
-      threads,
-      snooze: isSnoozed(threads) ? { kind: "clear" } : null,
-    });
-  });
+export const returnToInbox = () => triage({ kind: "returnToInbox" });
 
 export const trash = () => {
   if (currentView()?.kind === "trash") return;
-  modify("trash", ["TRASH"], ["INBOX", "SPAM"]);
+  triage({ kind: "trash" });
 };
 
 export const spam = () => {
   if (currentView()?.kind === "spam") return;
-  modify("spam", ["SPAM"], ["INBOX", "TRASH"]);
+  triage({ kind: "spam" });
 };
 
-export const snooze = (at: number) =>
-  modify("snooze", [], ["INBOX"], { snooze: { kind: "set", at } });
+export const snooze = (at: number) => triage({ kind: "snooze", until: at });
 
 const allHave = (threads: number[], field: "starred" | "unread") =>
   threads.every((id) => rowOf(String(id))?.[field]);
 
 export const toggleStar = () =>
   withRows((acting) => {
-    if (allHave(acting.threads, "starred")) modify("unstar", [], ["STARRED"], acting);
-    else modify("star", ["STARRED"], [], acting);
+    triage({ kind: allHave(acting.threads, "starred") ? "unstar" : "star" }, acting);
   });
 
 export const toggleRead = () =>
   withRows((acting) => {
-    if (allHave(acting.threads, "unread")) modify("read", [], ["UNREAD"], acting);
-    else modify("unread", ["UNREAD"], [], acting);
+    triage({ kind: allHave(acting.threads, "unread") ? "read" : "unread" }, acting);
   });
 
 export const allLabeled = (rows: readonly (ListRow | undefined)[], label: string) =>
@@ -140,8 +108,7 @@ export function applyLabel(labelId: string) {
       acting.threads.map((id) => rowOf(String(id))),
       labelId,
     );
-    if (all) modify("removeLabel", [], [labelId], acting);
-    else modify("label", [labelId], [], acting);
+    triage({ kind: all ? "removeLabel" : "label", label: labelId }, acting);
   });
 }
 
@@ -149,7 +116,7 @@ export function removeViewLabel() {
   const view = currentView();
   const label = view && view.kind !== "sent" ? viewLabel(view) : null;
   if (!label) return;
-  modify("removeLabel", [], [label]);
+  triage({ kind: "removeLabel", label });
 }
 
 export function undo() {
@@ -179,8 +146,7 @@ export async function unsubscribe(then: UnsubscribeThen) {
       return [];
     });
     const threads = same.includes(thread) ? same : [thread, ...same];
-    if (then === "done") modify("done", [], ["INBOX", "UNREAD"], { account, threads });
-    else modify("trash", ["TRASH"], ["INBOX", "SPAM"], { account, threads });
+    triage({ kind: then }, { account, threads });
   }
   try {
     const r = await unsubscribeFrom(account, thread);
@@ -201,7 +167,7 @@ export async function unsubscribe(then: UnsubscribeThen) {
 export async function block(thread: number, domain: boolean, asSpam = false) {
   const account = useChrome.getState().account;
   if (account === null) return;
-  if (asSpam) modify("spam", ["SPAM"], ["INBOX", "TRASH"], { account, threads: [thread] });
+  if (asSpam) triage({ kind: "spam" }, { account, threads: [thread] });
   try {
     const r = await blockSender(account, thread, domain);
     if (r.kind === "needsPermission") {
@@ -210,7 +176,7 @@ export async function block(thread: number, domain: boolean, asSpam = false) {
       });
       return;
     }
-    if (!asSpam) modify("trash", ["TRASH"], ["INBOX", "SPAM"], { account, threads: [thread] });
+    if (!asSpam) triage({ kind: "trash" }, { account, threads: [thread] });
     toast(`Blocked ${r.from}`);
   } catch (err: unknown) {
     toast.error(`Couldn't block: ${errorText(err)}`);

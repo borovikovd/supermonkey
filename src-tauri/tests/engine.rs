@@ -12,11 +12,11 @@ use supermonkey_lib::impl_::runtime::{
 };
 use supermonkey_lib::impl_::store::{NewMessage, Priority as StorePriority, StoreError};
 use supermonkey_lib::spec::contract::{
-    Action, AppEvent, ChannelMessage, ListEntry, ListMove, ModifyAction, NumberedAction,
-    RejectReason, SnoozeChange, SplitInfo, SubKey, SubUpdate, Submitted,
+    Action, AppEvent, ChannelMessage, Intent, ListEntry, ListMove, NumberedAction, RejectReason,
+    SplitInfo, SubKey, SubUpdate, Submitted, Triage,
 };
 use supermonkey_lib::spec::vocabulary::{
-    AccountId, ActionNo, Addr, Millis, ModifyKind, SplitId, SubId, SystemLabel,
+    AccountId, ActionNo, Addr, Millis, SplitId, SubId, SystemLabel,
 };
 
 #[derive(Default)]
@@ -207,14 +207,12 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
         }],
         deleted: vec![],
     };
-    let snooze = Action::Modify(ModifyAction {
+    let snooze = Action::Triage(Triage {
         account: acct_id,
-        kind: ModifyKind::Snooze,
         threads: vec![tid],
-        add: vec![],
-        remove: vec![SystemLabel::Inbox.label_id()],
-        snooze: Some(SnoozeChange::Set(Millis(1_060_000))),
-        undoable: true,
+        intent: Intent::Snooze {
+            until: Millis(1_060_000),
+        },
     });
 
     core.submit(vec![
@@ -866,33 +864,22 @@ fn random_modify_action(
     tid: supermonkey_lib::spec::vocabulary::ThreadId,
     now: Millis,
 ) -> Action {
-    let inbox = SystemLabel::Inbox.label_id();
-    let star = SystemLabel::Starred.label_id();
-    let unread = SystemLabel::Unread.label_id();
-    let trash = SystemLabel::Trash.label_id();
-    let (kind, add, remove, snooze) = match rng.pick(8) {
-        0 => (ModifyKind::Done, vec![], vec![inbox], None),
-        1 => (ModifyKind::ReturnToInbox, vec![inbox], vec![trash], None),
-        2 => (ModifyKind::Star, vec![star], vec![], None),
-        3 => (ModifyKind::Unstar, vec![], vec![star], None),
-        4 => (ModifyKind::Read, vec![], vec![unread], None),
-        5 => (ModifyKind::Unread, vec![unread], vec![], None),
-        6 => (ModifyKind::Trash, vec![trash], vec![inbox], None),
-        _ => (
-            ModifyKind::Snooze,
-            vec![],
-            vec![inbox],
-            Some(SnoozeChange::Set(Millis(now.0 + 3_600_000))),
-        ),
+    let intent = match rng.pick(8) {
+        0 => Intent::Done,
+        1 => Intent::ReturnToInbox,
+        2 => Intent::Star,
+        3 => Intent::Unstar,
+        4 => Intent::Read,
+        5 => Intent::Unread,
+        6 => Intent::Trash,
+        _ => Intent::Snooze {
+            until: Millis(now.0 + 3_600_000),
+        },
     };
-    Action::Modify(ModifyAction {
+    Action::Triage(Triage {
         account,
-        kind,
         threads: vec![tid],
-        add,
-        remove,
-        snooze,
-        undoable: true,
+        intent,
     })
 }
 

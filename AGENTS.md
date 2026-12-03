@@ -207,7 +207,8 @@ Assume every `.await` lets the world change.
   numbers and user-visible texts. The E2E suite (`e2e/*.spec.ts`) and Rust tests
   pin behavior (no separate spec doc). Behavior changes start by updating or
   adding a test.
-- **Writing a rule:** a rule in `spec/` is a table (`views.rs`), a plain
+- **Writing a rule:** a rule in `spec/` is a table (`views.rs`, the intent
+  table at the top of `triage.rs`), a plain
   decision function (`sendable`), a state machine (`outbox.rs`), or a short
   script for a user action written against `spec::mailbox::Mailbox`
   (`sending::send`). `Mailbox` is the one list of verbs rules may use;
@@ -239,7 +240,8 @@ Assume every `.await` lets the world change.
       `mailbox.rs` (the verbs rules may use),
       `mail.rs` (live message, thread labels and digest),
       `views.rs` (what each view lists and in what order),
-      `triage.rs` (label and snooze changes, what goes to Gmail),
+      `triage.rs` (what each triage intent does to labels and snooze, what goes
+      to Gmail),
       `undo.rs`, `sending.rs` (send, undo send, close toast),
       `outbox.rs` (sending state machine), `splits.rs`, `accounts.rs`.
     - `impl_/` (everything else):
@@ -263,7 +265,8 @@ Assume every `.await` lets the world change.
     parent listeners; its CSP executes nothing).
 - **Tests:** E2E tests live in `e2e/*.spec.ts` using `e2e/app.ts`,
   `e2e/control.ts`, and `e2e/seeds.ts` (`app.advance()`, `app.settle()`).
-  Rule tests live in `src-tauri/tests/spec/`; Rust invariant/chaos tests live in
+  Rule tests live in `src-tauri/tests/spec/`; `src-tauri/tests/bindings.rs` writes
+  the tables the UI reads from the rules (`src/bindings/TriageTable.ts`); Rust invariant/chaos tests live in
   `src-tauri/tests/invariants.rs` and `src-tauri/tests/engine.rs`; static and mirror checks (`checks/*.test.ts`,
   `src/store/mirror-core.test.ts`) run fast via `vp run check:static`.
 - **Releases:** `.github/workflows/release.yml` manages a "release X.Y.Z" PR on

@@ -15,11 +15,9 @@ use crate::spec::vocabulary::{
 };
 
 pub use crate::spec::vocabulary::{
-    Addr, DraftKind, ModifyKind, NoticeKind, OutboxState, PinKind, SplitKind, SyncStatus, View,
+    Addr, DraftKind, NoticeKind, OutboxState, PinKind, SplitKind, SyncStatus, View,
 };
-pub use actions::{
-    Action, ModifyAction, NumberedAction, Setting, SnoozeChange, Submitted, Unreadable,
-};
+pub use actions::{Action, Intent, NumberedAction, Setting, Submitted, Triage, Unreadable};
 pub use subs::{ChannelMessage, RejectReason, Rejection, SubKey, SubUpdate};
 pub use types::{
     AccountInfo, AccountSummary, AppState, AttachmentInfo, ConversationData, DraftAttachment,

@@ -6,8 +6,8 @@ import type {
   ListEntry,
   ListMove,
   ListRow,
-  ModifyAction,
   SubKey,
+  Triage,
 } from "../ipc/types";
 import {
   addPending,
@@ -86,24 +86,36 @@ function serverInboxIds(srv: ServerModel): ListEntry[] {
     .map((id) => ({ key: String(id), split: 1 }));
 }
 
+const SERVER_DOES: Partial<
+  Record<Triage["intent"]["kind"], { add: string[]; remove: string[]; undoable: boolean }>
+> = {
+  done: { add: [], remove: ["INBOX", "UNREAD"], undoable: true },
+  trash: { add: ["TRASH"], remove: ["INBOX", "SPAM"], undoable: true },
+  star: { add: ["STARRED"], remove: [], undoable: true },
+  read: { add: [], remove: ["UNREAD"], undoable: true },
+  seen: { add: [], remove: ["UNREAD"], undoable: false },
+};
+
 function applyActionToServer(srv: ServerModel, n: number, action: Action): ListRow[] {
   srv.rev += 1;
   srv.ack = Math.max(srv.ack, n);
   const touched: ListRow[] = [];
-  if (action.type === "modify") {
+  if (action.type === "triage") {
+    const does = SERVER_DOES[action.intent.kind];
+    if (!does) throw new Error(`the model server does not know ${action.intent.kind}`);
     const prevLabels = new Map<number, string[]>();
     for (const tid of action.threads) {
       const cur = srv.rows.get(tid);
       if (!cur) continue;
       prevLabels.set(tid, [...cur.labels]);
       const next = new Set(cur.labels);
-      for (const l of action.remove) next.delete(l);
-      for (const l of action.add) next.add(l);
+      for (const l of does.remove) next.delete(l);
+      for (const l of does.add) next.add(l);
       const updated = makeRow(tid, srv.rev, [...next]);
       srv.rows.set(tid, updated);
       touched.push(updated);
     }
-    if (action.undoable) srv.undo.push({ id: n, prevLabels });
+    if (does.undoable) srv.undo.push({ id: n, prevLabels });
   } else if (action.type === "undo") {
     const idx = srv.undo.findIndex((u) => u.id === action.entry);
     if (idx >= 0) {
@@ -120,60 +132,10 @@ function applyActionToServer(srv: ServerModel, n: number, action: Action): ListR
   return touched;
 }
 
-function randomModify(next: () => number, tid: number): ModifyAction {
-  const roll = next() % 5;
-  switch (roll) {
-    case 0:
-      return {
-        account: 1,
-        kind: "done",
-        threads: [tid],
-        add: [],
-        remove: ["INBOX"],
-        snooze: null,
-        undoable: true,
-      };
-    case 1:
-      return {
-        account: 1,
-        kind: "trash",
-        threads: [tid],
-        add: ["TRASH"],
-        remove: ["INBOX"],
-        snooze: null,
-        undoable: true,
-      };
-    case 2:
-      return {
-        account: 1,
-        kind: "star",
-        threads: [tid],
-        add: ["STARRED"],
-        remove: [],
-        snooze: null,
-        undoable: true,
-      };
-    case 3:
-      return {
-        account: 1,
-        kind: "read",
-        threads: [tid],
-        add: [],
-        remove: ["UNREAD"],
-        snooze: null,
-        undoable: true,
-      };
-    default:
-      return {
-        account: 1,
-        kind: "unread",
-        threads: [tid],
-        add: ["UNREAD"],
-        remove: [],
-        snooze: null,
-        undoable: false,
-      };
-  }
+function randomTriage(next: () => number, tid: number): Triage {
+  const kinds = ["done", "trash", "star", "read", "seen"] as const;
+  const kind = kinds[next() % kinds.length] ?? "seen";
+  return { account: 1, threads: [tid], intent: { kind } };
 }
 
 function makeSubChannel(
@@ -271,7 +233,7 @@ test("mirror preserves unacked removals across partial acks and converges to ser
         }
         if (action == null && visible.length > 0) {
           const picked = visible[next() % visible.length];
-          if (picked) action = { type: "modify", ...randomModify(next, Number(picked.key)) };
+          if (picked) action = { type: "triage", ...randomTriage(next, Number(picked.key)) };
         }
         if (action != null) {
           mirror = addPending(mirror, { n, action });
@@ -290,8 +252,8 @@ test("mirror preserves unacked removals across partial acks and converges to ser
           }
           for (const rem of mirror.pending) {
             if (
-              rem.action.type === "modify" &&
-              (rem.action.kind === "done" || rem.action.kind === "trash")
+              rem.action.type === "triage" &&
+              (rem.action.intent.kind === "done" || rem.action.intent.kind === "trash")
             ) {
               const afterView = new Set(viewList(mirror, "inbox").ids.map((e) => e.key));
               const laterUndone = mirror.pending.some(

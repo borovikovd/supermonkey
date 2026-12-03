@@ -25,7 +25,6 @@ pub use splits::{
     is_person_to_person, split_position,
 };
 pub use types::{
-    Addr, DraftKind, DraftWait, Identity, LabelSet, ModifyKind, NoticeKind, OpKind, OpQueue,
-    OutboxState, PinKind, SendAsAddress, SettingKey, SplitKind, SyncStatus, SystemLabel,
-    UnknownKind, View,
+    Addr, DraftKind, DraftWait, Identity, LabelSet, NoticeKind, OpKind, OpQueue, OutboxState,
+    PinKind, SendAsAddress, SettingKey, SplitKind, SyncStatus, SystemLabel, UnknownKind, View,
 };

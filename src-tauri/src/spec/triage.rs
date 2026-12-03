@@ -1,60 +1,65 @@
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use super::accounts::ACCOUNT_GONE;
-use super::contract::{ModifyAction, SnoozeChange};
+use super::contract::{Intent, Triage};
 use super::mail::{MessageFacts, Thread, ThreadState};
 use super::mailbox::{GmailChange, Mailbox, Verdict, refuse};
 use super::undo::UndoAction;
+use super::vocabulary::SystemLabel::{Inbox, Spam, Starred, Trash, Unread};
 use super::vocabulary::{
-    AccountId, GmailMessageId, LabelId, LabelSet, MessageId, Millis, ModifyKind, SystemLabel,
-    ThreadId,
+    AccountId, GmailMessageId, LabelId, LabelSet, MessageId, Millis, ThreadId,
 };
 
-pub fn change(mail: &mut dyn Mailbox, ask: ModifyAction) -> Verdict {
+impl Intent {
+    #[must_use]
+    pub fn edit(&self) -> Edit {
+        match self {
+            Self::Done => remove([Inbox, Unread]).unsnooze(),
+            Self::ReturnToInbox => add([Inbox]).remove([Trash, Spam]).unsnooze(),
+            Self::Trash => add([Trash]).remove([Inbox, Spam]).unsnooze(),
+            Self::Spam => add([Spam]).remove([Inbox, Trash]).unsnooze(),
+            Self::Snooze { until } => remove([Inbox]).snooze_until(*until),
+            Self::Star => add([Starred]),
+            Self::Unstar => remove([Starred]),
+            Self::Read | Self::Seen => remove([Unread]),
+            Self::Unread => add([Unread]).on_latest_message(),
+            Self::Label { label } => add([label.clone()]),
+            Self::RemoveLabel { label } => remove([label.clone()]),
+        }
+    }
+
+    #[must_use]
+    pub const fn undoable(&self) -> bool {
+        !matches!(self, Self::Seen)
+    }
+}
+
+pub fn change(mail: &mut dyn Mailbox, ask: Triage) -> Verdict {
     if !mail.has_account(ask.account)? {
         return refuse(ACCOUNT_GONE);
     }
-    let delta = match LabelDelta::new(ask.add, ask.remove) {
-        Ok(delta) => delta,
-        Err(err) => return refuse(err.to_string()),
-    };
-    let snooze_edit = ask.snooze.map(|s| match s {
-        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
-        SnoozeChange::Clear => SnoozeEdit::Clear,
-    });
-    let mut undoable = Vec::new();
+    let edit = ask.intent.edit();
+    let mut changed = Vec::new();
     for id in ask.threads {
         let Some(now) = mail.thread(ask.account, id)? else {
             continue;
         };
-        let change = plan_modify(
-            ThreadModify {
-                thread_id: id,
-                thread: &now.thread,
-                kind: ask.kind,
-                snooze_before: now.snoozed_until,
-                snooze_edit,
-            },
-            &delta,
-        );
+        let change = edit.on(&now);
         if change.is_noop() {
             continue;
         }
         let gmail = GmailChange {
-            messages: &sent_to_gmail(&now.thread, &change, &delta),
-            add: delta.add(),
-            remove: delta.remove(),
+            messages: &sent_to_gmail(&now.thread, &change, &edit),
+            add: edit.adds(),
+            remove: edit.removes(),
         };
         mail.change_thread(ask.account, &now, &change, gmail)?;
-        if ask.undoable {
-            undoable.push(change);
-        }
+        changed.push(change);
     }
-    if undoable.is_empty() {
+    if changed.is_empty() || !ask.intent.undoable() {
         return Ok(());
     }
-    mail.offer_undo(ask.account, &UndoAction::Mail { threads: undoable })
+    mail.offer_undo(ask.account, &UndoAction::Mail { threads: changed })
 }
 
 pub fn revert(mail: &mut dyn Mailbox, account: AccountId, changes: Vec<ThreadChange>) -> Verdict {
@@ -69,19 +74,15 @@ pub fn revert(mail: &mut dyn Mailbox, account: AccountId, changes: Vec<ThreadCha
 }
 
 #[must_use]
-pub fn sent_to_gmail(
-    thread: &Thread,
-    change: &ThreadChange,
-    delta: &LabelDelta,
-) -> Vec<GmailMessageId> {
+pub fn sent_to_gmail(thread: &Thread, change: &ThreadChange, edit: &Edit) -> Vec<GmailMessageId> {
     let changed = || change.messages.iter().map(|m| m.gmail_id.clone()).collect();
-    if change.messages.is_empty() || delta.adds_unread_only() {
+    if change.messages.is_empty() || edit.scope != Scope::WholeThread {
         return changed();
     }
-    let leaves_trash = delta
-        .remove()
+    let leaves_trash = edit
+        .remove
         .iter()
-        .any(|l| l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id());
+        .any(|l| l.as_str() == Trash.id() || l.as_str() == Spam.id());
     let scope: Vec<GmailMessageId> = thread
         .messages()
         .iter()
@@ -91,46 +92,131 @@ pub fn sent_to_gmail(
     if scope.is_empty() { changed() } else { scope }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum ModifyError {
-    #[error("UNREAD can't be mixed with other label changes")]
-    UnreadMixed,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    WholeThread,
+    LatestMessage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnoozeEdit {
+    Set(Millis),
+    Clear,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabelDelta {
+pub struct Edit {
     add: Vec<LabelId>,
     remove: Vec<LabelId>,
+    snooze: Option<SnoozeEdit>,
+    scope: Scope,
 }
 
-impl LabelDelta {
-    pub fn new(add: Vec<LabelId>, remove: Vec<LabelId>) -> Result<Self, ModifyError> {
-        let adds_unread = add.iter().any(|l| l.0 == SystemLabel::Unread.id());
-        let has_other = add
-            .iter()
-            .chain(&remove)
-            .any(|l| l.0 != SystemLabel::Unread.id());
-        if adds_unread && has_other {
-            return Err(ModifyError::UnreadMixed);
-        }
-        Ok(Self { add, remove })
+fn add<L: Into<LabelId>>(labels: impl IntoIterator<Item = L>) -> Edit {
+    Edit {
+        add: labels.into_iter().map(Into::into).collect(),
+        remove: Vec::new(),
+        snooze: None,
+        scope: Scope::WholeThread,
+    }
+}
+
+fn remove<L: Into<LabelId>>(labels: impl IntoIterator<Item = L>) -> Edit {
+    add::<LabelId>([]).remove(labels)
+}
+
+impl Edit {
+    #[must_use]
+    fn remove<L: Into<LabelId>>(mut self, labels: impl IntoIterator<Item = L>) -> Self {
+        self.remove = labels.into_iter().map(Into::into).collect();
+        self
     }
 
     #[must_use]
-    pub fn add(&self) -> &[LabelId] {
+    const fn unsnooze(mut self) -> Self {
+        self.snooze = Some(SnoozeEdit::Clear);
+        self
+    }
+
+    #[must_use]
+    const fn snooze_until(mut self, at: Millis) -> Self {
+        self.snooze = Some(SnoozeEdit::Set(at));
+        self
+    }
+
+    #[must_use]
+    const fn on_latest_message(mut self) -> Self {
+        self.scope = Scope::LatestMessage;
+        self
+    }
+
+    #[must_use]
+    pub fn adds(&self) -> &[LabelId] {
         &self.add
     }
 
     #[must_use]
-    pub fn remove(&self) -> &[LabelId] {
+    pub fn removes(&self) -> &[LabelId] {
         &self.remove
     }
 
     #[must_use]
-    pub fn adds_unread_only(&self) -> bool {
-        self.remove.is_empty()
-            && !self.add.is_empty()
-            && self.add.iter().all(|l| l.0 == SystemLabel::Unread.id())
+    pub const fn snooze(&self) -> Option<SnoozeEdit> {
+        self.snooze
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    #[must_use]
+    pub fn on(&self, now: &ThreadState) -> ThreadChange {
+        let thread = &now.thread;
+        let messages = match self.scope {
+            Scope::LatestMessage => thread
+                .latest_live()
+                .into_iter()
+                .filter_map(|m| self.on_message(m))
+                .collect(),
+            Scope::WholeThread => thread
+                .messages()
+                .iter()
+                .filter(|m| !m.is_draft)
+                .filter_map(|m| self.on_message(m))
+                .collect(),
+        };
+        ThreadChange {
+            thread: now.id,
+            messages,
+            snooze_before: now.snoozed_until,
+            snooze_after: match self.snooze {
+                Some(SnoozeEdit::Set(at)) => Some(at),
+                Some(SnoozeEdit::Clear) => None,
+                None => now.snoozed_until,
+            },
+        }
+    }
+
+    fn on_message(&self, msg: &MessageFacts) -> Option<MessageChange> {
+        let added: Vec<LabelId> = self
+            .add
+            .iter()
+            .filter(|l| !msg.labels.contains(l.as_str()))
+            .cloned()
+            .collect();
+        let removed: Vec<LabelId> = self
+            .remove
+            .iter()
+            .filter(|l| msg.labels.contains(l.as_str()))
+            .cloned()
+            .collect();
+        (!added.is_empty() || !removed.is_empty()).then(|| MessageChange {
+            message: msg.id,
+            gmail_id: msg.gmail_id.clone(),
+            added,
+            removed,
+        })
     }
 }
 
@@ -170,45 +256,6 @@ impl MessageChange {
             removed,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SnoozeEdit {
-    Set(Millis),
-    Clear,
-}
-
-#[must_use]
-pub const fn snooze_after(
-    kind: ModifyKind,
-    current: Option<Millis>,
-    edit: Option<SnoozeEdit>,
-) -> Option<Millis> {
-    match edit {
-        Some(SnoozeEdit::Set(at)) => Some(at),
-        Some(SnoozeEdit::Clear) => None,
-        None => match kind {
-            ModifyKind::Done | ModifyKind::ReturnToInbox | ModifyKind::Trash | ModifyKind::Spam => {
-                None
-            }
-            ModifyKind::Snooze
-            | ModifyKind::Star
-            | ModifyKind::Unstar
-            | ModifyKind::Read
-            | ModifyKind::Unread
-            | ModifyKind::Label
-            | ModifyKind::RemoveLabel => current,
-        },
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ThreadModify<'a> {
-    pub thread_id: ThreadId,
-    pub thread: &'a Thread,
-    pub kind: ModifyKind,
-    pub snooze_before: Option<Millis>,
-    pub snooze_edit: Option<SnoozeEdit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,51 +310,5 @@ impl ThreadChange {
             snooze_before: now.snoozed_until,
             snooze_after,
         }
-    }
-}
-
-#[must_use]
-pub fn plan_modify(input: ThreadModify<'_>, delta: &LabelDelta) -> ThreadChange {
-    let snooze_next = snooze_after(input.kind, input.snooze_before, input.snooze_edit);
-    let mut messages = Vec::new();
-
-    if delta.adds_unread_only() {
-        if let Some(target) = input.thread.latest_live() {
-            push_change(&mut messages, target, delta);
-        }
-    } else {
-        for msg in input.thread.messages().iter().filter(|m| !m.is_draft) {
-            push_change(&mut messages, msg, delta);
-        }
-    }
-
-    ThreadChange {
-        thread: input.thread_id,
-        messages,
-        snooze_before: input.snooze_before,
-        snooze_after: snooze_next,
-    }
-}
-
-fn push_change(out: &mut Vec<MessageChange>, msg: &MessageFacts, delta: &LabelDelta) {
-    let added: Vec<LabelId> = delta
-        .add()
-        .iter()
-        .filter(|l| !msg.labels.contains(l.as_str()))
-        .cloned()
-        .collect();
-    let removed: Vec<LabelId> = delta
-        .remove()
-        .iter()
-        .filter(|l| msg.labels.contains(l.as_str()))
-        .cloned()
-        .collect();
-    if !added.is_empty() || !removed.is_empty() {
-        out.push(MessageChange {
-            message: msg.id,
-            gmail_id: msg.gmail_id.clone(),
-            added,
-            removed,
-        });
     }
 }

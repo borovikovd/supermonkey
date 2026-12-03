@@ -9,16 +9,16 @@ use crate::impl_::store::{
     Priority as StorePriority, StoreError, WriteTx, Writer, with_write_tx,
 };
 use crate::spec::contract::{
-    Action, ChannelMessage, DraftAttachment, DraftFields, DraftSave, ModifyAction, NumberedAction,
-    Setting, SnoozeChange, SplitInfo, SubKey, Submitted,
+    Action, ChannelMessage, DraftAttachment, DraftFields, DraftSave, Intent, NumberedAction,
+    Setting, SplitInfo, SubKey, Submitted, Triage,
 };
 use crate::spec::outbox::OutboxNotice;
 use crate::spec::undo::UndoAction;
 use crate::spec::vocabulary::{
     AccountId, ActionNo, Addr, DraftDefaults, DraftId, DraftKind, DraftLifecycle, DraftWait,
-    GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, LabelSet, Millis, ModifyKind,
-    NoticeId, NoticeKind, OutboxId, OutboxItem, OutboxState, PinKind, Rev, SplitId, SplitKind,
-    SubId, ThreadId, UndoEntryId, View,
+    GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, LabelSet, Millis, NoticeId,
+    NoticeKind, OutboxId, OutboxItem, OutboxState, PinKind, Rev, SplitId, SplitKind, SubId,
+    ThreadId, UndoEntryId, View,
 };
 
 use super::events::{Effect, EffectBus};
@@ -654,20 +654,6 @@ struct Stream {
     next_outbox: i64,
 }
 
-const KINDS: [ModifyKind; 11] = [
-    ModifyKind::Done,
-    ModifyKind::ReturnToInbox,
-    ModifyKind::Snooze,
-    ModifyKind::Trash,
-    ModifyKind::Spam,
-    ModifyKind::Star,
-    ModifyKind::Unstar,
-    ModifyKind::Read,
-    ModifyKind::Unread,
-    ModifyKind::Label,
-    ModifyKind::RemoveLabel,
-];
-
 impl Stream {
     fn account(&mut self) -> AccountId {
         match self.rng.below(10) {
@@ -717,56 +703,40 @@ impl Stream {
         )
     }
 
-    fn modify(&mut self) -> ModifyAction {
-        let kind = self.rng.pick(&KINDS);
-        let named = |ids: &[&str]| {
-            ids.iter()
-                .map(|l| LabelId((*l).to_owned()))
-                .collect::<Vec<_>>()
+    fn triage(&mut self) -> Triage {
+        let intent = match self.rng.below(12) {
+            0 => Intent::Done,
+            1 => Intent::ReturnToInbox,
+            2 => Intent::Snooze {
+                until: Millis(NOW.0 + 1_000 * i64::try_from(self.rng.below(5)).unwrap()),
+            },
+            3 => Intent::Trash,
+            4 => Intent::Spam,
+            5 => Intent::Star,
+            6 => Intent::Unstar,
+            7 => Intent::Read,
+            8 => Intent::Unread,
+            9 => Intent::Seen,
+            10 => {
+                let mut label = self.label();
+                while label.as_str() == "UNREAD" {
+                    label = self.label();
+                }
+                Intent::Label { label }
+            }
+            _ => Intent::RemoveLabel {
+                label: self.label(),
+            },
         };
-        let (mut add, mut remove) = match kind {
-            ModifyKind::Done | ModifyKind::Snooze => (Vec::new(), named(&["INBOX"])),
-            ModifyKind::ReturnToInbox => (named(&["INBOX"]), named(&["TRASH", "SPAM"])),
-            ModifyKind::Trash => (named(&["TRASH"]), named(&["INBOX"])),
-            ModifyKind::Spam => (named(&["SPAM"]), named(&["INBOX"])),
-            ModifyKind::Star => (named(&["STARRED"]), Vec::new()),
-            ModifyKind::Unstar => (Vec::new(), named(&["STARRED"])),
-            ModifyKind::Read => (Vec::new(), named(&["UNREAD"])),
-            ModifyKind::Unread => (named(&["UNREAD"]), Vec::new()),
-            ModifyKind::Label => (vec![self.label()], Vec::new()),
-            ModifyKind::RemoveLabel => (Vec::new(), vec![self.label()]),
-        };
-        if self.rng.chance(10) {
-            add.push(self.label());
-        }
-        if self.rng.chance(10) {
-            remove.push(self.label());
-        }
-        if self.rng.chance(5) {
-            let both = self.label();
-            add.push(both.clone());
-            remove.push(both);
-        }
         let mut threads: Vec<ThreadId> = (0..=self.rng.below(4)).map(|_| self.thread()).collect();
         if self.rng.chance(20) {
             let again = threads[0];
             threads.push(again);
         }
-        let snooze = match (kind, self.rng.below(10)) {
-            (ModifyKind::Snooze, _) | (_, 0) => Some(SnoozeChange::Set(Millis(
-                NOW.0 + 1_000 * i64::try_from(self.rng.below(5)).unwrap(),
-            ))),
-            (_, 1) => Some(SnoozeChange::Clear),
-            _ => None,
-        };
-        ModifyAction {
+        Triage {
             account: self.account(),
-            kind,
             threads,
-            add,
-            remove,
-            snooze,
-            undoable: self.rng.chance(70),
+            intent,
         }
     }
 
@@ -843,11 +813,11 @@ impl Stream {
     fn action(&mut self, n: i64) -> Action {
         match self.rng.below(34) {
             0..=9 => {
-                let m = self.modify();
-                if m.undoable {
-                    self.seeded.undo.push((m.account, UndoEntryId(n)));
+                let ask = self.triage();
+                if ask.intent.undoable() {
+                    self.seeded.undo.push((ask.account, UndoEntryId(n)));
                 }
-                Action::Modify(m)
+                Action::Triage(ask)
             }
             10..=12 => {
                 let pool = self.seeded.undo.clone();
@@ -865,17 +835,17 @@ impl Stream {
                     self.made_labels += 1;
                     LabelId(format!("local-{}", self.made_labels))
                 };
-                let apply = self.rng.chance(50).then(|| {
-                    let mut m = self.modify();
-                    m.add.push(id.clone());
-                    m
-                });
+                let threads = if self.rng.chance(50) {
+                    (0..=self.rng.below(4)).map(|_| self.thread()).collect()
+                } else {
+                    Vec::new()
+                };
                 self.seeded.labels.push(id.clone());
                 Action::CreateLabel {
                     account: self.account(),
                     id,
                     name: self.rng.pick(&["  Work  ", "", "Later"]).to_owned(),
-                    apply,
+                    threads,
                 }
             }
             14 | 15 => {

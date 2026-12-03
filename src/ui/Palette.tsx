@@ -140,24 +140,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
           run: () => {
             const id = `local-${crypto.randomUUID()}`;
             const threads = stillShown(opened.threads);
-            act({
-              type: "createLabel",
-              account,
-              id,
-              name: q,
-              apply:
-                threads.length === 0
-                  ? null
-                  : {
-                      account,
-                      kind: "label",
-                      threads,
-                      add: [id],
-                      remove: [],
-                      snooze: null,
-                      undoable: true,
-                    },
-            });
+            act({ type: "createLabel", account, id, name: q, threads });
           },
         });
       }

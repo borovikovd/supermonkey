@@ -286,8 +286,8 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
-        '"kind":"star","threads":[',
-        '"kind":"star","threads":[null,',
+        /"threads":\[(\d+)\],"intent":\{"kind":"star"\}/,
+        '"threads":[null,$1],"intent":{"kind":"star"}',
       ),
     }),
   );
@@ -303,7 +303,7 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
-        /"n":\d+(,"action":\{"type":"modify","account":\d+,"kind":"(?:un)?read")/,
+        /"n":\d+(,"action":\{"type":"triage","account":\d+,"threads":\[\d+\],"intent":\{"kind":"(?:un)?read")/,
         '"n":null$1',
       ),
     }),
