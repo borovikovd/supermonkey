@@ -1,4 +1,5 @@
 use super::mail::ThreadDigest;
+use super::triage::{Edit, Scope, SnoozeEdit};
 use super::vocabulary::{LabelId, SystemLabel, View};
 
 impl View {
@@ -21,6 +22,16 @@ impl View {
     #[must_use]
     pub fn lists(&self, digest: &ThreadDigest<'_>, snoozed: bool) -> bool {
         self.listing().is_some_and(|l| l.admits(digest, snoozed))
+    }
+
+    #[must_use]
+    pub fn loses(&self, edit: &Edit) -> bool {
+        self.listing().is_some_and(|l| l.loses(edit))
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<LabelId> {
+        self.listing().and_then(|l| l.required_label())
     }
 }
 
@@ -114,6 +125,37 @@ impl Listing {
                 .label
                 .as_ref()
                 .is_none_or(|label| digest.labels.contains(label.as_str()))
+    }
+}
+
+impl Listing {
+    #[must_use]
+    pub fn loses(&self, edit: &Edit) -> bool {
+        if edit.scope() != Scope::WholeThread {
+            return false;
+        }
+        let adds = |label: SystemLabel| edit.adds().iter().any(|l| l.as_str() == label.id());
+        let removes = |label: &str| edit.removes().iter().any(|l| l.as_str() == label);
+        let leaves_live_mail = adds(SystemLabel::Trash) || adds(SystemLabel::Spam);
+        let crosses_inbox = match self.in_inbox {
+            Some(true) => removes(SystemLabel::Inbox.id()),
+            Some(false) => adds(SystemLabel::Inbox),
+            None => false,
+        };
+        let crosses_snooze = match (self.snoozed, edit.snooze()) {
+            (Some(true), Some(SnoozeEdit::Clear)) | (Some(false), Some(SnoozeEdit::Set(_))) => true,
+            (Some(_) | None, _) => false,
+        };
+        let loses_label = self.label.as_ref().is_some_and(|l| removes(l.as_str()));
+        (self.live && leaves_live_mail) || crosses_inbox || crosses_snooze || loses_label
+    }
+
+    #[must_use]
+    pub fn required_label(&self) -> Option<LabelId> {
+        if self.in_inbox == Some(true) {
+            return Some(SystemLabel::Inbox.label_id());
+        }
+        self.label.clone()
     }
 }
 

@@ -2,7 +2,9 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use supermonkey_lib::impl_::store::{NewMessage, StoreError, WriteTx, with_write_tx};
-use supermonkey_lib::spec::mail::{MessageFacts, Thread};
+use supermonkey_lib::spec::contract::Intent;
+use supermonkey_lib::spec::mail::{MessageFacts, Thread, ThreadState};
+use supermonkey_lib::spec::triage::Edit;
 use supermonkey_lib::spec::views::Order;
 use supermonkey_lib::spec::vocabulary::{
     AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, LabelId, LabelSet, Millis,
@@ -213,4 +215,163 @@ fn every_view_query_lists_what_the_views_table_says_in_its_order() {
         }
     }
     assert!(listed > 1_000, "the rounds listed only {listed} rows");
+}
+
+fn label(id: &str) -> LabelId {
+    LabelId(id.to_owned())
+}
+
+fn named_views() -> [(&'static str, View); 10] {
+    [
+        ("inbox", View::Inbox),
+        ("done", View::Done),
+        ("all", View::AllMail),
+        ("snoozed", View::Snoozed),
+        ("starred", View::Starred),
+        ("sent", View::Sent),
+        ("trash", View::Trash),
+        ("spam", View::Spam),
+        (
+            "work",
+            View::Label {
+                label: label("L_work"),
+            },
+        ),
+        ("drafts", View::Drafts),
+    ]
+}
+
+fn left_by(intent: &Intent) -> Vec<&'static str> {
+    let edit = intent.edit();
+    named_views()
+        .into_iter()
+        .filter(|(_, view)| view.loses(&edit))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[test]
+fn a_triaged_thread_leaves_these_views_at_once() {
+    let none: [&str; 0] = [];
+    let until = Millis(1);
+    assert_eq!(left_by(&Intent::Done), ["inbox", "snoozed"]);
+    assert_eq!(
+        left_by(&Intent::ReturnToInbox),
+        ["done", "snoozed", "trash", "spam"]
+    );
+    assert_eq!(left_by(&Intent::Snooze { until }), ["inbox", "done"]);
+    assert_eq!(
+        left_by(&Intent::Trash),
+        [
+            "inbox", "done", "all", "snoozed", "starred", "sent", "spam", "work"
+        ]
+    );
+    assert_eq!(
+        left_by(&Intent::Spam),
+        [
+            "inbox", "done", "all", "snoozed", "starred", "sent", "trash", "work"
+        ]
+    );
+    assert_eq!(left_by(&Intent::Unstar), ["starred"]);
+    assert_eq!(left_by(&Intent::Star), none);
+    assert_eq!(left_by(&Intent::Read), none);
+    assert_eq!(left_by(&Intent::Unread), none);
+    assert_eq!(left_by(&Intent::Seen), none);
+    let work = || label("L_work");
+    assert_eq!(left_by(&Intent::Label { label: work() }), none);
+    assert_eq!(left_by(&Intent::RemoveLabel { label: work() }), ["work"]);
+    let home = label("L_home");
+    assert_eq!(left_by(&Intent::RemoveLabel { label: home }), none);
+    let inbox = label("INBOX");
+    assert_eq!(left_by(&Intent::RemoveLabel { label: inbox }), ["inbox"]);
+}
+
+fn random_thread(rng: &mut Rng, id: i64) -> ThreadState {
+    let count = i64::from(rng.below(4)) + 1;
+    let messages = (0..count)
+        .map(|i| {
+            let labels: Vec<LabelId> = LABELS
+                .into_iter()
+                .filter(|_| rng.below(3) == 0)
+                .map(label)
+                .collect();
+            crate::msg(id * 10 + i, 100 + i, "kim@kite.test", &labels)
+        })
+        .collect();
+    ThreadState {
+        id: ThreadId(id),
+        thread: Thread::new(messages),
+        snoozed_until: (rng.below(2) == 0).then_some(Millis(5_000)),
+    }
+}
+
+fn after(now: &ThreadState, edit: &Edit) -> ThreadState {
+    let change = edit.on(now);
+    let messages = now
+        .thread
+        .messages()
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if let Some(c) = change.messages.iter().find(|c| c.message == m.id) {
+                m.labels = c.apply(&m.labels);
+            }
+            m
+        })
+        .collect();
+    ThreadState {
+        id: now.id,
+        thread: Thread::new(messages),
+        snoozed_until: change.snooze_after,
+    }
+}
+
+fn lists(view: &View, state: &ThreadState) -> bool {
+    state
+        .thread
+        .digest()
+        .is_some_and(|digest| view.lists(&digest, state.snoozed_until.is_some()))
+}
+
+#[test]
+fn a_view_that_loses_a_thread_never_lists_it_afterwards() {
+    let intents = [
+        Intent::Done,
+        Intent::ReturnToInbox,
+        Intent::Trash,
+        Intent::Spam,
+        Intent::Snooze {
+            until: Millis(9_000),
+        },
+        Intent::Star,
+        Intent::Unstar,
+        Intent::Read,
+        Intent::Unread,
+        Intent::Seen,
+        Intent::Label {
+            label: label("L_work"),
+        },
+        Intent::RemoveLabel {
+            label: label("L_work"),
+        },
+        Intent::RemoveLabel {
+            label: label("INBOX"),
+        },
+    ];
+    let mut rng = Rng(0x5EED_1234_ABCD);
+    let mut lost = 0u32;
+    for id in 1..=2_000 {
+        let now = random_thread(&mut rng, id);
+        for intent in &intents {
+            let edit = intent.edit();
+            let then = after(&now, &edit);
+            for (name, view) in named_views() {
+                if lists(&view, &now) && view.loses(&edit) {
+                    lost += 1;
+                    assert!(!lists(&view, &then), "{intent:?} left {name} listing {id}");
+                }
+            }
+        }
+    }
+    assert!(lost > 1_000, "only {lost} cases were checked");
 }

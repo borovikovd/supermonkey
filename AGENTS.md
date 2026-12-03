@@ -239,7 +239,8 @@ Assume every `.await` lets the world change.
       snooze presets, contacts),
       `mailbox.rs` (the verbs rules may use),
       `mail.rs` (live message, thread labels and digest),
-      `views.rs` (what each view lists and in what order),
+      `views.rs` (what each view lists, in what order, and when a triaged
+      thread leaves it at once),
       `triage.rs` (what each triage intent does to labels and snooze, what goes
       to Gmail),
       `undo.rs`, `sending.rs` (send, undo send, close toast),

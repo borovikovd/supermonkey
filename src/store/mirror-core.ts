@@ -1,4 +1,4 @@
-import { LABEL, TRIAGE_TABLE } from "../bindings/TriageTable";
+import { LABEL, TRIAGE_TABLE, VIEW_LABEL } from "../bindings/TriageTable";
 import type {
   AccountSummary,
   Action,
@@ -198,56 +198,23 @@ export function applyChannel(
   };
 }
 
-export const viewLabel = (view: View): string | null => {
-  switch (view.kind) {
-    case "inbox":
-      return "INBOX";
-    case "starred":
-      return "STARRED";
-    case "sent":
-      return "SENT";
-    case "trash":
-      return "TRASH";
-    case "spam":
-      return "SPAM";
-    case "label":
-      return view.label;
-    case "done":
-    case "allMail":
-    case "drafts":
-    case "snoozed":
-      return null;
-  }
-};
+export const viewLabel = (view: View): string | null =>
+  view.kind === "label" ? view.label : VIEW_LABEL[view.kind];
+
+function labelsOf(intent: Intent, change: "add" | "remove"): readonly string[] {
+  const labels = TRIAGE_TABLE[intent.kind][change];
+  return "label" in intent ? labels.map((l) => (l === LABEL ? intent.label : l)) : labels;
+}
 
 function removesFrom({ intent }: Triage, key: SubKey): boolean {
-  if (key.type === "search") {
-    return intent.kind === "trash" || intent.kind === "spam";
-  }
+  const rule = TRIAGE_TABLE[intent.kind];
+  if (key.type === "search") return rule.leavesSearch;
   if (key.type !== "list") return false;
-  const v = key.view.kind;
-  switch (intent.kind) {
-    case "done":
-      return v === "inbox" || v === "snoozed";
-    case "returnToInbox":
-      return v === "done" || v === "snoozed" || v === "trash" || v === "spam";
-    case "snooze":
-      return v === "inbox" || v === "done";
-    case "trash":
-      return v !== "trash";
-    case "spam":
-      return v !== "spam";
-    case "unstar":
-      return v === "starred";
-    case "removeLabel":
-      return viewLabel(key.view) === intent.label;
-    case "label":
-    case "read":
-    case "seen":
-    case "star":
-    case "unread":
-      return false;
-  }
+  const required = viewLabel(key.view);
+  return (
+    rule.leaves.includes(key.view.kind) ||
+    (required !== null && labelsOf(intent, "remove").includes(required))
+  );
 }
 
 function triageOf(a: Action): Triage | null {
@@ -256,11 +223,6 @@ function triageOf(a: Action): Triage | null {
     return { account: a.account, threads: a.threads, intent: { kind: "label", label: a.id } };
   }
   return null;
-}
-
-function labelsOf(intent: Intent, change: "add" | "remove"): readonly string[] {
-  const labels = TRIAGE_TABLE[intent.kind][change];
-  return "label" in intent ? labels.map((l) => (l === LABEL ? intent.label : l)) : labels;
 }
 
 function patchRow(row: ListRow, { intent }: Triage): ListRow {
