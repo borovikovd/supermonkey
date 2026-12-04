@@ -368,3 +368,29 @@ test("UNW-12 blocking a sender who is already blocked trashes that conversation 
   expect(await gmail.filters(A)).toHaveLength(1);
   await app.expectNoErrorToasts();
 });
+
+test("UNW-13 trash all unsubscribes from the list even when the trash lands before the unsubscribe request", async ({
+  app,
+  gmail,
+}) => {
+  await seeds.standard(gmail, app);
+  const news = await gmail.deliver(
+    newsletter("Weekly news", [["List-Unsubscribe", "<mailto:leave@news.test>"]]),
+  );
+  await app.settle();
+  await app.openThread("Weekly news");
+  await app.reply();
+  await app.type("Please stop");
+  await app.send();
+  await app.press("g", "i");
+  await expect(app.row("Weekly news")).toHaveCount(1);
+
+  await app.highlight("Weekly news");
+  const release = await app.park("unsubscribe");
+  await unsubscribe(app, "Unsubscribe, and trash all");
+  await expect.poll(() => gmail.labelsOf(A, news.id)).toContain("TRASH");
+  await release();
+  await expect(app.page.getByText("Unsubscribed from News Co")).toBeVisible();
+  await app.settle();
+  await app.expectNoErrorToasts();
+});

@@ -45,8 +45,11 @@ fn newest_from_someone_else(
     msgs: &[crate::impl_::store::MessageRecord],
     identity: &crate::spec::vocabulary::Identity,
 ) -> Option<usize> {
+    let theirs =
+        |m: &crate::impl_::store::MessageRecord| !m.is_draft && !identity.is_mine(&m.from.email);
     msgs.iter()
-        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email))
+        .rposition(|m| m.is_live && theirs(m))
+        .or_else(|| msgs.iter().rposition(theirs))
 }
 
 fn select_unsubscribe_target(
