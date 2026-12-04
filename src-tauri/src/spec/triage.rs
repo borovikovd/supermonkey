@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::accounts::ACCOUNT_GONE;
 use super::contract::{Intent, Triage};
 use super::mail::{MessageFacts, Thread, ThreadState};
-use super::mailbox::{GmailChange, Mailbox, Verdict, refuse};
+use super::mailbox::{GmailChange, IfRefused, Mailbox, Verdict, refuse};
 use super::undo::UndoAction;
 use super::vocabulary::SystemLabel::{Inbox, Spam, Starred, Trash, Unread};
 use super::vocabulary::{
-    AccountId, GmailMessageId, LabelId, LabelSet, MessageId, Millis, ThreadId,
+    AccountId, GmailMessageId, LabelId, LabelSet, MessageId, Millis, NoticeKind, ThreadId,
 };
+
+pub const NOT_SAVED: &str = "Couldn't save that change to Gmail";
 
 impl Intent {
     #[must_use]
@@ -34,6 +38,11 @@ impl Intent {
     }
 }
 
+#[must_use]
+pub fn waking() -> Edit {
+    add([Inbox]).on_live_messages().unsnooze()
+}
+
 pub fn change(mail: &mut dyn Mailbox, ask: Triage) -> Verdict {
     if !mail.has_account(ask.account)? {
         return refuse(ACCOUNT_GONE);
@@ -52,6 +61,7 @@ pub fn change(mail: &mut dyn Mailbox, ask: Triage) -> Verdict {
             messages: &sent_to_gmail(&now.thread, &change, &edit),
             add: edit.adds(),
             remove: edit.removes(),
+            if_refused: IfRefused::Revert,
         };
         mail.change_thread(ask.account, &now, &change, gmail)?;
         changed.push(change);
@@ -68,9 +78,49 @@ pub fn revert(mail: &mut dyn Mailbox, account: AccountId, changes: Vec<ThreadCha
             continue;
         };
         let back = change.undone(&now);
-        mail.revert_thread(account, &now, &back)?;
+        let groups = back.by_label_change();
+        let gmail: Vec<GmailChange<'_>> = groups
+            .iter()
+            .map(|((add, remove), messages)| GmailChange {
+                messages,
+                add,
+                remove,
+                if_refused: IfRefused::Revert,
+            })
+            .collect();
+        mail.revert_thread(account, &now, &back, &gmail)?;
     }
     Ok(())
+}
+
+pub fn wake(mail: &mut dyn Mailbox, account: AccountId, id: ThreadId) -> Verdict {
+    let Some(now) = mail.thread(account, id)? else {
+        return Ok(());
+    };
+    let edit = waking();
+    let change = edit.on(&now);
+    let gmail = GmailChange {
+        messages: &sent_to_gmail(&now.thread, &change, &edit),
+        add: edit.adds(),
+        remove: edit.removes(),
+        if_refused: IfRefused::Keep,
+    };
+    mail.change_thread(account, &now, &change, gmail)
+}
+
+pub fn refused_by_gmail(
+    mail: &mut dyn Mailbox,
+    account: AccountId,
+    change: ThreadChange,
+    reason: &str,
+) -> Verdict {
+    let thread = change.thread;
+    if let Some(now) = mail.thread(account, thread)? {
+        let back = change.undone(&now);
+        mail.revert_thread(account, &now, &back, &[])?;
+    }
+    let message = format!("{NOT_SAVED}: {reason}");
+    mail.notice(account, NoticeKind::Rejected, thread, &message)
 }
 
 #[must_use]
@@ -96,6 +146,7 @@ pub fn sent_to_gmail(thread: &Thread, change: &ThreadChange, edit: &Edit) -> Vec
 pub enum Scope {
     WholeThread,
     LatestMessage,
+    LiveMessages,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +202,12 @@ impl Edit {
     }
 
     #[must_use]
+    const fn on_live_messages(mut self) -> Self {
+        self.scope = Scope::LiveMessages;
+        self
+    }
+
+    #[must_use]
     pub fn adds(&self) -> &[LabelId] {
         &self.add
     }
@@ -177,6 +234,12 @@ impl Edit {
             Scope::LatestMessage => thread
                 .latest_live()
                 .into_iter()
+                .filter_map(|m| self.on_message(m))
+                .collect(),
+            Scope::LiveMessages => thread
+                .messages()
+                .iter()
+                .filter(|m| m.is_live())
                 .filter_map(|m| self.on_message(m))
                 .collect(),
             Scope::WholeThread => thread
@@ -284,6 +347,18 @@ impl ThreadChange {
         } else {
             current
         }
+    }
+
+    #[must_use]
+    pub fn by_label_change(&self) -> BTreeMap<(&[LabelId], &[LabelId]), Vec<GmailMessageId>> {
+        let mut groups: BTreeMap<(&[LabelId], &[LabelId]), Vec<GmailMessageId>> = BTreeMap::new();
+        for message in &self.messages {
+            groups
+                .entry((message.added.as_slice(), message.removed.as_slice()))
+                .or_default()
+                .push(message.gmail_id.clone());
+        }
+        groups
     }
 
     #[must_use]

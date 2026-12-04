@@ -210,8 +210,8 @@ Assume every `.await` lets the world change.
 - **Writing a rule:** a rule in `spec/` is a table (`views.rs`, the intent
   table at the top of `triage.rs`), a plain
   decision function (`sendable`), a state machine (`outbox.rs`), or a short
-  script for a user action written against `spec::mailbox::Mailbox`
-  (`sending::send`). `Mailbox` is the one list of verbs rules may use;
+  script for a user action or a background event written against
+  `spec::mailbox::Mailbox` (`sending::send`, `triage::wake`). `Mailbox` is the one list of verbs rules may use;
   `impl_/runtime/mailbox.rs` is its only implementation, and each verb there
   owns its storage writes, Gmail op and wake-ups, so a rule never mentions them.
   Rule files carry no tests (they live in `src-tauri/tests/spec/`), no macros,

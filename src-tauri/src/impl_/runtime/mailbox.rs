@@ -1,13 +1,11 @@
-use std::collections::BTreeMap;
-
-use crate::impl_::store::{NewOp, NewOutbox, StoreError, WriteTx};
+use crate::impl_::store::{NewNotice, NewOp, NewOutbox, StoreError, WriteTx};
 use crate::spec::mail::{Thread, ThreadState};
-use crate::spec::mailbox::{Answer, GmailChange, Mailbox, Refusal, Stop, Verdict};
+use crate::spec::mailbox::{Answer, GmailChange, IfRefused, Mailbox, Refusal, Stop, Verdict};
 use crate::spec::triage::ThreadChange;
 use crate::spec::undo::UndoAction;
 use crate::spec::vocabulary::{
-    AccountId, ActionNo, DraftId, DraftRecord, GmailMessageId, LabelId, Millis, OpKind, OutboxId,
-    OutboxItem, PinKind, SplitId, SystemLabel, ThreadId, UndoEntryId,
+    AccountId, ActionNo, DraftId, DraftRecord, GmailMessageId, Millis, NoticeKind, OpKind,
+    OutboxId, OutboxItem, PinKind, SplitId, SystemLabel, ThreadId, UndoEntryId,
 };
 
 use super::actions::{into_message_facts, keep_cancelled_send_as_draft};
@@ -26,6 +24,32 @@ pub(crate) fn run(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     action: ActionNo,
+    always_recheck: bool,
+    script: impl FnOnce(&mut dyn Mailbox) -> Verdict,
+) -> Result<(), Stopped> {
+    run_as(tx, state, Some(action), always_recheck, script)
+}
+
+pub(crate) fn run_event(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    always_recheck: bool,
+    script: impl FnOnce(&mut dyn Mailbox) -> Verdict,
+) -> Result<(), StoreError> {
+    match run_as(tx, state, None, always_recheck, script) {
+        Ok(()) => Ok(()),
+        Err(Stopped::Store(err)) => Err(err),
+        Err(Stopped::Refused(_)) => {
+            tracing::warn!("a rule for a background event refused");
+            Ok(())
+        }
+    }
+}
+
+fn run_as(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    action: Option<ActionNo>,
     always_recheck: bool,
     script: impl FnOnce(&mut dyn Mailbox) -> Verdict,
 ) -> Result<(), Stopped> {
@@ -55,7 +79,7 @@ pub(crate) fn run(
 struct TxMailbox<'a, 'tx> {
     tx: &'a mut WriteTx<'tx>,
     state: &'a mut WriterState,
-    action: ActionNo,
+    action: Option<ActionNo>,
     failure: Option<StoreError>,
     ops: Vec<AccountId>,
     outbox: Vec<AccountId>,
@@ -140,6 +164,10 @@ impl TxMailbox<'_, '_> {
         revert: &ThreadChange,
     ) -> Result<(), StoreError> {
         let gmail_msg_ids: Vec<&GmailMessageId> = gmail.messages.iter().collect();
+        let restored = match gmail.if_refused {
+            IfRefused::Revert => revert.messages.as_slice(),
+            IfRefused::Keep => &[],
+        };
         self.tx.queue_op(&NewOp {
             account,
             action,
@@ -153,7 +181,7 @@ impl TxMailbox<'_, '_> {
                 remove: gmail.remove,
                 revert: ThreadChangeRef {
                     thread: revert.thread,
-                    messages: &revert.messages,
+                    messages: restored,
                     snooze_before: revert.snooze_before,
                     snooze_after: revert.snooze_after,
                 },
@@ -179,7 +207,7 @@ impl TxMailbox<'_, '_> {
         if gmail.messages.is_empty() {
             return Ok(());
         }
-        self.queue_modify(account, Some(self.action), gmail, change)
+        self.queue_modify(account, self.action, gmail, change)
     }
 
     fn revert(
@@ -187,24 +215,13 @@ impl TxMailbox<'_, '_> {
         account: AccountId,
         now: &ThreadState,
         back: &ThreadChange,
+        gmail: &[GmailChange<'_>],
     ) -> Result<(), StoreError> {
         self.write_labels(now, back)?;
         self.tx.set_thread_snooze(back.thread, back.snooze_after)?;
         self.tx.derive_thread(back.thread)?;
-        let mut groups: BTreeMap<(&[LabelId], &[LabelId]), Vec<GmailMessageId>> = BTreeMap::new();
-        for message in &back.messages {
-            groups
-                .entry((message.added.as_slice(), message.removed.as_slice()))
-                .or_default()
-                .push(message.gmail_id.clone());
-        }
-        for ((add, remove), messages) in groups {
-            let gmail = GmailChange {
-                messages: &messages,
-                add,
-                remove,
-            };
-            self.queue_modify(account, None, gmail, back)?;
+        for change in gmail {
+            self.queue_modify(account, None, *change, back)?;
         }
         Ok(())
     }
@@ -313,8 +330,29 @@ impl Mailbox for TxMailbox<'_, '_> {
         account: AccountId,
         now: &ThreadState,
         back: &ThreadChange,
+        gmail: &[GmailChange<'_>],
     ) -> Verdict {
-        let done = self.revert(account, now, back);
+        let done = self.revert(account, now, back, gmail);
+        self.answer(done)
+    }
+
+    fn notice(
+        &mut self,
+        account: AccountId,
+        kind: NoticeKind,
+        about: ThreadId,
+        message: &str,
+    ) -> Verdict {
+        let done = self
+            .tx
+            .add_notice(&NewNotice {
+                account,
+                kind,
+                message,
+                draft: None,
+                thread: Some(about),
+            })
+            .map(|_| ());
         self.answer(done)
     }
 
@@ -323,9 +361,12 @@ impl Mailbox for TxMailbox<'_, '_> {
             UndoAction::Send { outbox } => Some(*outbox),
             UndoAction::Mail { .. } | UndoAction::Pin { .. } => None,
         };
-        let done = self
-            .tx
-            .record_undo(UndoEntryId(self.action.0), account, outbox, undo);
+        let done = match self.action {
+            Some(action) => self
+                .tx
+                .record_undo(UndoEntryId(action.0), account, outbox, undo),
+            None => Err(StoreError::Invalid("only a user action can be undone")),
+        };
         self.answer(done)
     }
 

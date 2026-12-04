@@ -1,6 +1,8 @@
 use supermonkey_lib::spec::contract::Intent;
 use supermonkey_lib::spec::mail::{Thread, ThreadState};
-use supermonkey_lib::spec::triage::{Scope, SnoozeEdit, sent_to_gmail};
+use supermonkey_lib::spec::triage::{
+    MessageChange, Scope, SnoozeEdit, ThreadChange, sent_to_gmail, waking,
+};
 use supermonkey_lib::spec::vocabulary::{
     GmailMessageId, LabelId, MessageId, Millis, SystemLabel, ThreadId,
 };
@@ -172,5 +174,69 @@ fn undo_restores_a_label_an_edit_removed() {
     assert!(
         reverted.apply(&after).has(SystemLabel::Inbox),
         "INBOX restored on undo"
+    );
+}
+
+#[test]
+fn a_wake_returns_messages_outside_trash_to_the_inbox_and_clears_the_snooze() {
+    let inbox = SystemLabel::Inbox.label_id();
+    let trash = SystemLabel::Trash.label_id();
+    let now = ThreadState {
+        id: ThreadId(7),
+        thread: Thread::new(vec![
+            msg(1, 100, "a@x.test", &[]),
+            msg(2, 200, "b@x.test", std::slice::from_ref(&inbox)),
+            msg(3, 300, "c@x.test", std::slice::from_ref(&trash)),
+        ]),
+        snoozed_until: Some(Millis(500)),
+    };
+    let wake = waking();
+    let woken = wake.on(&now);
+    let changed: Vec<MessageId> = woken.messages.iter().map(|m| m.message).collect();
+    assert_eq!(
+        changed,
+        vec![MessageId(1)],
+        "the one live message not there"
+    );
+    assert_eq!(woken.messages[0].added, vec![inbox], "gains INBOX");
+    assert_eq!(woken.snooze_after, None, "the snooze is over");
+    assert_eq!(
+        sent_to_gmail(&now.thread, &woken, &wake),
+        gmail(&["gm1"]),
+        "Gmail hears only about the message that changed"
+    );
+}
+
+#[test]
+fn undo_tells_gmail_once_for_each_distinct_label_change() {
+    let star = SystemLabel::Starred.label_id();
+    let inbox = SystemLabel::Inbox.label_id();
+    let message = |id: i64, added: &[LabelId], removed: &[LabelId]| MessageChange {
+        message: MessageId(id),
+        gmail_id: GmailMessageId(format!("gm{id}")),
+        added: added.to_vec(),
+        removed: removed.to_vec(),
+    };
+    let back = ThreadChange {
+        thread: ThreadId(7),
+        messages: vec![
+            message(1, std::slice::from_ref(&inbox), &[]),
+            message(2, &[], std::slice::from_ref(&star)),
+            message(3, std::slice::from_ref(&inbox), &[]),
+        ],
+        snooze_before: None,
+        snooze_after: None,
+    };
+    let groups: Vec<(Vec<LabelId>, Vec<LabelId>, Vec<GmailMessageId>)> = back
+        .by_label_change()
+        .into_iter()
+        .map(|((add, remove), messages)| (add.to_vec(), remove.to_vec(), messages))
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            (Vec::new(), vec![star], gmail(&["gm2"])),
+            (vec![inbox], Vec::new(), gmail(&["gm1", "gm3"])),
+        ]
     );
 }

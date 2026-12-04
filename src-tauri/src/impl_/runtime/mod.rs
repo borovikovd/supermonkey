@@ -8,7 +8,7 @@ mod differential;
 pub(crate) mod drafts;
 pub(crate) mod events;
 pub(crate) mod listings;
-mod mailbox;
+pub(crate) mod mailbox;
 pub(crate) mod network;
 pub(crate) mod notify;
 pub(crate) mod snooze;

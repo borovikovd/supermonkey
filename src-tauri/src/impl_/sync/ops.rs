@@ -8,7 +8,7 @@ use crate::impl_::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority 
 use crate::impl_::store::{
     NewNotice, OpRecord, Priority as StorePriority, ReadPool, StoreError, WriteTx,
 };
-use crate::spec::triage::ThreadChange;
+use crate::spec::triage;
 use crate::spec::vocabulary::{
     AccountId, GmailMessageId, LabelId, OpId, OpKind, OpQueue, SystemLabel,
 };
@@ -16,6 +16,7 @@ use crate::spec::vocabulary::{
 use super::outbox::execute_draft_op;
 use super::worker::AccountSlot;
 use crate::impl_::runtime::events::Effect;
+use crate::impl_::runtime::mailbox::run_event;
 use crate::impl_::runtime::tasks::{Kick, KickGuard, WaitOutcome};
 use crate::impl_::runtime::writer_state::{
     CreateLabelOpPayload, LandedOp, ModifyOpPayload, TrashSentOpPayload,
@@ -326,54 +327,18 @@ async fn revert_rejected_modify(
     reason: &str,
 ) {
     let acct = slot.account;
-    let msg = format!("Couldn't save that change to Gmail: {reason}");
+    let reason = reason.to_owned();
     crate::impl_::runtime::log_err(
         "revert rejected modify op",
         slot.writer
             .call(StorePriority::Sync, move |tx, state| {
                 tx.delete_op(op_id, acct)?;
-                revert_thread_change(tx, acct, payload.revert)?;
-                tx.add_notice(&NewNotice {
-                    account: acct,
-                    kind: crate::spec::vocabulary::NoticeKind::Rejected,
-                    message: &msg,
-                    draft: None,
-                    thread: Some(payload.thread),
-                })?;
-                state.emit(Effect::KickSnooze);
-                state.emit(Effect::RefreshBadge);
-                Ok::<_, StoreError>(())
+                run_event(tx, state, true, |mail| {
+                    triage::refused_by_gmail(mail, acct, payload.revert, &reason)
+                })
             })
             .await,
     );
-}
-
-fn revert_thread_change(
-    tx: &mut WriteTx<'_>,
-    account: AccountId,
-    change: ThreadChange,
-) -> Result<(), StoreError> {
-    let Some(row) = tx.read().thread_row(change.thread)? else {
-        return Ok(());
-    };
-    if row.account != account {
-        return Ok(());
-    }
-    let tid = change.thread;
-    let snooze_after = change.snooze_undone(row.snooze_until);
-    let msgs = tx.read().thread_messages(tid)?;
-    let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id, m)).collect();
-    for mc in change.messages {
-        if let Some(msg) = by_id.get(&mc.message)
-            && let Some(rev) = mc.reverted(&msg.labels)
-        {
-            let next = rev.apply(&msg.labels);
-            tx.set_message_labels(msg.id, &next)?;
-        }
-    }
-    tx.set_thread_snooze(tid, snooze_after)?;
-    tx.derive_thread(tid)?;
-    Ok(())
 }
 
 fn resolve_wire_labels(

@@ -3,8 +3,8 @@ use super::mail::ThreadState;
 use super::triage::ThreadChange;
 use super::undo::UndoAction;
 use super::vocabulary::{
-    AccountId, DraftId, DraftRecord, GmailMessageId, LabelId, OutboxId, OutboxItem, PinKind,
-    SplitId, ThreadId, UndoEntryId,
+    AccountId, DraftId, DraftRecord, GmailMessageId, LabelId, NoticeKind, OutboxId, OutboxItem,
+    PinKind, SplitId, ThreadId, UndoEntryId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,13 @@ pub struct GmailChange<'a> {
     pub messages: &'a [GmailMessageId],
     pub add: &'a [LabelId],
     pub remove: &'a [LabelId],
+    pub if_refused: IfRefused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfRefused {
+    Revert,
+    Keep,
 }
 
 pub trait Mailbox {
@@ -59,6 +66,14 @@ pub trait Mailbox {
         account: AccountId,
         now: &ThreadState,
         back: &ThreadChange,
+        gmail: &[GmailChange<'_>],
+    ) -> Verdict;
+    fn notice(
+        &mut self,
+        account: AccountId,
+        kind: NoticeKind,
+        about: ThreadId,
+        message: &str,
     ) -> Verdict;
 
     fn offer_undo(&mut self, account: AccountId, undo: &UndoAction) -> Verdict;

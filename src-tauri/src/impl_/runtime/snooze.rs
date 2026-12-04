@@ -3,14 +3,13 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::impl_::store::{NewOp, Priority as StorePriority, ReadPool, StoreError, Writer};
-use crate::spec::mail::is_live;
-use crate::spec::triage::ThreadChange;
-use crate::spec::vocabulary::{OpKind, SystemLabel};
+use crate::impl_::store::{Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::spec::triage;
 
 use super::events::Effect;
+use super::mailbox::run_event;
 use super::tasks::{Activity, Clock, Kick, WaitOutcome};
-use super::writer_state::{ModifyOpPayload, WriterState};
+use super::writer_state::WriterState;
 
 pub(crate) async fn wake_due_snoozes(
     writer: &Writer<WriterState>,
@@ -21,42 +20,8 @@ pub(crate) async fn wake_due_snoozes(
         .call(StorePriority::Sync, move |tx, state| {
             let due = tx.read().due_snoozes(now)?;
             let mut woken = 0usize;
-            for (account, tid) in due {
-                let msgs = tx.read().thread_messages(tid)?;
-                let mut gmail_msg_ids = Vec::new();
-                for msg in msgs {
-                    if is_live(msg.is_draft, &msg.labels) && !msg.labels.has(SystemLabel::Inbox) {
-                        let next = msg.labels.and(&[SystemLabel::Inbox.label_id()]);
-                        tx.set_message_labels(msg.id, &next)?;
-                        gmail_msg_ids.push(msg.gmail_id);
-                    }
-                }
-                let before = tx.read().thread_row(tid)?.and_then(|r| r.snooze_until);
-                tx.set_thread_snooze(tid, None)?;
-                tx.derive_thread(tid)?;
-                if !gmail_msg_ids.is_empty() {
-                    let payload = ModifyOpPayload {
-                        thread: tid,
-                        gmail_msg_ids,
-                        add: vec![SystemLabel::Inbox.label_id()],
-                        remove: Vec::new(),
-                        revert: ThreadChange {
-                            thread: tid,
-                            messages: Vec::new(),
-                            snooze_before: before,
-                            snooze_after: None,
-                        },
-                    };
-                    tx.queue_op(&NewOp {
-                        account,
-                        action: None,
-                        kind: OpKind::Modify,
-                        draft_id: None,
-                        gmail_draft_id: None,
-                        payload: &payload,
-                    })?;
-                    state.emit(Effect::KickOps(account));
-                }
+            for (account, thread) in due {
+                run_event(tx, state, false, |mail| triage::wake(mail, account, thread))?;
                 woken += 1;
             }
             if woken > 0 {
