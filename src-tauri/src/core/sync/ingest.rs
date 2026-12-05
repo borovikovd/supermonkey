@@ -3,30 +3,38 @@ use std::path::Path;
 
 use crate::domain::{
     AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, Identity, LabelId, LabelSet, Millis,
-    OpKind, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
+    OpKind, OutboxState, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
 };
 use crate::gmail::{
     Format, Gmail, GmailError, Message as WireMessage, Outcome, Priority as GmailPriority,
 };
-use crate::mime::{CidImages, parse_message, snippet_text};
+use crate::mime::{CidImages, Part, parse_message, snippet_text};
 use crate::store::{
-    ContactSighting, MessageBodyWrite, NewAttachment, NewMessage, Priority as StorePriority,
-    ReadPool, StoreError, WriteTx, Writer,
+    AccountRecord, ContactSighting, MessageBodyWrite, MessageRecord, NewAttachment, NewMessage,
+    Priority as StorePriority, ReadPool, StoreError, WriteTx,
 };
 
 use super::super::actions::schedule_draft_upsert;
 use super::super::attachments::apply_quarantine;
 use super::super::drafts::{complete_waiting_drafts_for_message, sanitize_filename};
 use super::super::events::{Effect, NewMailAlert};
-use super::super::runtime::Clock;
 use super::super::writer_state::{ModifyOpPayload, TrashSentOpPayload, WriterState};
+use super::worker::AccountSlot;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct IngestResult {
     pub(crate) thread_id: Option<ThreadId>,
     pub(crate) unknown_labels: bool,
     pub(crate) added_messages: bool,
     pub(crate) alerts: Vec<NewMailAlert>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IngestOpts {
+    pub(crate) format: Format,
+    pub(crate) priority: GmailPriority,
+    pub(crate) notify_new_mail: bool,
+    pub(crate) save_attachments: bool,
 }
 
 struct PreparedMessage {
@@ -50,115 +58,150 @@ pub(super) fn current_rev(pool: &ReadPool) -> Rev {
     pool.with(|db| db.rev()).unwrap_or(Rev(0))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "thread fetch needs account, gmail client, storage, clock, attachment dir, and fetch options"
-)]
-pub(crate) async fn fetch_and_ingest_thread(
-    account: AccountId,
+pub(super) async fn resolve_cid_images(
     gmail: &Gmail,
-    pool: &ReadPool,
-    writer: &Writer<WriterState>,
-    clock: &Clock,
-    attachments_dir: Option<&Path>,
-    gmail_tid: &GmailThreadId,
-    format: Format,
+    msg_id: &GmailMessageId,
+    parts: &mut [Part],
     priority: GmailPriority,
-    notify_new_mail: bool,
+    strict_errors: bool,
+) -> Result<CidImages, GmailError> {
+    let mut cids = CidImages::new();
+    for p in parts {
+        if !p.is_inline {
+            continue;
+        }
+        let Some(cid) = p.content_id.as_deref() else {
+            continue;
+        };
+        if let Some(bytes) = p.inline_data.take() {
+            cids.insert(cid, p.mime_type.clone(), bytes);
+        } else if let Some(att_id) = &p.attachment_id {
+            match gmail.get_attachment(msg_id, att_id, priority).await {
+                Ok(bytes) => cids.insert(cid, p.mime_type.clone(), bytes),
+                Err(err) if strict_errors && (err.is_transient() || err.is_auth_failed()) => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(cids)
+}
+
+pub(super) fn sighting_from_wire(msg: WireMessage) -> Option<ContactSighting> {
+    let payload = msg.payload?;
+    let parsed = parse_message(payload);
+    let labels: LabelSet = msg.label_ids.into_iter().collect();
+    if labels.has(SystemLabel::Draft) {
+        return None;
+    }
+    let from = parsed
+        .headers
+        .from
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Addr::new(""));
+    Some(ContactSighting {
+        gmail_msg_id: msg.id,
+        date: msg
+            .internal_date
+            .or(parsed.headers.date)
+            .unwrap_or(Millis(0)),
+        sent_by_me: labels.has(SystemLabel::Sent),
+        is_list: parsed.headers.is_list,
+        from,
+        to: parsed.headers.to,
+        cc: parsed.headers.cc,
+    })
+}
+
+pub(crate) async fn fetch_and_ingest_thread(
+    slot: &AccountSlot,
+    gmail: &Gmail,
+    gmail_tid: &GmailThreadId,
+    opts: IngestOpts,
 ) -> Result<IngestResult, GmailError> {
-    let start_rev = current_rev(pool);
-    let wire = match gmail.get_thread(gmail_tid, format, priority).await {
+    let start_rev = current_rev(&slot.pool);
+    let wire = match gmail
+        .get_thread(gmail_tid, opts.format, opts.priority)
+        .await
+    {
         Ok(t) => t,
         Err(err) if err.outcome == Outcome::NotFound => {
-            let gid = gmail_tid.clone();
-            super::super::log_err(
-                "delete 404 thread",
-                writer
-                    .call(StorePriority::Sync, move |tx, state| {
-                        if let Some(tid) = tx.read().thread_by_gmail(account, &gid)? {
-                            tx.delete_thread(tid)?;
-                            state.emit(Effect::RefreshBadge);
-                        }
-                        Ok::<_, StoreError>(())
-                    })
-                    .await,
-            );
-            return Ok(IngestResult {
-                thread_id: None,
-                unknown_labels: false,
-                added_messages: false,
-                alerts: Vec::new(),
-            });
+            delete_missing_thread(slot, gmail_tid.clone()).await;
+            return Ok(IngestResult::default());
         }
         Err(err) => return Err(err),
     };
 
     let wire_history = wire.history_id;
     let gid = wire.id;
-    let identity = pool
-        .with(|db| {
-            Ok::<_, StoreError>(
-                db.account(account)?
-                    .map(crate::store::AccountRecord::into_identity),
-            )
-        })
+    let identity = slot
+        .pool
+        .with(|db| Ok::<_, StoreError>(db.account(slot.account)?.map(AccountRecord::into_identity)))
         .ok()
         .flatten();
+    let att_dir = opts.save_attachments.then(|| slot.files.attachments_dir());
     let prepared = prepare_wire_thread(
         wire.messages,
         identity.as_ref(),
         gmail,
-        clock,
-        attachments_dir,
-        format,
-        priority,
+        slot,
+        att_dir.as_deref(),
+        opts,
     )
     .await?;
 
-    let outcome = writer
+    let acct = slot.account;
+    let outcome = slot
+        .writer
         .call(StorePriority::Sync, move |tx, state| {
             commit_ingested_thread(
                 tx,
                 state,
-                account,
-                &gid,
-                wire_history,
-                start_rev,
+                CommitArgs {
+                    account: acct,
+                    gmail_tid: &gid,
+                    wire_history,
+                    start_rev,
+                    full_fetch: opts.format == Format::Full,
+                    notify_new_mail: opts.notify_new_mail,
+                },
                 prepared,
-                format == Format::Full,
-                notify_new_mail,
             )
         })
         .await;
 
-    match outcome {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to commit ingested thread");
-            Ok(IngestResult {
-                thread_id: None,
-                unknown_labels: false,
-                added_messages: false,
-                alerts: Vec::new(),
-            })
+    Ok(outcome.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "failed to commit ingested thread");
+        IngestResult::default()
+    }))
+}
+
+async fn delete_missing_thread(slot: &AccountSlot, gid: GmailThreadId) {
+    let acct = slot.account;
+    slot.write_sync("delete 404 thread", move |tx, state| {
+        if let Some(tid) = tx.read().thread_by_gmail(acct, &gid)? {
+            tx.delete_thread(tid)?;
+            state.emit(Effect::RefreshBadge);
         }
-    }
+        Ok(())
+    })
+    .await;
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "parses MIME headers, inline CID images, sanitized HTML body, attachments, and contact sighting per message"
+    reason = "parses MIME headers, inline CID images, sanitized HTML body, and attachments per message"
 )]
 async fn prepare_wire_thread(
     messages: Vec<WireMessage>,
     identity: Option<&Identity>,
     gmail: &Gmail,
-    clock: &Clock,
+    slot: &AccountSlot,
     attachments_dir: Option<&Path>,
-    format: Format,
-    priority: GmailPriority,
+    opts: IngestOpts,
 ) -> Result<Vec<PreparedMessage>, GmailError> {
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
@@ -173,41 +216,15 @@ async fn prepare_wire_thread(
         let labels: LabelSet = msg.label_ids.into_iter().collect();
         let is_draft = labels.has(SystemLabel::Draft);
         let has_attachments =
-            (format == Format::Full).then(|| parsed.parts.iter().any(|p| !p.is_inline));
+            (opts.format == Format::Full).then(|| parsed.parts.iter().any(|p| !p.is_inline));
 
-        let body = if format == Format::Full && !is_draft {
-            let mut cids = CidImages::new();
-            for p in &mut parsed.parts {
-                if !p.is_inline {
-                    continue;
-                }
-                let Some(cid) = p.content_id.as_deref() else {
-                    continue;
-                };
-                if let Some(bytes) = p.inline_data.take() {
-                    cids.insert(cid, p.mime_type.clone(), bytes);
-                } else if let Some(att_id) = &p.attachment_id {
-                    match gmail.get_attachment(&msg.id, att_id, priority).await {
-                        Ok(bytes) => {
-                            cids.insert(cid, p.mime_type.clone(), bytes);
-                        }
-                        Err(err)
-                            if err.is_transient()
-                                || matches!(
-                                    err.outcome,
-                                    Outcome::InvalidGrant | Outcome::Unauthorized
-                                ) =>
-                        {
-                            return Err(err);
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+        let body = if opts.format == Format::Full && !is_draft {
+            let cids =
+                resolve_cid_images(gmail, &msg.id, &mut parsed.parts, opts.priority, true).await?;
             let rendered = parsed
                 .raw_body
                 .render(&cids, is_forward_subject(&parsed.headers.subject));
-            let now = clock.now();
+            let now = slot.clock.now();
             let attachments: Vec<NewAttachment> = parsed
                 .parts
                 .into_iter()
@@ -290,8 +307,17 @@ async fn prepare_wire_thread(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct CommitArgs<'a> {
+    account: AccountId,
+    gmail_tid: &'a GmailThreadId,
+    wire_history: Option<HistoryId>,
+    start_rev: Rev,
+    full_fetch: bool,
+    notify_new_mail: bool,
+}
+
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     reason = "single transaction commits messages, local-wins overlay, bodies, waiting drafts, snooze, contacts, and alerts"
@@ -299,65 +325,53 @@ async fn prepare_wire_thread(
 fn commit_ingested_thread(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    account: AccountId,
-    gmail_tid: &GmailThreadId,
-    wire_history: Option<HistoryId>,
-    start_rev: Rev,
+    args: CommitArgs<'_>,
     mut prepared: Vec<PreparedMessage>,
-    full_fetch: bool,
-    notify_new_mail: bool,
 ) -> Result<IngestResult, StoreError> {
+    let account = args.account;
     let Some(acct) = tx.read().account(account)? else {
-        return Ok(IngestResult {
-            thread_id: None,
-            unknown_labels: false,
-            added_messages: false,
-            alerts: Vec::new(),
-        });
+        return Ok(IngestResult::default());
     };
     let identity = acct.into_identity();
     let all_identities: Vec<Identity> = tx
         .read()
         .accounts()?
         .into_iter()
-        .map(crate::store::AccountRecord::into_identity)
+        .map(AccountRecord::into_identity)
         .collect();
 
-    let existing_tid = tx.read().thread_by_gmail(account, gmail_tid)?;
-    let before_row = match existing_tid {
-        Some(tid) => tx.read().thread_row(tid)?,
-        None => None,
-    };
-    let before_thread = match existing_tid {
-        Some(tid) => Some(tx.read().thread_facts(tid)?),
-        None => None,
-    };
-    let prior_msgs = match existing_tid {
-        Some(tid) => tx.read().thread_messages(tid)?,
-        None => Vec::new(),
-    };
+    let existing_tid = tx.read().thread_by_gmail(account, args.gmail_tid)?;
+    let before_row = existing_tid
+        .map(|tid| tx.read().thread_row(tid))
+        .transpose()?
+        .flatten();
+    let before_thread = existing_tid
+        .map(|tid| tx.read().thread_facts(tid))
+        .transpose()?;
+    let prior_msgs = existing_tid
+        .map(|tid| tx.read().thread_messages(tid))
+        .transpose()?
+        .unwrap_or_default();
 
     let is_outdated = before_row
         .as_ref()
         .and_then(|r| r.history_id)
-        .zip(wire_history)
+        .zip(args.wire_history)
         .is_some_and(|(cur, incoming)| incoming < cur);
 
     if is_outdated {
-        if full_fetch && let Some(tid) = existing_tid {
+        if args.full_fetch
+            && let Some(tid) = existing_tid
+        {
             store_missing_bodies(tx, state, &prior_msgs, &prepared)?;
             return Ok(IngestResult {
                 thread_id: Some(tid),
-                unknown_labels: false,
-                added_messages: false,
-                alerts: Vec::new(),
+                ..IngestResult::default()
             });
         }
         return Ok(IngestResult {
             thread_id: existing_tid,
-            unknown_labels: false,
-            added_messages: false,
-            alerts: Vec::new(),
+            ..IngestResult::default()
         });
     }
 
@@ -378,23 +392,27 @@ fn commit_ingested_thread(
         item.new_msg.labels = mapped;
     }
 
-    reapply_local_ops(tx, state, account, start_rev, wire_history, &mut prepared)?;
+    reapply_local_ops(
+        tx,
+        state,
+        account,
+        args.start_rev,
+        args.wire_history,
+        &mut prepared,
+    )?;
 
-    let non_draft_count = prepared.iter().filter(|p| !p.new_msg.is_draft).count();
-    if non_draft_count == 0 {
+    if prepared.iter().all(|p| p.new_msg.is_draft) {
         if let Some(tid) = existing_tid {
             tx.delete_thread(tid)?;
             state.emit(Effect::RefreshBadge);
         }
         return Ok(IngestResult {
-            thread_id: None,
             unknown_labels,
-            added_messages: false,
-            alerts: Vec::new(),
+            ..IngestResult::default()
         });
     }
 
-    let tid = tx.place_thread(account, gmail_tid, wire_history)?;
+    let tid = tx.place_thread(account, args.gmail_tid, args.wire_history)?;
     let prior_gids: HashSet<&GmailMessageId> = prior_msgs.iter().map(|m| &m.gmail_id).collect();
     let added_messages = prepared
         .iter()
@@ -440,12 +458,12 @@ fn commit_ingested_thread(
     }
 
     tx.derive_thread(tid)?;
-    if let Some(h) = wire_history {
+    if let Some(h) = args.wire_history {
         tx.set_thread_history_id(tid, h)?;
     }
 
     for ob in tx.read().outbox_for_thread(tid)? {
-        if ob.item.state == crate::domain::OutboxState::Sent
+        if ob.item.state == OutboxState::Sent
             && ob.item.toast_closed
             && ob
                 .item
@@ -461,8 +479,7 @@ fn commit_ingested_thread(
     }
 
     for msg_id in stored_body_ids {
-        let ready = complete_waiting_drafts_for_message(tx, msg_id)?;
-        for draft in ready {
+        for draft in complete_waiting_drafts_for_message(tx, msg_id)? {
             if draft.in_outbox {
                 state.emit(Effect::KickOutbox(draft.account));
             } else {
@@ -486,10 +503,10 @@ fn commit_ingested_thread(
         tx.record_contacts(account, &sightings)?;
     }
 
-    relink_unlinked_drafts_to_thread(tx, account, tid, gmail_tid, &after_thread)?;
+    relink_unlinked_drafts_to_thread(tx, account, tid, args.gmail_tid, &after_thread)?;
 
     let mut alerts = Vec::new();
-    if notify_new_mail {
+    if args.notify_new_mail {
         let old_ids: HashSet<&GmailMessageId> = before_thread
             .as_ref()
             .map(|t| t.messages().iter().map(|m| &m.gmail_id).collect())
@@ -505,7 +522,7 @@ fn commit_ingested_thread(
             }
             alerts.push(NewMailAlert {
                 thread_id: tid,
-                gmail_thread_id: gmail_tid.clone(),
+                gmail_thread_id: args.gmail_tid.clone(),
                 sender: msg.sender_display().to_owned(),
                 subject: msg.subject.clone(),
                 snippet: msg.snippet.clone(),
@@ -525,10 +542,10 @@ fn commit_ingested_thread(
 fn store_missing_bodies(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    existing: &[crate::store::MessageRecord],
+    existing: &[MessageRecord],
     prepared: &[PreparedMessage],
 ) -> Result<(), StoreError> {
-    let by_gid: HashMap<&GmailMessageId, &crate::store::MessageRecord> =
+    let by_gid: HashMap<&GmailMessageId, &MessageRecord> =
         existing.iter().map(|m| (&m.gmail_id, m)).collect();
     for item in prepared {
         if let Some(body) = &item.body
@@ -544,8 +561,7 @@ fn store_missing_bodies(
                     attachments: &body.attachments,
                 },
             )?;
-            let ready = complete_waiting_drafts_for_message(tx, rec.id)?;
-            for draft in ready {
+            for draft in complete_waiting_drafts_for_message(tx, rec.id)? {
                 if draft.in_outbox {
                     state.emit(Effect::KickOutbox(draft.account));
                 } else {
@@ -617,10 +633,10 @@ fn reapply_local_ops(
     let queued = tx.read().all_ops(account)?;
 
     for op in landed {
-        let covered = wire_history
+        if wire_history
             .zip(op.min_history_id)
-            .is_some_and(|(wh, mh)| wh >= mh);
-        if covered {
+            .is_some_and(|(wh, mh)| wh >= mh)
+        {
             continue;
         }
         apply_label_overlay(prepared, &op.gmail_msg_ids, &op.add, &op.remove);
@@ -677,8 +693,7 @@ fn relink_unlinked_drafts_to_thread(
     gmail_tid: &GmailThreadId,
     thread: &Thread,
 ) -> Result<(), StoreError> {
-    let drafts = tx.read().drafts_for_account(account)?;
-    for mut d in drafts {
+    for mut d in tx.read().drafts_for_account(account)? {
         if d.thread.is_none() && d.lifecycle.gmail_thread_id.as_ref() == Some(gmail_tid) {
             let aim = gmail_draft_aim(
                 Some(thread),
@@ -689,7 +704,7 @@ fn relink_unlinked_drafts_to_thread(
             d.thread = Some(tid);
             d.kind = aim.kind;
             d.target = aim.target;
-            tx.put_draft(&d.as_write())?;
+            tx.put_draft(&d)?;
         }
     }
     Ok(())

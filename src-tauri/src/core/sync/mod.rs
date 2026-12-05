@@ -2,6 +2,7 @@ pub(crate) mod drafts;
 pub(crate) mod ingest;
 pub(crate) mod ops;
 pub(crate) mod outbox;
+pub(crate) mod pull;
 pub(crate) mod queue;
 pub(crate) mod worker;
 
@@ -12,10 +13,10 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{AccountId, OpQueue, SyncStatus, ThreadId};
+use crate::domain::{AccountId, OpQueue, PageToken, SyncStatus, ThreadId};
 use crate::gmail::{
-    Format, Gmail, GmailError, HttpClient, OAuthConfig, Outcome, Priority as GmailPriority,
-    Scheduler, SignIn, SignInError, TokenFile, Tokens, revoke,
+    Format, Gmail, GmailError, HttpClient, OAuthConfig, Priority as GmailPriority, Scheduler,
+    SignIn, SignInError, TokenFile, Tokens, revoke,
 };
 use crate::store::{Priority as StorePriority, ReadPool, StoreError, Writer};
 
@@ -27,8 +28,27 @@ use super::writer_state::{SubOp, WriterState};
 use super::{CoreError, Platform};
 use ops::run_op_worker;
 use outbox::run_outbox;
+use pull::run_sync_loop;
 use queue::FetchPriority;
-use worker::{AccountSlot, run_sync_loop, spawn_fetch_workers};
+use worker::{AccountSlot, spawn_fetch_workers};
+
+pub(super) async fn paginate<T, F, Fut>(mut fetch: F) -> Result<Vec<T>, GmailError>
+where
+    F: FnMut(Option<PageToken>) -> Fut,
+    Fut: Future<Output = Result<(Vec<T>, Option<PageToken>), GmailError>>,
+{
+    let mut out = Vec::new();
+    let mut token = None;
+    loop {
+        let (items, next) = fetch(token).await?;
+        out.extend(items);
+        token = next;
+        if token.is_none() {
+            break;
+        }
+    }
+    Ok(out)
+}
 
 pub(crate) struct AccountGmail {
     slot: Arc<AccountSlot>,
@@ -60,7 +80,7 @@ impl AccountGmail {
 
     pub(crate) async fn check<T>(&self, res: Result<T, GmailError>) -> Result<T, GmailError> {
         if let Err(err) = &res {
-            if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) {
+            if err.is_auth_failed() {
                 self.slot.mark_auth_failed(self.grant_gen).await;
             }
             self.slot.network.lost_if_unreachable(err).await;
@@ -226,11 +246,6 @@ impl AccountManager {
             .map(|m| Arc::clone(&m.slot))
     }
 
-    #[must_use]
-    pub(crate) fn gmail_for(&self, account: AccountId) -> Option<(u64, Arc<Gmail>)> {
-        self.slot(account).and_then(|s| s.gmail())
-    }
-
     pub(crate) fn gmail_session(
         &self,
         account: AccountId,
@@ -300,12 +315,9 @@ impl AccountManager {
                 else {
                     return;
                 };
-                let auth_err = |res: &Result<(), GmailError>| {
-                    res.as_ref().is_err_and(|err| {
-                        matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized)
-                    })
-                };
-                if auth_err(&r1) || auth_err(&r2) {
+                if r1.as_ref().is_err_and(GmailError::is_auth_failed)
+                    || r2.as_ref().is_err_and(GmailError::is_auth_failed)
+                {
                     slot.mark_auth_failed(grant_gen).await;
                 }
             });
@@ -362,14 +374,7 @@ impl AccountManager {
             .ok()
             .flatten();
         if let Some(gtid) = needs {
-            slot.fetch_queue.enqueue(
-                gtid,
-                Format::Full,
-                FetchPriority::OpenConversation,
-                false,
-                None,
-                &self.inner.activity,
-            );
+            slot.enqueue_fetch(gtid, Format::Full, FetchPriority::OpenConversation);
         }
     }
 

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{OpKind, SystemLabel, ThreadChange};
-use crate::store::{NewOp, Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::domain::{AccountId, MessageChange, OpKind, SystemLabel, ThreadChange, ThreadId};
+use crate::store::{NewOp, Priority as StorePriority, ReadPool, StoreError, WriteTx, Writer};
 
 use super::events::Effect;
 use super::runtime::{Activity, Clock, Kick, WaitOutcome};
@@ -18,48 +18,9 @@ pub(crate) async fn wake_due_snoozes(
     writer
         .call(StorePriority::Sync, move |tx, state| {
             let due = tx.read().due_snoozes(now)?;
-            let mut woken = 0usize;
+            let woken = due.len();
             for (account, tid) in due {
-                let msgs = tx.read().thread_messages(tid)?;
-                let mut gmail_msg_ids = Vec::new();
-                for msg in msgs {
-                    if !msg.is_draft
-                        && !msg.labels.has(SystemLabel::Trash)
-                        && !msg.labels.has(SystemLabel::Spam)
-                        && !msg.labels.has(SystemLabel::Inbox)
-                    {
-                        let next = msg.labels.and(&[SystemLabel::Inbox.label_id()]);
-                        tx.set_message_labels(msg.id, &next)?;
-                        gmail_msg_ids.push(msg.gmail_id);
-                    }
-                }
-                let before = tx.read().thread_row(tid)?.and_then(|r| r.snooze_until);
-                tx.set_thread_snooze(tid, None)?;
-                tx.derive_thread(tid)?;
-                if !gmail_msg_ids.is_empty() {
-                    let payload = ModifyOpPayload {
-                        thread: tid,
-                        gmail_msg_ids,
-                        add: vec![SystemLabel::Inbox.label_id()],
-                        remove: Vec::new(),
-                        revert: ThreadChange {
-                            thread: tid,
-                            messages: Vec::new(),
-                            snooze_before: before,
-                            snooze_after: None,
-                        },
-                    };
-                    tx.queue_op(&NewOp {
-                        account,
-                        action: None,
-                        kind: OpKind::Modify,
-                        draft_id: None,
-                        gmail_draft_id: None,
-                        payload: &payload,
-                    })?;
-                    state.emit(Effect::KickOps(account));
-                }
-                woken += 1;
+                wake_thread_snooze(tx, state, account, tid)?;
             }
             if woken > 0 {
                 state.emit(Effect::RefreshBadge);
@@ -67,6 +28,62 @@ pub(crate) async fn wake_due_snoozes(
             Ok(woken)
         })
         .await
+}
+
+fn wake_thread_snooze(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    account: AccountId,
+    tid: ThreadId,
+) -> Result<(), StoreError> {
+    let inbox = SystemLabel::Inbox.label_id();
+    let msgs = tx.read().thread_messages(tid)?;
+    let mut gmail_msg_ids = Vec::new();
+    let mut changed_msgs = Vec::new();
+    for msg in msgs {
+        if !msg.is_draft
+            && !msg.labels.has(SystemLabel::Trash)
+            && !msg.labels.has(SystemLabel::Spam)
+            && !msg.labels.has(SystemLabel::Inbox)
+        {
+            let next = msg.labels.and(std::slice::from_ref(&inbox));
+            tx.set_message_labels(msg.id, &next)?;
+            changed_msgs.push(MessageChange {
+                message: msg.id,
+                gmail_id: msg.gmail_id.clone(),
+                added: vec![inbox.clone()],
+                removed: Vec::new(),
+            });
+            gmail_msg_ids.push(msg.gmail_id);
+        }
+    }
+    let before = tx.read().thread_row(tid)?.and_then(|r| r.snooze_until);
+    tx.set_thread_snooze(tid, None)?;
+    tx.derive_thread(tid)?;
+    if !gmail_msg_ids.is_empty() {
+        let payload = ModifyOpPayload {
+            thread: tid,
+            gmail_msg_ids,
+            add: vec![inbox],
+            remove: Vec::new(),
+            revert: ThreadChange {
+                thread: tid,
+                messages: changed_msgs,
+                snooze_before: before,
+                snooze_after: None,
+            },
+        };
+        tx.queue_op(&NewOp {
+            account,
+            action: None,
+            kind: OpKind::Modify,
+            draft_id: None,
+            gmail_draft_id: None,
+            payload: &payload,
+        })?;
+        state.emit(Effect::KickOps(account));
+    }
+    Ok(())
 }
 
 #[expect(

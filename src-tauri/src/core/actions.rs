@@ -2,25 +2,27 @@ use std::collections::HashMap;
 
 use crate::domain::query::Query;
 use crate::domain::{
-    AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, MessageFacts, Millis,
-    OpKind, OutboxId, PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread,
-    ThreadChange, ThreadModify, UndoEntryId, plan_modify,
+    AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, Millis, OpKind, OutboxId,
+    PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread, ThreadChange, ThreadModify,
+    UndoEntryId, plan_modify,
 };
 use crate::ipc::{
     Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
     SubKey, Submitted,
 };
-use crate::store::{Db, NewNotice, NewOp, NewOutbox, StoreError, UndoAction, WriteTx};
+use crate::store::{
+    Db, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction, WriteTx,
+};
 
 use super::drafts::{
     CreateDraftArgs, apply_update_fields, build_new_draft, draft_is_untouched,
     has_carried_sources_needing_download, validate_sendable,
 };
 use super::events::Effect;
-use super::outbox::{OutboxCommand, OutboxEvent, OutboxSnapshot, step as step_outbox};
+use super::outbox::{OutboxEvent, apply_outbox_event_tx};
 use super::writer_state::{
     CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef,
-    TrashSentOpPayload, WriterState,
+    WriterState,
 };
 
 pub(crate) const SEND_DELAY_MS: i64 = 10_000;
@@ -170,9 +172,10 @@ fn require_account(db: Db<'_>, account: AccountId) -> Result<crate::store::Accou
         .ok_or_else(|| ActionReject::other("That account is no longer in Supermonkey").into())
 }
 
-fn apply_reset(tx: &mut WriteTx<'_>, state: &mut WriterState) -> Result<(), StepErr> {
-    state.stage_sub(SubOp::Reset);
-    state.emit(Effect::ResetSubs);
+pub(crate) fn sweep_untouched_drafts(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+) -> Result<(), StoreError> {
     let accounts = tx.read().accounts()?;
     for acct in accounts {
         let drafts = tx.read().drafts_for_account(acct.id)?;
@@ -184,10 +187,17 @@ fn apply_reset(tx: &mut WriteTx<'_>, state: &mut WriterState) -> Result<(), Step
                 discard_draft_record(tx, state, draft)?;
             } else {
                 draft.lifecycle.keep();
-                tx.put_draft(&draft.as_write())?;
+                tx.put_draft(&draft)?;
             }
         }
     }
+    Ok(())
+}
+
+fn apply_reset(tx: &mut WriteTx<'_>, state: &mut WriterState) -> Result<(), StepErr> {
+    state.stage_sub(SubOp::Reset);
+    state.emit(Effect::ResetSubs);
+    sweep_untouched_drafts(tx, state)?;
     Ok(())
 }
 
@@ -271,7 +281,7 @@ fn apply_modify(
             continue;
         }
         let msgs = tx.read().thread_messages(tid)?;
-        let thread = Thread::new(msgs.into_iter().map(into_message_facts).collect());
+        let thread = Thread::new(msgs.into_iter().map(MessageRecord::into_facts).collect());
         let change = plan_modify(
             ThreadModify {
                 thread_id: tid,
@@ -437,7 +447,7 @@ fn apply_undo(
             }
             Ok(())
         }
-        UndoAction::Send { outbox } => undo_send(tx, state, account, outbox),
+        UndoAction::Send { outbox } => undo_send(tx, state, outbox),
     }
 }
 
@@ -525,68 +535,12 @@ fn undo_modify(
 fn undo_send(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    account: AccountId,
     outbox: OutboxId,
 ) -> Result<(), StepErr> {
-    let Some(mut rec) = tx.read().outbox_row(outbox)? else {
+    if tx.read().outbox_row(outbox)?.is_none() {
         return Err(ActionReject::other("That change can no longer be undone").into());
-    };
-    let snap = outbox_snapshot(&rec.item);
-    let (next, cmd) = step_outbox(snap, OutboxEvent::UndoRequested);
-    match cmd {
-        OutboxCommand::CancelToDraft { .. } => {
-            tx.delete_outbox(outbox)?;
-            keep_cancelled_send_as_draft(tx, state, &rec.item)?;
-        }
-        OutboxCommand::Persist => {
-            if let Some(next_snap) = next {
-                apply_outbox_snapshot(&mut rec.item, next_snap);
-                tx.update_outbox(&rec.item)?;
-                state.emit(Effect::KickOutbox(account));
-            }
-        }
-        OutboxCommand::TrashSentAndDelete { message_id } => {
-            tx.delete_outbox(outbox)?;
-            tx.delete_draft(&rec.item.draft)?;
-            state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-            trash_local_sent_message(tx, account, &message_id)?;
-            tx.queue_op(&NewOp {
-                account,
-                action: None,
-                kind: OpKind::TrashMessage,
-                draft_id: None,
-                gmail_draft_id: None,
-                payload: &TrashSentOpPayload {
-                    gmail_msg_id: message_id,
-                },
-            })?;
-            state.emit(Effect::KickOps(account));
-            state.emit(Effect::RefreshBadge);
-        }
-        OutboxCommand::DeleteRowAndUndo => {
-            tx.delete_outbox(outbox)?;
-            tx.delete_draft(&rec.item.draft)?;
-            state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-        }
-        OutboxCommand::None | OutboxCommand::FetchSentThread { .. } | OutboxCommand::RetrySend => {}
     }
-    Ok(())
-}
-
-fn trash_local_sent_message(
-    tx: &mut WriteTx<'_>,
-    account: AccountId,
-    gmail_msg_id: &GmailMessageId,
-) -> Result<(), StoreError> {
-    let Some(msg) = tx.read().message_by_gmail(account, gmail_msg_id)? else {
-        return Ok(());
-    };
-    let labels = msg
-        .labels
-        .without(&[SystemLabel::Inbox.label_id()])
-        .and(&[SystemLabel::Trash.label_id()]);
-    tx.set_message_labels(msg.id, &labels)?;
-    tx.derive_thread(msg.thread)?;
+    apply_outbox_event_tx(tx, state, outbox, OutboxEvent::UndoRequested)?;
     Ok(())
 }
 
@@ -624,7 +578,7 @@ fn apply_save_draft(
             )?;
             let needs_body = new_draft.lifecycle.waits_for.is_some();
             let tid = new_draft.thread;
-            tx.put_draft(&new_draft.as_write())?;
+            tx.put_draft(&new_draft)?;
             if needs_body && let Some(thread) = tid {
                 state.emit(Effect::OpenConversation { account, thread });
             }
@@ -637,7 +591,7 @@ fn apply_save_draft(
                 return Ok(());
             }
             apply_update_fields(&mut rec, fields, rev, state.clock.now());
-            tx.put_draft(&rec.as_write())?;
+            tx.put_draft(&rec)?;
             let untouched = draft_is_untouched(&rec);
             if (!untouched || rec.lifecycle.is_kept()) && rec.lifecycle.waits_for.is_none() {
                 schedule_draft_upsert(tx, state, rec)?;
@@ -650,7 +604,7 @@ fn apply_save_draft(
 pub(crate) fn schedule_draft_upsert(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    draft: crate::store::DraftRecord,
+    draft: DraftRecord,
 ) -> Result<(), StoreError> {
     let needs_download = has_carried_sources_needing_download(&draft);
     tx.delete_draft_upserts(draft.account, &draft.id)?;
@@ -694,7 +648,7 @@ fn apply_close_composer(
     }
     let reload_remote = rec.lifecycle.take_gmail_change_skipped();
     rec.lifecycle.keep();
-    tx.put_draft(&rec.as_write())?;
+    tx.put_draft(&rec)?;
     if reload_remote && let Some(gid) = rec.lifecycle.gmail_draft_id {
         state.emit(Effect::ReloadDraftFromGmail {
             account: rec.account,
@@ -723,7 +677,7 @@ fn apply_send_draft(
     state.stage_sub(SubOp::DropComposer(draft));
     rec.lifecycle.keep();
     rec.lifecycle.gmail_change_skipped = false;
-    tx.put_draft(&rec.as_write())?;
+    tx.put_draft(&rec)?;
     tx.delete_draft_upserts(rec.account, &rec.id)?;
     let send_after = Millis(state.clock.now().0.saturating_add(SEND_DELAY_MS));
     let outbox_id = tx.insert_outbox(NewOutbox {
@@ -763,7 +717,7 @@ fn apply_discard_draft(
 fn discard_draft_record(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    rec: crate::store::DraftRecord,
+    rec: DraftRecord,
 ) -> Result<(), StoreError> {
     tx.delete_draft(&rec.id)?;
     tx.delete_draft_upserts(rec.account, &rec.id)?;
@@ -790,43 +744,7 @@ fn apply_close_toast(
     state: &mut WriterState,
     outbox: OutboxId,
 ) -> Result<(), StepErr> {
-    let Some(mut rec) = tx.read().outbox_row(outbox)? else {
-        return Ok(());
-    };
-    let snap = outbox_snapshot(&rec.item);
-    let (next, cmd) = step_outbox(snap, OutboxEvent::ToastClosed);
-    match cmd {
-        OutboxCommand::DeleteRowAndUndo => {
-            tx.delete_undo_for_outbox(rec.item.account, outbox)?;
-            let awaiting_thread_msg = rec.item.thread.is_some()
-                && rec.item.sent_message_id.as_ref().is_some_and(|gmid| {
-                    tx.read()
-                        .message_by_gmail(rec.item.account, gmid)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                });
-            if awaiting_thread_msg {
-                rec.item.toast_closed = true;
-                tx.update_outbox(&rec.item)?;
-            } else {
-                tx.delete_outbox(outbox)?;
-                tx.delete_draft(&rec.item.draft)?;
-                state.emit(Effect::RemoveDraftFiles(rec.item.draft));
-            }
-        }
-        OutboxCommand::Persist => {
-            if let Some(next_snap) = next {
-                apply_outbox_snapshot(&mut rec.item, next_snap);
-                tx.update_outbox(&rec.item)?;
-            }
-        }
-        OutboxCommand::None
-        | OutboxCommand::CancelToDraft { .. }
-        | OutboxCommand::TrashSentAndDelete { .. }
-        | OutboxCommand::FetchSentThread { .. }
-        | OutboxCommand::RetrySend => {}
-    }
+    apply_outbox_event_tx(tx, state, outbox, OutboxEvent::ToastClosed)?;
     Ok(())
 }
 
@@ -941,94 +859,4 @@ fn apply_remove_account(
     state.emit(Effect::RefreshBadge);
     state.emit(Effect::KickSnooze);
     Ok(())
-}
-
-fn keep_cancelled_send_as_draft(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    item: &crate::store::OutboxItem,
-) -> Result<(), StoreError> {
-    let Some(mut draft) = tx.read().draft(&item.draft)? else {
-        return Ok(());
-    };
-    draft.lifecycle.keep();
-    tx.put_draft(&draft.as_write())?;
-    if item.gmail_draft_id.is_none() {
-        schedule_draft_upsert(tx, state, draft)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn restore_draft_from_outbox(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    outbox: OutboxId,
-    notice: Option<&super::outbox::OutboxNotice>,
-) -> Result<(), StoreError> {
-    let Some(rec) = tx.read().outbox_row(outbox)? else {
-        return Ok(());
-    };
-    tx.delete_undo_for_outbox(rec.item.account, outbox)?;
-    tx.delete_outbox(outbox)?;
-    keep_cancelled_send_as_draft(tx, state, &rec.item)?;
-    if let Some(n) = notice {
-        let (kind, msg) = match n {
-            super::outbox::OutboxNotice::Undone => (crate::domain::NoticeKind::SendUndone, ""),
-            super::outbox::OutboxNotice::Failed(m) => {
-                (crate::domain::NoticeKind::SendFailed, m.as_str())
-            }
-        };
-        tx.add_notice(&NewNotice {
-            account: rec.item.account,
-            kind,
-            message: msg,
-            draft: Some(&rec.item.draft),
-            thread: rec.item.thread,
-        })?;
-    }
-    Ok(())
-}
-
-#[must_use]
-pub(crate) fn outbox_snapshot(item: &crate::store::OutboxItem) -> OutboxSnapshot {
-    OutboxSnapshot {
-        state: item.state,
-        undo_requested: item.undo_requested,
-        toast_closed: item.toast_closed,
-        delayed: item.delayed,
-        gmail_draft_id: item.gmail_draft_id.clone(),
-        sent_message_id: item.sent_message_id.clone(),
-    }
-}
-
-pub(crate) fn apply_outbox_snapshot(item: &mut crate::store::OutboxItem, snap: OutboxSnapshot) {
-    item.state = snap.state;
-    item.undo_requested = snap.undo_requested;
-    item.toast_closed = snap.toast_closed;
-    item.delayed = snap.delayed;
-    item.gmail_draft_id = snap.gmail_draft_id;
-    item.sent_message_id = snap.sent_message_id;
-}
-
-#[must_use]
-fn into_message_facts(rec: crate::store::MessageRecord) -> MessageFacts {
-    MessageFacts {
-        id: rec.id,
-        gmail_id: rec.gmail_id,
-        date: rec.date,
-        from: rec.from,
-        to: rec.to,
-        cc: rec.cc,
-        bcc: rec.bcc,
-        reply_to: rec.reply_to,
-        subject: rec.subject,
-        snippet: rec.snippet,
-        message_id_hdr: rec.message_id_hdr,
-        in_reply_to: rec.in_reply_to,
-        references: rec.references,
-        is_list: rec.is_list,
-        is_draft: rec.is_draft,
-        has_attachments: rec.has_attachments,
-        labels: rec.labels,
-    }
 }

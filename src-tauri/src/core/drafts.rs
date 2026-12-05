@@ -16,9 +16,7 @@ use crate::mime::{
     forward_subject, html_to_text, is_valid_email, reply_quote_html, reply_subject, snippet_text,
     text_to_html,
 };
-use crate::store::{
-    Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewDraft, StoreError, WriteTx,
-};
+use crate::store::{Db, DraftAttachmentItem, DraftRecord, MessageRecord, StoreError, WriteTx};
 
 use super::runtime::local_offset_at;
 
@@ -38,11 +36,6 @@ impl DraftFiles {
     }
 
     #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[must_use]
     pub fn attachments_dir(&self) -> PathBuf {
         self.root.parent().unwrap_or(&self.root).join("attachments")
     }
@@ -53,18 +46,8 @@ impl DraftFiles {
         filename: &str,
         bytes: &[u8],
     ) -> Result<(String, PathBuf), std::io::Error> {
-        if !is_safe_segment(draft.as_str()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid draft id",
-            ));
-        }
-        let dir = self.root.join(draft.as_str());
-        fs::create_dir_all(&dir)?;
         let att_id = Uuid::new_v4().to_string();
-        let clean_name = sanitize_filename(filename);
-        let path = dir.join(format!("{att_id}-{clean_name}"));
-        fs::write(&path, bytes)?;
+        let path = self.store_carried(draft, &att_id, filename, bytes)?;
         Ok((att_id, path))
     }
 
@@ -153,20 +136,6 @@ impl DraftFiles {
             remove_orphan_entry(&entry.path());
         }
     }
-
-    #[must_use]
-    pub fn folder_names(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
-        };
-        let mut out: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        out.sort();
-        out
-    }
 }
 
 fn remove_orphan_entry(path: &Path) {
@@ -244,7 +213,10 @@ pub(crate) struct CreateDraftArgs {
     clippy::too_many_lines,
     reason = "constructs fresh new, reply, or forward draft with addressing, threading, quote, and carried attachments"
 )]
-pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDraft, StoreError> {
+pub(crate) fn build_new_draft(
+    db: Db<'_>,
+    args: CreateDraftArgs,
+) -> Result<DraftRecord, StoreError> {
     let acct = db
         .account(args.account)?
         .ok_or(StoreError::NotFound("account"))?;
@@ -261,7 +233,7 @@ pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDr
             body_html: String::new(),
             attachments: Vec::new(),
         };
-        return Ok(NewDraft {
+        return Ok(DraftRecord {
             id: args.id,
             account: args.account,
             kind: DraftKind::New,
@@ -282,6 +254,8 @@ pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDr
             references: Vec::new(),
             updated_at: args.now,
             lifecycle: DraftLifecycle::fresh(defaults, None),
+            rev: Rev(0),
+            in_outbox: false,
         });
     }
 
@@ -331,7 +305,8 @@ pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDr
             }
         } else {
             waits_for = Some(DraftWait::TargetBody);
-            quote_html = build_snippet_quote(target, args.kind);
+            quote_html = (!target.snippet.trim().is_empty())
+                .then(|| format_quote(target, args.kind, &text_to_html(&target.snippet)));
         }
     }
 
@@ -355,7 +330,7 @@ pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDr
     let mut lifecycle = DraftLifecycle::fresh(defaults, waits_for);
     lifecycle.gmail_thread_id = Some(thread_row.gmail_id);
 
-    Ok(NewDraft {
+    Ok(DraftRecord {
         id: args.id,
         account: args.account,
         kind: args.kind,
@@ -376,6 +351,8 @@ pub(crate) fn build_new_draft(db: Db<'_>, args: CreateDraftArgs) -> Result<NewDr
         references,
         updated_at: args.now,
         lifecycle,
+        rev: Rev(0),
+        in_outbox: false,
     })
 }
 
@@ -412,12 +389,28 @@ fn build_threading_headers(
     }
 }
 
+fn format_quote(target: &MessageRecord, kind: DraftKind, html: &str) -> String {
+    let offset = local_offset_at(target.date);
+    let src = QuoteSource {
+        from: &target.from,
+        to: &target.to,
+        cc: &target.cc,
+        subject: &target.subject,
+        date: target.date,
+        html,
+    };
+    match kind {
+        DraftKind::Forward => forward_quote_html(src, offset),
+        DraftKind::Reply => reply_quote_html(src, offset),
+        DraftKind::New => String::new(),
+    }
+}
+
 fn build_target_quote(
     db: Db<'_>,
     target: &MessageRecord,
     kind: DraftKind,
 ) -> Result<Option<String>, StoreError> {
-    let offset = local_offset_at(target.date);
     let Some(body) = db.message_body(target.id)? else {
         return Ok(None);
     };
@@ -425,40 +418,7 @@ fn build_target_quote(
         Some(q) if !q.is_empty() => format!("{}{q}", body.html),
         _ => body.html,
     };
-    let src = QuoteSource {
-        from: &target.from,
-        to: &target.to,
-        cc: &target.cc,
-        subject: &target.subject,
-        date: target.date,
-        html: &full,
-    };
-    Ok(Some(match kind {
-        DraftKind::Forward => forward_quote_html(src, offset),
-        DraftKind::Reply => reply_quote_html(src, offset),
-        DraftKind::New => String::new(),
-    }))
-}
-
-fn build_snippet_quote(target: &MessageRecord, kind: DraftKind) -> Option<String> {
-    let offset = local_offset_at(target.date);
-    if target.snippet.trim().is_empty() {
-        return None;
-    }
-    let snippet_html = text_to_html(&target.snippet);
-    let src = QuoteSource {
-        from: &target.from,
-        to: &target.to,
-        cc: &target.cc,
-        subject: &target.subject,
-        date: target.date,
-        html: &snippet_html,
-    };
-    Some(match kind {
-        DraftKind::Forward => forward_quote_html(src, offset),
-        DraftKind::Reply => reply_quote_html(src, offset),
-        DraftKind::New => String::new(),
-    })
+    Ok(Some(format_quote(target, kind, &full)))
 }
 
 fn carried_attachments_from_message(
@@ -510,7 +470,7 @@ pub(crate) fn complete_waiting_drafts_for_message(
             }
             draft.attachments.extend(carried);
         }
-        tx.put_draft(&draft.as_write())?;
+        tx.put_draft(&draft)?;
         let untouched = draft_is_untouched(&draft);
         if (draft.in_outbox || !untouched || draft.lifecycle.is_kept())
             && draft.lifecycle.waits_for.is_none()
@@ -527,26 +487,21 @@ pub(crate) fn merge_attachments(
     incoming: Vec<DraftAttachment>,
     incoming_rev: Rev,
 ) -> Vec<DraftAttachmentItem> {
-    let mut slots: Vec<Option<DraftAttachmentItem>> = existing.into_iter().map(Some).collect();
-    let mut index_by_id: HashMap<String, usize> = slots
-        .iter()
+    let mut prev_by_id: HashMap<String, (usize, DraftAttachmentItem)> = existing
+        .into_iter()
         .enumerate()
-        .filter_map(|(i, s)| s.as_ref().map(|a| (a.id.clone(), i)))
+        .map(|(i, a)| (a.id.clone(), (i, a)))
         .collect();
     let mut out = Vec::with_capacity(incoming.len());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::with_capacity(incoming.len());
 
     for item in incoming {
-        if seen.contains(&item.id) {
+        if !seen.insert(item.id.clone()) {
             continue;
         }
-        if let Some(idx) = index_by_id.remove(&item.id)
-            && let Some(prev) = slots[idx].take()
-        {
-            seen.insert(item.id);
+        if let Some((_, prev)) = prev_by_id.remove(&item.id) {
             out.push(prev);
         } else {
-            seen.insert(item.id.clone());
             out.push(DraftAttachmentItem {
                 id: item.id,
                 filename: item.filename,
@@ -559,11 +514,12 @@ pub(crate) fn merge_attachments(
             });
         }
     }
-    for prev in slots.into_iter().flatten() {
-        if !seen.contains(&prev.id) && prev.added.is_some_and(|a| a > incoming_rev) {
-            out.push(prev);
-        }
-    }
+    let mut late: Vec<_> = prev_by_id
+        .into_values()
+        .filter(|(_, prev)| prev.added.is_some_and(|a| a > incoming_rev))
+        .collect();
+    late.sort_by_key(|(i, _)| *i);
+    out.extend(late.into_iter().map(|(_, prev)| prev));
     out
 }
 

@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use rusqlite::params;
 
 use crate::domain::query::{ListRequirement, MatchTarget, Query, Scope};
-use crate::domain::{
-    AccountId, Addr, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId,
-};
+use crate::domain::{AccountId, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId};
 
-use super::sql::{id_list, json_col};
+use super::mail::{MESSAGE_FACTS_COLS, message_facts_from_row};
+use super::sql::id_list;
 use super::{CANDIDATE_LIMIT, Db, SEARCH_LIMIT, StoreError};
 
 impl Db<'_> {
@@ -27,20 +26,17 @@ impl Db<'_> {
         if !gmail_hits.is_empty() && list_requirement != ListRequirement::Impossible {
             let encoded = id_list(gmail_hits)?;
             let scope = query.scope();
-            let normal_scope = i64::from(!matches!(
-                scope,
-                Scope::Trash | Scope::Spam | Scope::Anywhere
-            ));
+            let normal_scope = !matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
             let extra = self.all(
-                "SELECT id, sort_time, has_live, EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 0 AND (?3 = 0 OR m.is_live = 1) AND m.is_list = 1) FROM threads WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+                "SELECT id, sort_time, has_live, EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 0 AND (NOT ?3 OR m.is_live = 1) AND m.is_list = 1) FROM threads WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
                 params![account, encoded, normal_scope],
                 "load gmail search hits",
                 |r| {
                     Ok((
                         r.get::<_, ThreadId>(0)?,
                         r.get::<_, Millis>(1)?,
-                        r.get::<_, i64>(2)? != 0,
-                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )?;
@@ -132,42 +128,25 @@ impl Db<'_> {
         let limit = i64::try_from(CANDIDATE_LIMIT).unwrap_or(5000);
         let live_only = matches!(scope, Scope::Normal);
         if let Some(fts_expr) = fts {
-            let sql = if live_only {
-                "SELECT DISTINCT t.id, t.sort_time, t.snooze_until IS NOT NULL
-                 FROM messages_fts f
-                 JOIN messages m ON m.id = f.rowid
-                 JOIN threads t ON t.id = m.thread_id
-                 WHERE f.messages_fts MATCH ?2 AND m.account_id = ?1 AND t.has_live = 1
-                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?3"
-            } else {
-                "SELECT DISTINCT t.id, t.sort_time, t.snooze_until IS NOT NULL
-                 FROM messages_fts f
-                 JOIN messages m ON m.id = f.rowid
-                 JOIN threads t ON t.id = m.thread_id
-                 WHERE f.messages_fts MATCH ?2 AND m.account_id = ?1
-                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?3"
-            };
             self.all(
-                sql,
-                params![account, fts_expr, limit],
+                "SELECT DISTINCT t.id, t.sort_time, t.snooze_until IS NOT NULL
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.rowid
+                 JOIN threads t ON t.id = m.thread_id
+                 WHERE f.messages_fts MATCH ?2 AND m.account_id = ?1 AND (NOT ?3 OR t.has_live = 1)
+                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?4",
+                params![account, fts_expr, live_only, limit],
                 "fts candidate threads",
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
         } else {
-            let sql = if live_only {
-                "SELECT t.id, t.sort_time, t.snooze_until IS NOT NULL
-                 FROM threads t WHERE t.account_id = ?1 AND t.has_live = 1
-                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?2"
-            } else {
-                "SELECT t.id, t.sort_time, t.snooze_until IS NOT NULL
-                 FROM threads t WHERE t.account_id = ?1
-                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?2"
-            };
             self.all(
-                sql,
-                params![account, limit],
+                "SELECT t.id, t.sort_time, t.snooze_until IS NOT NULL
+                 FROM threads t WHERE t.account_id = ?1 AND (NOT ?2 OR t.has_live = 1)
+                 ORDER BY t.sort_time DESC, t.id DESC LIMIT ?3",
+                params![account, live_only, limit],
                 "scan candidate threads",
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
         }
     }
@@ -204,38 +183,15 @@ impl Db<'_> {
         tid: ThreadId,
         needs_body: bool,
     ) -> Result<Vec<(MessageFacts, String)>, StoreError> {
-        let sql = if needs_body {
-            "SELECT id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, is_list, is_draft, has_attachments, label_ids, COALESCE(body_text, snippet)
-             FROM messages WHERE thread_id = ?1"
-        } else {
-            "SELECT id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, is_list, is_draft, has_attachments, label_ids, ''
-             FROM messages WHERE thread_id = ?1"
-        };
-        self.all(sql, [tid], "load search messages", |r| {
-            let facts = MessageFacts {
-                id: r.get(0)?,
-                gmail_id: r.get(1)?,
-                date: r.get(2)?,
-                from: Addr {
-                    name: r.get(3)?,
-                    email: r.get(4)?,
-                },
-                to: json_col(r, 5)?,
-                cc: json_col(r, 6)?,
-                bcc: Vec::new(),
-                reply_to: Vec::new(),
-                subject: r.get(7)?,
-                snippet: r.get(8)?,
-                message_id_hdr: None,
-                in_reply_to: None,
-                references: Vec::new(),
-                is_list: r.get::<_, i64>(9)? != 0,
-                is_draft: r.get::<_, i64>(10)? != 0,
-                has_attachments: r.get::<_, i64>(11)? != 0,
-                labels: json_col(r, 12)?,
-            };
-            Ok((facts, r.get(13)?))
-        })
+        let sql = format!(
+            "SELECT {MESSAGE_FACTS_COLS}, CASE WHEN ?2 THEN COALESCE(body_text, snippet) ELSE '' END FROM messages WHERE thread_id = ?1"
+        );
+        self.all(
+            &sql,
+            params![tid, needs_body],
+            "load search messages",
+            |r| Ok((message_facts_from_row(r)?, r.get(16)?)),
+        )
     }
 }
 

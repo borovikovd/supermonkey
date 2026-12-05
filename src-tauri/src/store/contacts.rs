@@ -141,7 +141,7 @@ fn upsert_contact(db: Db<'_>, delta: ContactDelta<'_>) -> Result<(), StoreError>
             name,
             delta.sent,
             delta.recv,
-            i64::from(delta.is_list),
+            delta.is_list,
             delta.date,
         ],
         "upsert contact",
@@ -155,7 +155,7 @@ fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<ContactStats> {
         name: r.get(1)?,
         sent_count: u32::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(u32::MAX),
         recv_count: u32::try_from(r.get::<_, i64>(3)?.max(0)).unwrap_or(u32::MAX),
-        list_only: r.get::<_, i64>(4)? != 0,
+        list_only: r.get(4)?,
         last_contact: r.get(5)?,
     })
 }

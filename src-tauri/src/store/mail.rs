@@ -68,10 +68,10 @@ impl ThreadRow {
             sender_email: row.get(6)?,
             sort_time: row.get(7)?,
             message_count: u32::try_from(row.get::<_, i64>(8)?.max(0)).unwrap_or(u32::MAX),
-            unread: row.get::<_, i64>(9)? != 0,
-            has_attachments: row.get::<_, i64>(10)? != 0,
-            has_live: row.get::<_, i64>(11)? != 0,
-            in_inbox: row.get::<_, i64>(12)? != 0,
+            unread: row.get(9)?,
+            has_attachments: row.get(10)?,
+            has_live: row.get(11)?,
+            in_inbox: row.get(12)?,
             snooze_until: row.get(13)?,
             split: row.get(14)?,
             history_id: row.get(15)?,
@@ -140,13 +140,13 @@ impl MessageRecord {
             message_id_hdr: row.get(13)?,
             in_reply_to: row.get(14)?,
             references: json_col(row, 15)?,
-            is_list: row.get::<_, i64>(16)? != 0,
-            is_draft: row.get::<_, i64>(17)? != 0,
-            is_live: row.get::<_, i64>(18)? != 0,
+            is_list: row.get(16)?,
+            is_draft: row.get(17)?,
+            is_live: row.get(18)?,
             sm_draft_id: row.get(19)?,
             labels: json_col(row, 20)?,
-            has_attachments: row.get::<_, i64>(21)? != 0,
-            has_body: row.get::<_, i64>(22)? != 0,
+            has_attachments: row.get(21)?,
+            has_body: row.get(22)?,
             rev: row.get(23)?,
         })
     }
@@ -191,17 +191,21 @@ pub struct AttachmentRecord {
 
 impl AttachmentRecord {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row_at(row, 0)
+    }
+
+    fn from_row_at(row: &Row<'_>, off: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            id: row.get(0)?,
-            message: row.get(1)?,
-            part_id: row.get(2)?,
-            filename: row.get(3)?,
-            mime_type: row.get(4)?,
-            size: row.get(5)?,
-            gmail_att_id: row.get(6)?,
-            content_id: row.get(7)?,
-            is_inline: row.get::<_, i64>(8)? != 0,
-            local_path: row.get(9)?,
+            id: row.get(off)?,
+            message: row.get(off + 1)?,
+            part_id: row.get(off + 2)?,
+            filename: row.get(off + 3)?,
+            mime_type: row.get(off + 4)?,
+            size: row.get(off + 5)?,
+            gmail_att_id: row.get(off + 6)?,
+            content_id: row.get(off + 7)?,
+            is_inline: row.get(off + 8)?,
+            local_path: row.get(off + 9)?,
         })
     }
 }
@@ -250,6 +254,43 @@ pub struct MessageBodyRecord {
     pub id: MessageId,
     pub html: String,
     pub quote_html: Option<String>,
+}
+
+impl MessageBodyRecord {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            html: r.get(1)?,
+            quote_html: r.get(2)?,
+        })
+    }
+}
+
+pub(super) const MESSAGE_FACTS_COLS: &str = "id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, message_id_hdr, in_reply_to, references_hdr, is_list, is_draft, has_attachments, label_ids";
+
+pub(super) fn message_facts_from_row(r: &Row<'_>) -> rusqlite::Result<MessageFacts> {
+    Ok(MessageFacts {
+        id: r.get(0)?,
+        gmail_id: r.get(1)?,
+        date: r.get(2)?,
+        from: Addr {
+            name: r.get(3)?,
+            email: r.get(4)?,
+        },
+        to: json_col(r, 5)?,
+        cc: json_col(r, 6)?,
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: r.get(7)?,
+        snippet: r.get(8)?,
+        message_id_hdr: r.get(9)?,
+        in_reply_to: r.get(10)?,
+        references: json_col(r, 11)?,
+        is_list: r.get(12)?,
+        is_draft: r.get(13)?,
+        has_attachments: r.get(14)?,
+        labels: json_col(r, 15)?,
+    })
 }
 
 impl Db<'_> {
@@ -363,20 +404,15 @@ impl Db<'_> {
         label: &str,
         live_only: bool,
     ) -> Result<Vec<(ThreadId, Option<SplitId>)>, StoreError> {
-        let sql = if live_only {
+        self.all(
             "SELECT t.id, NULL FROM threads t
              JOIN thread_labels tl ON tl.thread_id = t.id
-             WHERE tl.account_id = ?1 AND tl.label_id = ?2 AND t.has_live = 1
-             ORDER BY t.sort_time DESC, t.id DESC"
-        } else {
-            "SELECT t.id, NULL FROM threads t
-             JOIN thread_labels tl ON tl.thread_id = t.id
-             WHERE tl.account_id = ?1 AND tl.label_id = ?2
-             ORDER BY t.sort_time DESC, t.id DESC"
-        };
-        self.all(sql, params![account, label], "list label threads", |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+             WHERE tl.account_id = ?1 AND tl.label_id = ?2 AND (NOT ?3 OR t.has_live = 1)
+             ORDER BY t.sort_time DESC, t.id DESC",
+            params![account, label, live_only],
+            "list label threads",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     pub fn conversation(
@@ -387,22 +423,13 @@ impl Db<'_> {
         let Some(thread) = self.thread_row(id)? else {
             return Ok(None);
         };
-        let sql = if trash_mode {
-            concat!(
-                "SELECT ",
-                msg_cols!(),
-                " FROM messages WHERE thread_id = ?1 AND is_draft = 0 ORDER BY internal_date, id"
-            )
-        } else {
-            concat!(
-                "SELECT ",
-                msg_cols!(),
-                " FROM messages WHERE thread_id = ?1 AND is_live = 1 ORDER BY internal_date, id"
-            )
-        };
         let msgs = self.all(
-            sql,
-            [id],
+            concat!(
+                "SELECT ",
+                msg_cols!(),
+                " FROM messages WHERE thread_id = ?1 AND CASE WHEN ?2 THEN is_draft = 0 ELSE is_live = 1 END ORDER BY internal_date, id"
+            ),
+            params![id, trash_mode],
             "read conversation messages",
             MessageRecord::from_row,
         )?;
@@ -470,13 +497,7 @@ impl Db<'_> {
             "SELECT id, COALESCE(body_html, ''), quote_html FROM messages WHERE has_body = 1 AND id IN (SELECT value FROM json_each(?1))",
             [ids_json],
             "read message bodies",
-            |r| {
-                Ok(MessageBodyRecord {
-                    id: r.get(0)?,
-                    html: r.get(1)?,
-                    quote_html: r.get(2)?,
-                })
-            },
+            MessageBodyRecord::from_row,
         )
     }
 
@@ -485,13 +506,7 @@ impl Db<'_> {
             "SELECT id, COALESCE(body_html, ''), quote_html FROM messages WHERE id = ?1 AND has_body = 1",
             [id],
             "read message body",
-            |r| {
-                Ok(MessageBodyRecord {
-                    id: r.get(0)?,
-                    html: r.get(1)?,
-                    quote_html: r.get(2)?,
-                })
-            },
+            MessageBodyRecord::from_row,
         )
     }
 
@@ -502,22 +517,7 @@ impl Db<'_> {
         const SQL: &str = "SELECT m.account_id, m.gmail_id, a.id, a.message_id, a.part_id, a.filename, a.mime_type, a.size, a.gmail_att_id, a.content_id, a.is_inline, a.local_path
              FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ?1";
         self.optional(SQL, [id], "read attachment", |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                AttachmentRecord {
-                    id: r.get(2)?,
-                    message: r.get(3)?,
-                    part_id: r.get(4)?,
-                    filename: r.get(5)?,
-                    mime_type: r.get(6)?,
-                    size: r.get(7)?,
-                    gmail_att_id: r.get(8)?,
-                    content_id: r.get(9)?,
-                    is_inline: r.get::<_, i64>(10)? != 0,
-                    local_path: r.get(11)?,
-                },
-            ))
+            Ok((r.get(0)?, r.get(1)?, AttachmentRecord::from_row_at(r, 2)?))
         })
     }
 
@@ -605,24 +605,6 @@ impl Db<'_> {
         )
     }
 
-    pub fn known_message_ids(
-        self,
-        account: AccountId,
-        gmail_ids: &[GmailMessageId],
-    ) -> Result<HashSet<GmailMessageId>, StoreError> {
-        if gmail_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let encoded = id_list(gmail_ids)?;
-        let rows = self.all(
-            "SELECT gmail_id FROM messages WHERE account_id = ?1 AND gmail_id IN (SELECT value FROM json_each(?2))",
-            params![account, encoded],
-            "check known message ids",
-            |r| r.get::<_, GmailMessageId>(0),
-        )?;
-        Ok(rows.into_iter().collect())
-    }
-
     pub fn threads_needing_bodies(self, ids: &[ThreadId]) -> Result<HashSet<ThreadId>, StoreError> {
         if ids.is_empty() {
             return Ok(HashSet::new());
@@ -638,36 +620,10 @@ impl Db<'_> {
     }
 
     fn load_message_facts(self, tid: ThreadId) -> Result<Vec<MessageFacts>, StoreError> {
-        self.all(
-            "SELECT id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, message_id_hdr, in_reply_to, references_hdr, is_list, is_draft, has_attachments, label_ids
-             FROM messages WHERE thread_id = ?1 ORDER BY internal_date, id",
-            [tid],
-            "load message facts",
-            |r| {
-                Ok(MessageFacts {
-                    id: r.get(0)?,
-                    gmail_id: r.get(1)?,
-                    date: r.get(2)?,
-                    from: Addr {
-                        name: r.get(3)?,
-                        email: r.get(4)?,
-                    },
-                    to: json_col(r, 5)?,
-                    cc: json_col(r, 6)?,
-                    bcc: Vec::new(),
-                    reply_to: Vec::new(),
-                    subject: r.get(7)?,
-                    snippet: r.get(8)?,
-                    message_id_hdr: r.get(9)?,
-                    in_reply_to: r.get(10)?,
-                    references: json_col(r, 11)?,
-                    is_list: r.get::<_, i64>(12)? != 0,
-                    is_draft: r.get::<_, i64>(13)? != 0,
-                    has_attachments: r.get::<_, i64>(14)? != 0,
-                    labels: json_col(r, 15)?,
-                })
-            },
-        )
+        let sql = format!(
+            "SELECT {MESSAGE_FACTS_COLS} FROM messages WHERE thread_id = ?1 ORDER BY internal_date, id"
+        );
+        self.all(&sql, [tid], "load message facts", message_facts_from_row)
     }
 
     fn thread_labels_for(self, id: ThreadId) -> Result<Vec<LabelId>, StoreError> {
@@ -748,6 +704,10 @@ impl WriteTx<'_> {
         Ok(id)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ON CONFLICT upsert binds all 23 message columns and reindexes FTS"
+    )]
     pub fn upsert_message(
         &mut self,
         account: AccountId,
@@ -755,76 +715,32 @@ impl WriteTx<'_> {
         msg: &NewMessage,
     ) -> Result<MessageId, StoreError> {
         let rev = self.stamp();
-        let encoded = EncodedMessage::encode(msg, rev)?;
-        let existing: Option<(MessageId, ThreadId)> = self.read().optional(
-            "SELECT id, thread_id FROM messages WHERE account_id = ?1 AND gmail_id = ?2",
+        let is_live = !msg.is_draft
+            && !msg.labels.has(SystemLabel::Trash)
+            && !msg.labels.has(SystemLabel::Spam);
+        let old_thread: Option<ThreadId> = self.read().optional(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND gmail_id = ?2",
             params![account, msg.gmail_id],
-            "lookup message",
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "lookup message thread",
+            |r| r.get(0),
         )?;
-
-        let msg_id = if let Some((id, old_thread)) = existing {
-            self.update_message_row(id, thread, msg, &encoded)?;
-            if old_thread != thread {
-                self.derive_thread(old_thread)?;
-            }
-            id
-        } else {
-            self.insert_message_row(account, thread, msg, &encoded)?
-        };
-
-        self.reindex_fts(msg_id, msg)?;
-        self.touch(Some(account), Table::Messages);
-        Ok(msg_id)
-    }
-
-    fn update_message_row(
-        &self,
-        id: MessageId,
-        thread: ThreadId,
-        msg: &NewMessage,
-        encoded: &EncodedMessage,
-    ) -> Result<(), StoreError> {
-        self.read().execute(
-            "UPDATE messages SET thread_id = ?2, internal_date = ?3, from_name = ?4, from_email = ?5, to_addrs = ?6, cc_addrs = ?7, bcc_addrs = ?8, reply_to = ?9, subject = ?10, snippet = ?11, message_id_hdr = ?12, in_reply_to = ?13, references_hdr = ?14, is_list = ?15, is_draft = ?16, is_live = ?17, sm_draft_id = COALESCE(?18, sm_draft_id), label_ids = ?19, has_attachments = COALESCE(?20, has_attachments), rev = ?21 WHERE id = ?1",
-            params![
-                id,
-                thread,
-                msg.date,
-                msg.from.name,
-                msg.from.email,
-                encoded.to,
-                encoded.cc,
-                encoded.bcc,
-                encoded.reply_to,
-                msg.subject,
-                msg.snippet,
-                msg.message_id_hdr,
-                msg.in_reply_to,
-                encoded.references,
-                i64::from(msg.is_list),
-                i64::from(msg.is_draft),
-                i64::from(encoded.is_live),
-                msg.sm_draft_id,
-                encoded.labels,
-                msg.has_attachments.map(i64::from),
-                encoded.rev,
-            ],
-            "update message",
-        )?;
-        Ok(())
-    }
-
-    fn insert_message_row(
-        &self,
-        account: AccountId,
-        thread: ThreadId,
-        msg: &NewMessage,
-        encoded: &EncodedMessage,
-    ) -> Result<MessageId, StoreError> {
-        let id = self.read().insert(
+        let msg_id: MessageId = self.read().one(
             "INSERT INTO messages (account_id, thread_id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, bcc_addrs, reply_to, subject, snippet, message_id_hdr, in_reply_to, references_hdr, is_list, is_draft, is_live, sm_draft_id, label_ids, has_attachments, rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+             ON CONFLICT(account_id, gmail_id) DO UPDATE SET
+               thread_id = excluded.thread_id, internal_date = excluded.internal_date,
+               from_name = excluded.from_name, from_email = excluded.from_email,
+               to_addrs = excluded.to_addrs, cc_addrs = excluded.cc_addrs,
+               bcc_addrs = excluded.bcc_addrs, reply_to = excluded.reply_to,
+               subject = excluded.subject, snippet = excluded.snippet,
+               message_id_hdr = excluded.message_id_hdr, in_reply_to = excluded.in_reply_to,
+               references_hdr = excluded.references_hdr, is_list = excluded.is_list,
+               is_draft = excluded.is_draft, is_live = excluded.is_live,
+               sm_draft_id = COALESCE(excluded.sm_draft_id, messages.sm_draft_id),
+               label_ids = excluded.label_ids,
+               has_attachments = COALESCE(?23, messages.has_attachments),
+               rev = excluded.rev
+             RETURNING id",
             params![
                 account,
                 thread,
@@ -832,26 +748,52 @@ impl WriteTx<'_> {
                 msg.date,
                 msg.from.name,
                 msg.from.email,
-                encoded.to,
-                encoded.cc,
-                encoded.bcc,
-                encoded.reply_to,
+                to_json(&msg.to)?,
+                to_json(&msg.cc)?,
+                to_json(&msg.bcc)?,
+                to_json(&msg.reply_to)?,
                 msg.subject,
                 msg.snippet,
                 msg.message_id_hdr,
                 msg.in_reply_to,
-                encoded.references,
-                i64::from(msg.is_list),
-                i64::from(msg.is_draft),
-                i64::from(encoded.is_live),
+                to_json(&msg.references)?,
+                msg.is_list,
+                msg.is_draft,
+                is_live,
                 msg.sm_draft_id,
-                encoded.labels,
-                i64::from(msg.has_attachments.unwrap_or(false)),
-                encoded.rev,
+                to_json(&msg.labels)?,
+                msg.has_attachments.unwrap_or(false),
+                rev,
+                msg.has_attachments,
             ],
-            "insert message",
+            "upsert message",
+            |r| r.get(0),
         )?;
-        Ok(MessageId(id))
+        if let Some(prev) = old_thread
+            && prev != thread
+        {
+            self.derive_thread(prev)?;
+        }
+        let existing_body: Option<String> = self
+            .read()
+            .optional(
+                "SELECT body_text FROM messages WHERE id = ?1",
+                [msg_id],
+                "read existing body_text",
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .flatten();
+        write_fts_row(
+            self.read(),
+            msg_id,
+            &msg.from,
+            &msg.to,
+            &msg.cc,
+            &msg.subject,
+            existing_body.as_deref().unwrap_or(&msg.snippet),
+        )?;
+        self.touch(Some(account), Table::Messages);
+        Ok(msg_id)
     }
 
     pub fn store_message_body(
@@ -866,23 +808,18 @@ impl WriteTx<'_> {
         let has_att = body.attachments.iter().any(|a| !a.is_inline);
         self.read().execute(
             "UPDATE messages SET has_body = 1, body_html = ?2, quote_html = ?3, body_text = ?4, has_attachments = ?5, rev = ?6 WHERE id = ?1",
-            params![msg_id, body.html, body.quote_html, body.body_text, i64::from(has_att), rev],
+            params![msg_id, body.html, body.quote_html, body.body_text, has_att, rev],
             "store message body",
         )?;
         self.replace_attachments(msg_id, body.attachments)?;
-        let from_text = format_addr_fts(&record.from);
-        let to_text = format_addrs_fts(&record.to);
-        let cc_text = format_addrs_fts(&record.cc);
-        let db = self.read();
-        db.execute(
-            "DELETE FROM messages_fts WHERE rowid = ?1",
-            [msg_id],
-            "delete old fts",
-        )?;
-        db.execute(
-            "INSERT INTO messages_fts (rowid, from_text, to_text, cc_text, subject, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![msg_id, from_text.as_ref(), to_text, cc_text, record.subject, body.body_text],
-            "insert body fts",
+        write_fts_row(
+            self.read(),
+            msg_id,
+            &record.from,
+            &record.to,
+            &record.cc,
+            &record.subject,
+            body.body_text,
         )?;
         self.touch(Some(record.account), Table::Messages);
         self.touch(Some(record.account), Table::Attachments);
@@ -928,7 +865,7 @@ impl WriteTx<'_> {
                     att.size,
                     att.gmail_att_id,
                     att.content_id,
-                    i64::from(att.is_inline),
+                    att.is_inline,
                     local_path,
                 ],
                 "upsert attachment",
@@ -974,7 +911,7 @@ impl WriteTx<'_> {
         let encoded = to_json(labels)?;
         self.read().execute(
             "UPDATE messages SET label_ids = ?2, is_live = ?3, rev = ?4 WHERE id = ?1",
-            params![msg_id, encoded, i64::from(is_live), rev],
+            params![msg_id, encoded, is_live, rev],
             "set message labels",
         )?;
         self.touch(Some(msg.account), Table::Messages);
@@ -1134,10 +1071,10 @@ impl WriteTx<'_> {
                 digest.sender_email,
                 digest.sort_time,
                 i64::from(digest.message_count),
-                i64::from(digest.unread),
-                i64::from(digest.has_attachments),
-                i64::from(digest.has_live),
-                i64::from(digest.in_inbox()),
+                digest.unread,
+                digest.has_attachments,
+                digest.has_live,
+                digest.in_inbox(),
                 split_id,
                 rev,
             ],
@@ -1210,33 +1147,6 @@ impl WriteTx<'_> {
             .get(&account)
             .and_then(|c| c.router.route(thread, &c.identity, &c.user_labels)))
     }
-
-    fn reindex_fts(&self, msg_id: MessageId, msg: &NewMessage) -> Result<(), StoreError> {
-        let db = self.read();
-        let existing_body: Option<String> = db
-            .optional(
-                "SELECT body_text FROM messages WHERE id = ?1",
-                [msg_id],
-                "read existing body_text",
-                |r| r.get::<_, Option<String>>(0),
-            )?
-            .flatten();
-        let body = existing_body.as_deref().unwrap_or(&msg.snippet);
-        let from_text = format_addr_fts(&msg.from);
-        let to_text = format_addrs_fts(&msg.to);
-        let cc_text = format_addrs_fts(&msg.cc);
-        db.execute(
-            "DELETE FROM messages_fts WHERE rowid = ?1",
-            [msg_id],
-            "delete old fts",
-        )?;
-        db.execute(
-            "INSERT INTO messages_fts (rowid, from_text, to_text, cc_text, subject, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![msg_id, from_text.as_ref(), to_text, cc_text, msg.subject, body],
-            "insert fts row",
-        )?;
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1247,32 +1157,33 @@ pub struct MessageBodyWrite<'a> {
     pub attachments: &'a [NewAttachment],
 }
 
-struct EncodedMessage {
-    is_live: bool,
-    rev: Rev,
-    to: String,
-    cc: String,
-    bcc: String,
-    reply_to: String,
-    references: String,
-    labels: String,
-}
-
-impl EncodedMessage {
-    fn encode(msg: &NewMessage, rev: Rev) -> Result<Self, StoreError> {
-        Ok(Self {
-            is_live: !msg.is_draft
-                && !msg.labels.has(SystemLabel::Trash)
-                && !msg.labels.has(SystemLabel::Spam),
-            rev,
-            to: to_json(&msg.to)?,
-            cc: to_json(&msg.cc)?,
-            bcc: to_json(&msg.bcc)?,
-            reply_to: to_json(&msg.reply_to)?,
-            references: to_json(&msg.references)?,
-            labels: to_json(&msg.labels)?,
-        })
-    }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "FTS index row combines message id, addressing, subject, and body text"
+)]
+fn write_fts_row(
+    db: Db<'_>,
+    msg_id: MessageId,
+    from: &Addr,
+    to: &[Addr],
+    cc: &[Addr],
+    subject: &str,
+    body: &str,
+) -> Result<(), StoreError> {
+    let from_text = format_addr_fts(from);
+    let to_text = format_addrs_fts(to);
+    let cc_text = format_addrs_fts(cc);
+    db.execute(
+        "DELETE FROM messages_fts WHERE rowid = ?1",
+        [msg_id],
+        "delete old fts",
+    )?;
+    db.execute(
+        "INSERT INTO messages_fts (rowid, from_text, to_text, cc_text, subject, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![msg_id, from_text.as_ref(), to_text, cc_text, subject, body],
+        "insert fts row",
+    )?;
+    Ok(())
 }
 
 fn format_addr_fts(addr: &Addr) -> Cow<'_, str> {

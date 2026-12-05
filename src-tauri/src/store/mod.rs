@@ -24,8 +24,8 @@ pub use mail::{
     NewAttachment, NewMessage, ThreadRow, ThreadSyncState,
 };
 pub use queues::{
-    DraftAttachmentItem, DraftRecord, DraftWrite, NewDraft, NewOp, NewOutbox, OpRecord, OutboxItem,
-    OutboxRecord, UndoAction, UndoRecord,
+    DraftAttachmentItem, DraftRecord, NewOp, NewOutbox, OpRecord, OutboxItem, OutboxRecord,
+    UndoAction, UndoRecord,
 };
 pub use sql::Db;
 

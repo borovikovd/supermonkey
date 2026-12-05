@@ -31,13 +31,21 @@ impl FetchPriority {
 }
 
 #[derive(Debug)]
+pub(crate) struct FetchReq {
+    pub(crate) gmail_id: GmailThreadId,
+    pub(crate) format: Format,
+    pub(crate) priority: FetchPriority,
+    pub(crate) notify_new_mail: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct FetchJob {
     pub(crate) gmail_id: GmailThreadId,
     pub(crate) format: Format,
     pub(crate) priority: FetchPriority,
     pub(crate) notify_new_mail: bool,
     barriers: Vec<mpsc::UnboundedSender<()>>,
-    _busy: Vec<Busy>,
+    _busy: Busy,
 }
 
 struct QueuedEntry {
@@ -46,7 +54,7 @@ struct QueuedEntry {
     format: Format,
     notify_new_mail: bool,
     barriers: Vec<mpsc::UnboundedSender<()>>,
-    busy: Vec<Busy>,
+    busy: Busy,
 }
 
 struct InFlightEntry {
@@ -97,68 +105,21 @@ impl FetchQueue {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "deduplicating priority enqueue handles in-flight promotion, queued promotion, and fresh inserts"
-    )]
     pub(crate) fn enqueue(
         &self,
-        gmail_id: GmailThreadId,
-        format: Format,
-        priority: FetchPriority,
-        notify_new_mail: bool,
+        req: FetchReq,
         barrier: Option<mpsc::UnboundedSender<()>>,
         activity: &Activity,
     ) {
         let mut g = self.inner.lock();
-        if let Some(flight_fmt) = g.in_flight.get(&gmail_id).map(|f| f.format) {
-            let needs_requeue = matches!(
-                (flight_fmt, format),
-                (Format::Metadata | Format::Minimal, Format::Full)
-            ) || notify_new_mail
-                || priority <= FetchPriority::SyncNew;
-            if needs_requeue {
-                let busy = activity.enter();
-                let next_seq = g.next_seq.saturating_add(1);
-                let mut used_seq = false;
-                if let Some(flight) = g.in_flight.get_mut(&gmail_id) {
-                    if let Some(rq) = &mut flight.requeue {
-                        rq.priority = rq.priority.min(priority);
-                        rq.format = merge_format(rq.format, format);
-                        rq.notify_new_mail |= notify_new_mail;
-                        if let Some(b) = barrier {
-                            rq.barriers.push(b);
-                        }
-                        rq.busy.push(busy);
-                    } else {
-                        used_seq = true;
-                        flight.requeue = Some(QueuedEntry {
-                            seq: next_seq,
-                            priority,
-                            format,
-                            notify_new_mail,
-                            barriers: barrier.into_iter().collect(),
-                            busy: vec![busy],
-                        });
-                    }
-                }
-                if used_seq {
-                    g.next_seq = next_seq;
-                }
-            } else if let Some(b) = barrier
-                && let Some(flight) = g.in_flight.get_mut(&gmail_id)
-            {
-                flight.barriers.push(b);
-            }
+        if enqueue_in_flight(&mut g, &req, barrier.as_ref(), activity) {
             return;
         }
-
-        if let Some(existing) = g.by_id.get_mut(&gmail_id) {
+        if let Some(existing) = g.by_id.get_mut(&req.gmail_id) {
             let old_key = (existing.priority, existing.seq);
-            let new_prio = existing.priority.min(priority);
-            existing.format = merge_format(existing.format, format);
-            existing.notify_new_mail |= notify_new_mail;
+            let new_prio = existing.priority.min(req.priority);
+            existing.format = merge_format(existing.format, req.format);
+            existing.notify_new_mail |= req.notify_new_mail;
             if let Some(b) = barrier {
                 existing.barriers.push(b);
             }
@@ -166,25 +127,24 @@ impl FetchQueue {
                 existing.priority = new_prio;
                 let new_key = (new_prio, existing.seq);
                 g.order.remove(&old_key);
-                g.order.insert(new_key, gmail_id);
+                g.order.insert(new_key, req.gmail_id);
             }
             return;
         }
-
         g.next_seq = g.next_seq.saturating_add(1);
         let seq = g.next_seq;
         g.by_id.insert(
-            gmail_id.clone(),
+            req.gmail_id.clone(),
             QueuedEntry {
                 seq,
-                priority,
-                format,
-                notify_new_mail,
+                priority: req.priority,
+                format: req.format,
+                notify_new_mail: req.notify_new_mail,
                 barriers: barrier.into_iter().collect(),
-                busy: vec![activity.enter()],
+                busy: activity.enter(),
             },
         );
-        g.order.insert((priority, seq), gmail_id);
+        g.order.insert((req.priority, seq), req.gmail_id);
         drop(g);
         self.notify.notify_one();
     }
@@ -249,7 +209,7 @@ impl FetchQueue {
         }
         if settled {
             for barrier in job.barriers.iter().chain(&late_barriers) {
-                if barrier.send(()).is_err() {}
+                let _sent = barrier.send(());
             }
         }
     }
@@ -262,6 +222,54 @@ impl FetchQueue {
             flight.requeue = None;
         }
     }
+}
+
+fn enqueue_in_flight(
+    g: &mut QueueInner,
+    req: &FetchReq,
+    barrier: Option<&mpsc::UnboundedSender<()>>,
+    activity: &Activity,
+) -> bool {
+    let Some(flight_fmt) = g.in_flight.get(&req.gmail_id).map(|f| f.format) else {
+        return false;
+    };
+    let needs_requeue = matches!(
+        (flight_fmt, req.format),
+        (Format::Metadata | Format::Minimal, Format::Full)
+    ) || req.notify_new_mail
+        || req.priority <= FetchPriority::SyncNew;
+    if needs_requeue {
+        let next_seq = g.next_seq.saturating_add(1);
+        let mut used_seq = false;
+        if let Some(flight) = g.in_flight.get_mut(&req.gmail_id) {
+            if let Some(rq) = &mut flight.requeue {
+                rq.priority = rq.priority.min(req.priority);
+                rq.format = merge_format(rq.format, req.format);
+                rq.notify_new_mail |= req.notify_new_mail;
+                if let Some(b) = barrier {
+                    rq.barriers.push(b.clone());
+                }
+            } else {
+                used_seq = true;
+                flight.requeue = Some(QueuedEntry {
+                    seq: next_seq,
+                    priority: req.priority,
+                    format: req.format,
+                    notify_new_mail: req.notify_new_mail,
+                    barriers: barrier.cloned().into_iter().collect(),
+                    busy: activity.enter(),
+                });
+            }
+        }
+        if used_seq {
+            g.next_seq = next_seq;
+        }
+    } else if let Some(b) = barrier
+        && let Some(flight) = g.in_flight.get_mut(&req.gmail_id)
+    {
+        flight.barriers.push(b.clone());
+    }
+    true
 }
 
 const fn merge_format(a: Format, b: Format) -> Format {

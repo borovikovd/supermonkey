@@ -1,16 +1,60 @@
-use crate::domain::{AccountId, Addr, ThreadId, email_domain};
+use crate::domain::{AccountId, Addr, Identity, ThreadId, email_domain};
 use crate::gmail::{HttpClient, Priority as GmailPriority, one_click_unsubscribe};
 use crate::ipc::{BlockResult, BlockedSender, BlockedSenders, Unsubscribed};
 use crate::mime::{Mailto, PlainMessage, build_plain, list_unsubscribe};
-use crate::store::{ReadPool, StoreError};
+use crate::store::{MessageRecord, ReadPool, StoreError, ThreadRow};
 
 use super::runtime::Clock;
 use super::sync::{AccountGmail, AccountManager};
 use super::{CoreError, Platform};
 
+struct ThreadTarget {
+    identity: Identity,
+    row: ThreadRow,
+    other_msg: Option<MessageRecord>,
+    fallback_msg: Option<MessageRecord>,
+}
+
+fn load_thread_target(
+    pool: &ReadPool,
+    account: AccountId,
+    thread: ThreadId,
+) -> Result<ThreadTarget, StoreError> {
+    pool.with(|db| {
+        let acct = db
+            .account(account)?
+            .ok_or(StoreError::NotFound("account"))?;
+        let row = db
+            .thread_row(thread)?
+            .ok_or(StoreError::NotFound("thread"))?;
+        if row.account != account {
+            return Err(StoreError::Invalid("thread belongs to another account"));
+        }
+        let identity = acct.into_identity();
+        let mut msgs = db.thread_messages(thread)?;
+        let other_pos = msgs
+            .iter()
+            .rposition(|m| m.is_live && !identity.is_mine(&m.from.email));
+        let other_msg = other_pos.map(|i| msgs.swap_remove(i));
+        let fallback_msg = if other_msg.is_none() {
+            msgs.iter()
+                .rposition(|m| !m.is_draft)
+                .map(|i| msgs.swap_remove(i))
+        } else {
+            None
+        };
+        Ok(ThreadTarget {
+            identity,
+            row,
+            other_msg,
+            fallback_msg,
+        })
+    })
+}
+
 async fn send_unsubscribe_mailto(
     client: &AccountGmail,
-    identity: &crate::domain::Identity,
+    identity: &Identity,
     mailto: Mailto,
     clock: &Clock,
 ) -> Result<(), CoreError> {
@@ -41,39 +85,6 @@ async fn send_unsubscribe_mailto(
     Ok(())
 }
 
-fn newest_from_someone_else(
-    msgs: &[crate::store::MessageRecord],
-    identity: &crate::domain::Identity,
-) -> Option<usize> {
-    msgs.iter()
-        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email))
-}
-
-fn select_unsubscribe_target(
-    pool: &ReadPool,
-    account: AccountId,
-    thread: ThreadId,
-) -> Result<(crate::domain::Identity, crate::store::MessageRecord), CoreError> {
-    pool.with(|db| {
-        let acct = db
-            .account(account)?
-            .ok_or(StoreError::NotFound("account"))?;
-        let row = db
-            .thread_row(thread)?
-            .ok_or(StoreError::NotFound("thread"))?;
-        if row.account != account {
-            return Err(StoreError::Invalid("thread belongs to another account"));
-        }
-        let mut msgs = db.thread_messages(thread)?;
-        let identity = acct.into_identity();
-        let pos = newest_from_someone_else(&msgs, &identity)
-            .or_else(|| msgs.iter().rposition(|m| !m.is_draft))
-            .ok_or(StoreError::NotFound("message"))?;
-        Ok::<_, StoreError>((identity, msgs.swap_remove(pos)))
-    })
-    .map_err(|e| CoreError::other(e.to_string()))
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "unsubscribe resolves thread message headers, dispatches HTTP/mailto/browser action, and reports result"
@@ -87,7 +98,12 @@ pub(crate) async fn unsubscribe_thread(
     clock: &Clock,
     platform: &dyn Platform,
 ) -> Result<Unsubscribed, CoreError> {
-    let (identity, target_msg) = select_unsubscribe_target(pool, account, thread)?;
+    let target =
+        load_thread_target(pool, account, thread).map_err(|e| CoreError::other(e.to_string()))?;
+    let target_msg = target
+        .other_msg
+        .or(target.fallback_msg)
+        .ok_or_else(|| CoreError::other(StoreError::NotFound("message").to_string()))?;
 
     let sender = target_msg
         .from
@@ -123,7 +139,7 @@ pub(crate) async fn unsubscribe_thread(
         return Ok(Unsubscribed::OneClick { sender });
     }
     if let Some(mailto) = parsed.mailto {
-        send_unsubscribe_mailto(&client, &identity, mailto, clock).await?;
+        send_unsubscribe_mailto(&client, &target.identity, mailto, clock).await?;
         return Ok(Unsubscribed::Emailed { sender });
     }
     if let Some(url) = parsed.url {
@@ -138,26 +154,14 @@ pub(crate) fn sender_threads(
     thread: ThreadId,
     pool: &ReadPool,
 ) -> Result<Vec<ThreadId>, CoreError> {
-    pool.with(|db| {
-        let Some(row) = db.thread_row(thread)? else {
-            return Ok(Vec::new());
-        };
-        if row.account != account {
-            return Ok(Vec::new());
-        }
-        let Some(acct) = db.account(account)? else {
-            return Ok(Vec::new());
-        };
-        let msgs = db.thread_messages(thread)?;
-        let Some(pos) = newest_from_someone_else(&msgs, &acct.into_identity()) else {
-            return Ok(Vec::new());
-        };
-        let Some(sender) = msgs.get(pos) else {
-            return Ok(Vec::new());
-        };
-        db.sender_inbox_threads(account, &sender.from.email)
-    })
-    .map_err(|e| CoreError::internal(e.to_string()))
+    let Ok(target) = load_thread_target(pool, account, thread) else {
+        return Ok(Vec::new());
+    };
+    let Some(sender) = target.other_msg else {
+        return Ok(Vec::new());
+    };
+    pool.with(|db| db.sender_inbox_threads(account, &sender.from.email))
+        .map_err(|e| CoreError::internal(e.to_string()))
 }
 
 pub(crate) async fn block_sender(
@@ -167,24 +171,11 @@ pub(crate) async fn block_sender(
     accounts: &AccountManager,
     pool: &ReadPool,
 ) -> Result<BlockResult, CoreError> {
-    let from_email = pool
-        .with(|db| {
-            let acct = db
-                .account(account)?
-                .ok_or(StoreError::NotFound("account"))?;
-            let row = db
-                .thread_row(thread)?
-                .ok_or(StoreError::NotFound("thread"))?;
-            if row.account != account {
-                return Err(StoreError::Invalid("thread belongs to another account"));
-            }
-            let identity = acct.into_identity();
-            let mut msgs = db.thread_messages(thread)?;
-            let sender = newest_from_someone_else(&msgs, &identity)
-                .map_or(row.sender_email, |pos| msgs.swap_remove(pos).from.email);
-            Ok::<_, StoreError>(sender)
-        })
-        .map_err(|e| CoreError::other(e.to_string()))?;
+    let target =
+        load_thread_target(pool, account, thread).map_err(|e| CoreError::other(e.to_string()))?;
+    let from_email = target
+        .other_msg
+        .map_or(target.row.sender_email, |m| m.from.email);
 
     let pattern = if domain_wide {
         let dom = email_domain(&from_email)

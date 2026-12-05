@@ -235,7 +235,6 @@ impl Core {
         );
         let listings = ListingManager::new(
             accounts.clone(),
-            Arc::clone(&pool),
             writer.clone(),
             config.clock.clone(),
             network.clone(),
@@ -273,37 +272,7 @@ impl Core {
             "sweep untouched local drafts at launch",
             self.writer
                 .call(StorePriority::Sync, move |tx, state| {
-                    let accounts = tx.read().accounts()?;
-                    for acct in accounts {
-                        let list = tx.read().drafts_for_account(acct.id)?;
-                        for mut d in list {
-                            if d.in_outbox || d.lifecycle.is_kept() {
-                                continue;
-                            }
-                            if drafts::draft_is_untouched(&d) {
-                                tx.delete_draft(&d.id)?;
-                                if let Some(remote_id) = d.lifecycle.gmail_draft_id {
-                                    let payload = writer_state::DraftOpPayloadRef {
-                                        draft_id: &d.id,
-                                        gmail_draft_id: Some(&remote_id),
-                                    };
-                                    tx.queue_op(&crate::store::NewOp {
-                                        account: acct.id,
-                                        action: None,
-                                        kind: crate::domain::OpKind::DraftDelete,
-                                        draft_id: Some(&d.id),
-                                        gmail_draft_id: Some(&remote_id),
-                                        payload: &payload,
-                                    })?;
-                                    state.emit(Effect::KickOps(acct.id));
-                                }
-                                state.emit(Effect::RemoveDraftFiles(d.id));
-                            } else {
-                                d.lifecycle.keep();
-                                tx.put_draft(&d.as_write())?;
-                            }
-                        }
-                    }
+                    actions::sweep_untouched_drafts(tx, state)?;
                     for mut ob in tx.read().outbox_all()? {
                         if ob.item.state == crate::domain::OutboxState::Sent {
                             tx.delete_undo_for_outbox(ob.item.account, ob.item.id)?;
@@ -388,11 +357,6 @@ impl Core {
     #[must_use]
     pub fn enter_busy(&self) -> Busy {
         self.activity.enter()
-    }
-
-    #[must_use]
-    pub const fn draft_files(&self) -> &DraftFiles {
-        &self.files
     }
 
     pub fn poll_all(&self) {
@@ -500,15 +464,13 @@ fn spawn_ensure_attachments(core: &Arc<Core>, account: AccountId, draft: crate::
     let core_c = Arc::clone(core);
     let cancel = core.tasks.token();
     core.tasks.spawn_busy(async move {
-        if let Some((_, gmail)) = core_c.accounts.gmail_for(account)
+        if let Some(slot) = core_c.accounts.slot(account)
+            && let Some((_, gmail)) = slot.gmail()
             && let Some(res) = cancel
                 .run_until_cancelled(download_carried_draft_attachments(
-                    account,
-                    &draft,
+                    &slot,
                     &gmail,
-                    &core_c.pool,
-                    &core_c.writer,
-                    &core_c.files,
+                    &draft,
                     GmailPriority::P1,
                 ))
                 .await
@@ -527,15 +489,15 @@ fn spawn_reload_draft(
     let core_c = Arc::clone(core);
     let cancel = core.tasks.token();
     core.tasks.spawn_busy(async move {
-        if let Some((_, gmail)) = core_c.accounts.gmail_for(account) {
+        if let Some(slot) = core_c.accounts.slot(account)
+            && let Some((_, gmail)) = slot.gmail()
+        {
             cancel
                 .run_until_cancelled(reload_single_draft_from_gmail(
-                    account,
+                    &slot,
+                    &gmail,
                     draft,
                     &gmail_draft_id,
-                    &gmail,
-                    &core_c.pool,
-                    &core_c.writer,
                     GmailPriority::P2,
                 ))
                 .await;

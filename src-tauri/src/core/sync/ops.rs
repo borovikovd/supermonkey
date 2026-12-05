@@ -4,18 +4,16 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{
-    AccountId, GmailMessageId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange,
-};
+use crate::domain::{AccountId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange};
 use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority};
-use crate::store::{NewNotice, OpRecord, Priority as StorePriority, ReadPool, StoreError, WriteTx};
+use crate::store::{NewNotice, OpRecord, ReadPool, StoreError, WriteTx};
 
 use super::super::events::Effect;
 use super::super::runtime::{Kick, KickGuard, WaitOutcome};
 use super::super::writer_state::{
     CreateLabelOpPayload, LandedOp, ModifyOpPayload, TrashSentOpPayload,
 };
-use super::outbox::execute_draft_op;
+use super::drafts::execute_draft_op;
 use super::worker::AccountSlot;
 
 pub(super) enum OpOutcome {
@@ -92,12 +90,12 @@ pub(crate) async fn run_op_worker(
                 drop(guard);
                 return;
             }
-            let next_op = slot
+            let Some(op) = slot
                 .pool
                 .with(|db| db.next_op(slot.account, queue))
                 .ok()
-                .flatten();
-            let Some(op) = next_op else {
+                .flatten()
+            else {
                 backoff.reset();
                 break;
             };
@@ -128,32 +126,22 @@ pub(crate) async fn run_op_worker(
 }
 
 pub(super) async fn classify_error(slot: &AccountSlot, op_id: OpId, err: GmailError) -> OpOutcome {
-    match err.outcome {
-        Outcome::InvalidGrant | Outcome::Unauthorized => OpOutcome::AuthFailed,
-        Outcome::Offline
-        | Outcome::NoResponse
-        | Outcome::RateLimited { .. }
-        | Outcome::ServerError { .. } => OpOutcome::Retry(err),
-        Outcome::NotFound
-        | Outcome::Conflict
-        | Outcome::Rejected { .. }
-        | Outcome::InvalidRequest(_) => {
-            delete_op_now(slot, op_id).await;
-            OpOutcome::Done
-        }
+    if err.is_auth_failed() {
+        return OpOutcome::AuthFailed;
     }
+    if err.is_transient() {
+        return OpOutcome::Retry(err);
+    }
+    delete_op_now(slot, op_id).await;
+    OpOutcome::Done
 }
 
 pub(super) async fn delete_op_now(slot: &AccountSlot, op_id: OpId) {
     let acct = slot.account;
-    super::super::log_err(
-        "delete completed op",
-        slot.writer
-            .call(StorePriority::Sync, move |tx, _state| {
-                tx.delete_op(op_id, acct)
-            })
-            .await,
-    );
+    slot.write_sync("delete completed op", move |tx, _| {
+        tx.delete_op(op_id, acct)
+    })
+    .await;
 }
 
 async fn execute_mail_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> OpOutcome {
@@ -201,9 +189,7 @@ async fn execute_modify_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> 
             recover_modify_not_found(slot, gmail, op, payload, &add_wire, &remove_wire).await
         }
         Err(err) if err.is_transient() => OpOutcome::Retry(err),
-        Err(err) if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) => {
-            OpOutcome::AuthFailed
-        }
+        Err(err) if err.is_auth_failed() => OpOutcome::AuthFailed,
         Err(err) => {
             revert_rejected_modify(slot, op.id, payload, &err.detail).await;
             OpOutcome::Done
@@ -233,15 +219,26 @@ async fn recover_modify_not_found(
         {
             Err(err) if err.outcome == Outcome::NotFound => missing.push(gid),
             Err(err) if err.is_transient() => return OpOutcome::Retry(err),
-            Err(err) if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) => {
-                return OpOutcome::AuthFailed;
-            }
+            Err(err) if err.is_auth_failed() => return OpOutcome::AuthFailed,
             Ok(_) | Err(_) => survivors.push(gid),
         }
     }
 
     if !missing.is_empty() {
-        prune_missing_messages(slot, missing).await;
+        let acct = slot.account;
+        slot.write_sync(
+            "prune missing messages after 404 probe",
+            move |tx, state| {
+                for gid in &missing {
+                    if let Some(msg) = tx.read().message_by_gmail(acct, gid)? {
+                        tx.delete_message(msg.id)?;
+                    }
+                }
+                state.emit(Effect::RefreshBadge);
+                Ok(())
+            },
+        )
+        .await;
     }
 
     if survivors.is_empty() {
@@ -264,9 +261,7 @@ async fn recover_modify_not_found(
             OpOutcome::Done
         }
         Err(err) if err.is_transient() => OpOutcome::Retry(err),
-        Err(err) if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) => {
-            OpOutcome::AuthFailed
-        }
+        Err(err) if err.is_auth_failed() => OpOutcome::AuthFailed,
         Err(err) => {
             revert_rejected_modify(slot, op.id, payload, &err.detail).await;
             OpOutcome::Done
@@ -274,46 +269,24 @@ async fn recover_modify_not_found(
     }
 }
 
-async fn prune_missing_messages(slot: &AccountSlot, missing: Vec<GmailMessageId>) {
-    let acct = slot.account;
-    super::super::log_err(
-        "prune missing messages after 404 probe",
-        slot.writer
-            .call(StorePriority::Sync, move |tx, state| {
-                for gid in &missing {
-                    if let Some(msg) = tx.read().message_by_gmail(acct, gid)? {
-                        tx.delete_message(msg.id)?;
-                    }
-                }
-                state.emit(Effect::RefreshBadge);
-                Ok::<_, StoreError>(())
-            })
-            .await,
-    );
-}
-
 async fn finish_modify_success(slot: &AccountSlot, op_id: OpId, payload: ModifyOpPayload) {
     let acct = slot.account;
-    super::super::log_err(
-        "record completed modify op",
-        slot.writer
-            .call(StorePriority::Sync, move |tx, state| {
-                let rev = tx.stamp();
-                tx.delete_op(op_id, acct)?;
-                state.freshness.record_landed(
-                    acct,
-                    LandedOp {
-                        gmail_msg_ids: payload.gmail_msg_ids,
-                        add: payload.add,
-                        remove: payload.remove,
-                        at_rev: rev,
-                        min_history_id: None,
-                    },
-                );
-                Ok::<_, StoreError>(())
-            })
-            .await,
-    );
+    slot.write_sync("record completed modify op", move |tx, state| {
+        let rev = tx.stamp();
+        tx.delete_op(op_id, acct)?;
+        state.freshness.record_landed(
+            acct,
+            LandedOp {
+                gmail_msg_ids: payload.gmail_msg_ids,
+                add: payload.add,
+                remove: payload.remove,
+                at_rev: rev,
+                min_history_id: None,
+            },
+        );
+        Ok(())
+    })
+    .await;
 }
 
 async fn revert_rejected_modify(
@@ -324,25 +297,21 @@ async fn revert_rejected_modify(
 ) {
     let acct = slot.account;
     let msg = format!("Couldn't save that change to Gmail: {reason}");
-    super::super::log_err(
-        "revert rejected modify op",
-        slot.writer
-            .call(StorePriority::Sync, move |tx, state| {
-                tx.delete_op(op_id, acct)?;
-                revert_thread_change(tx, acct, payload.revert)?;
-                tx.add_notice(&NewNotice {
-                    account: acct,
-                    kind: crate::domain::NoticeKind::Rejected,
-                    message: &msg,
-                    draft: None,
-                    thread: Some(payload.thread),
-                })?;
-                state.emit(Effect::KickSnooze);
-                state.emit(Effect::RefreshBadge);
-                Ok::<_, StoreError>(())
-            })
-            .await,
-    );
+    slot.write_sync("revert rejected modify op", move |tx, state| {
+        tx.delete_op(op_id, acct)?;
+        revert_thread_change(tx, acct, payload.revert)?;
+        tx.add_notice(&NewNotice {
+            account: acct,
+            kind: crate::domain::NoticeKind::Rejected,
+            message: &msg,
+            draft: None,
+            thread: Some(payload.thread),
+        })?;
+        state.emit(Effect::KickSnooze);
+        state.emit(Effect::RefreshBadge);
+        Ok(())
+    })
+    .await;
 }
 
 fn revert_thread_change(
@@ -396,10 +365,6 @@ fn resolve_wire_labels(
     Some((translate(add), translate(remove)))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles label creation, 409 conflict reconciliation, and 4xx rollback with notice"
-)]
 async fn execute_create_label_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> OpOutcome {
     let Ok(payload) = op.parse_payload::<CreateLabelOpPayload>() else {
         delete_op_now(slot, op.id).await;
@@ -409,71 +374,52 @@ async fn execute_create_label_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecor
         Ok(lbl) => Ok(lbl),
         Err(err) if err.outcome == Outcome::Conflict => {
             match gmail.list_labels(GmailPriority::P1).await {
-                Ok(all) => {
-                    if let Some(found) = all
-                        .into_iter()
-                        .find(|l| l.name.eq_ignore_ascii_case(&payload.name))
-                    {
-                        Ok(found)
-                    } else {
-                        Err(err)
-                    }
-                }
+                Ok(all) => all
+                    .into_iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(&payload.name))
+                    .ok_or(err),
                 Err(list_err) => Err(list_err),
             }
         }
         Err(err) => Err(err),
     };
 
+    let acct = slot.account;
+    let op_id = op.id;
+    let local_id = payload.local_id;
     match created {
         Ok(lbl) => {
-            let acct = slot.account;
-            let op_id = op.id;
-            let local_id = payload.local_id;
-            super::super::log_err(
-                "assign Gmail label id",
-                slot.writer
-                    .call(StorePriority::Sync, move |tx, state| {
-                        tx.delete_op(op_id, acct)?;
-                        if let Some(merged_into) =
-                            tx.assign_gmail_label(acct, &local_id, &lbl.id, &lbl.name)?
-                        {
-                            rewrite_queued_ops_label(tx, acct, &local_id, &merged_into)?;
-                        }
-                        state.freshness.bump_labels(acct);
-                        Ok::<_, StoreError>(())
-                    })
-                    .await,
-            );
+            slot.write_sync("assign Gmail label id", move |tx, state| {
+                tx.delete_op(op_id, acct)?;
+                if let Some(merged_into) =
+                    tx.assign_gmail_label(acct, &local_id, &lbl.id, &lbl.name)?
+                {
+                    rewrite_queued_ops_label(tx, acct, &local_id, &merged_into)?;
+                }
+                state.freshness.bump_labels(acct);
+                Ok(())
+            })
+            .await;
             OpOutcome::Done
         }
         Err(err) if err.is_transient() => OpOutcome::Retry(err),
-        Err(err) if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) => {
-            OpOutcome::AuthFailed
-        }
+        Err(err) if err.is_auth_failed() => OpOutcome::AuthFailed,
         Err(err) => {
-            let acct = slot.account;
-            let op_id = op.id;
-            let local_id = payload.local_id;
             let msg = format!("Couldn't create label {}: {}", payload.name, err.detail);
-            super::super::log_err(
-                "roll back failed label creation",
-                slot.writer
-                    .call(StorePriority::Sync, move |tx, state| {
-                        tx.delete_op(op_id, acct)?;
-                        rollback_failed_label(tx, acct, &local_id)?;
-                        tx.add_notice(&NewNotice {
-                            account: acct,
-                            kind: crate::domain::NoticeKind::Rejected,
-                            message: &msg,
-                            draft: None,
-                            thread: None,
-                        })?;
-                        state.freshness.bump_labels(acct);
-                        Ok::<_, StoreError>(())
-                    })
-                    .await,
-            );
+            slot.write_sync("roll back failed label creation", move |tx, state| {
+                tx.delete_op(op_id, acct)?;
+                rollback_failed_label(tx, acct, &local_id)?;
+                tx.add_notice(&NewNotice {
+                    account: acct,
+                    kind: crate::domain::NoticeKind::Rejected,
+                    message: &msg,
+                    draft: None,
+                    thread: None,
+                })?;
+                state.freshness.bump_labels(acct);
+                Ok(())
+            })
+            .await;
             OpOutcome::Done
         }
     }
@@ -485,8 +431,7 @@ fn rewrite_queued_ops_label(
     from: &LabelId,
     to: &LabelId,
 ) -> Result<(), StoreError> {
-    let ops = tx.read().all_ops(account)?;
-    for op in ops {
+    for op in tx.read().all_ops(account)? {
         if op.kind != OpKind::Modify {
             continue;
         }
@@ -512,8 +457,7 @@ fn rollback_failed_label(
     account: AccountId,
     local_id: &LabelId,
 ) -> Result<(), StoreError> {
-    let ops = tx.read().all_ops(account)?;
-    for op in ops {
+    for op in tx.read().all_ops(account)? {
         if op.kind != OpKind::Modify {
             continue;
         }
@@ -533,8 +477,7 @@ fn rollback_failed_label(
             if let Some(row) = tx.read().thread_row(payload.thread)?
                 && row.account == account
             {
-                let msgs = tx.read().thread_messages(payload.thread)?;
-                for msg in msgs {
+                for msg in tx.read().thread_messages(payload.thread)? {
                     if msg.labels.contains(local_id.as_str()) {
                         let next = msg.labels.without(std::slice::from_ref(local_id));
                         tx.set_message_labels(msg.id, &next)?;

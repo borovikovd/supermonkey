@@ -20,7 +20,8 @@ use super::network::Network;
 use super::runtime::{Activity, Clock, Tasks};
 use super::subs::ListingState;
 use super::sync::AccountManager;
-use super::sync::ingest::fetch_and_ingest_thread;
+use super::sync::ingest::{IngestOpts, fetch_and_ingest_thread};
+use super::sync::worker::AccountSlot;
 use super::writer_state::{SubOp, WriterState};
 
 const LISTING_PAGE_SIZE: u32 = 15;
@@ -39,7 +40,6 @@ pub(crate) struct ListingManager {
 
 struct ListingInner {
     accounts: AccountManager,
-    pool: Arc<ReadPool>,
     writer: Writer<WriterState>,
     clock: Clock,
     network: Network,
@@ -62,7 +62,6 @@ impl ListingManager {
     #[must_use]
     pub(crate) fn new(
         accounts: AccountManager,
-        pool: Arc<ReadPool>,
         writer: Writer<WriterState>,
         clock: Clock,
         network: Network,
@@ -72,7 +71,6 @@ impl ListingManager {
         Self {
             inner: Arc::new(ListingInner {
                 accounts,
-                pool,
                 writer,
                 clock,
                 network,
@@ -240,11 +238,8 @@ async fn run_listing(
 
         let Some(loaded) = cancel
             .run_until_cancelled(load_listing_page(
-                account,
+                &slot,
                 &gmail,
-                &inner.pool,
-                &inner.writer,
-                &inner.clock,
                 &remote_query,
                 page_token.as_ref(),
             ))
@@ -255,7 +250,7 @@ async fn run_listing(
 
         let page = match loaded {
             Ok(p) => p,
-            Err(err) if matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) => {
+            Err(err) if err.is_auth_failed() => {
                 slot.mark_auth_failed(grant_gen).await;
                 return;
             }
@@ -422,36 +417,29 @@ async fn fetch_listing_page(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "resolves cached thread or fetches full thread from Gmail with clock and writer"
-)]
 async fn resolve_or_fetch_hit(
-    account: AccountId,
+    slot: &AccountSlot,
     gmail: &Gmail,
-    pool: &ReadPool,
-    writer: &Writer<WriterState>,
-    clock: &Clock,
     gtid: &GmailThreadId,
 ) -> Result<Option<ThreadId>, GmailError> {
-    if let Some(tid) = pool
-        .with(|db| db.thread_by_gmail(account, gtid))
+    if let Some(tid) = slot
+        .pool
+        .with(|db| db.thread_by_gmail(slot.account, gtid))
         .ok()
         .flatten()
     {
         return Ok(Some(tid));
     }
     fetch_and_ingest_thread(
-        account,
+        slot,
         gmail,
-        pool,
-        writer,
-        clock,
-        None,
         gtid,
-        Format::Metadata,
-        GmailPriority::P3,
-        false,
+        IngestOpts {
+            format: Format::Metadata,
+            priority: GmailPriority::P3,
+            notify_new_mail: false,
+            save_attachments: false,
+        },
     )
     .await
     .map(|r| r.thread_id)
@@ -462,28 +450,18 @@ struct LoadedPage {
     next: Option<PageToken>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "lists one Gmail page and resolves each hit with the storage, clock, and writer the fetch needs"
-)]
 async fn load_listing_page(
-    account: AccountId,
+    slot: &AccountSlot,
     gmail: &Gmail,
-    pool: &ReadPool,
-    writer: &Writer<WriterState>,
-    clock: &Clock,
     query: &RemoteQuery,
     page_token: Option<&PageToken>,
 ) -> Result<LoadedPage, GmailError> {
-    let page = fetch_listing_page(gmail, pool, account, query, page_token).await?;
+    let page = fetch_listing_page(gmail, &slot.pool, slot.account, query, page_token).await?;
     let mut hits = Vec::with_capacity(page.threads.len());
     for tref in page.threads {
-        match resolve_or_fetch_hit(account, gmail, pool, writer, clock, &tref.id).await {
+        match resolve_or_fetch_hit(slot, gmail, &tref.id).await {
             Ok(Some(tid)) => hits.push(tid),
-            Err(err)
-                if err.is_transient()
-                    || matches!(err.outcome, Outcome::InvalidGrant | Outcome::Unauthorized) =>
-            {
+            Err(err) if err.is_transient() || err.is_auth_failed() => {
                 return Err(err);
             }
             Ok(None) | Err(_) => {}

@@ -74,32 +74,6 @@ impl DraftRecord {
         }
     }
 
-    #[must_use]
-    pub fn as_write(&self) -> DraftWrite<'_> {
-        DraftWrite {
-            id: &self.id,
-            account: self.account,
-            kind: self.kind,
-            reply_all: self.reply_all,
-            thread: self.thread,
-            target: self.target,
-            started_on_latest: self.started_on_latest,
-            from: self.from.as_ref(),
-            to: &self.to,
-            cc: &self.cc,
-            bcc: &self.bcc,
-            subject: &self.subject,
-            body_html: &self.body_html,
-            snippet: &self.snippet,
-            quote_html: self.quote_html.as_deref(),
-            attachments: &self.attachments,
-            in_reply_to: self.in_reply_to.as_deref(),
-            references: &self.references,
-            updated_at: self.updated_at,
-            lifecycle: &self.lifecycle,
-        }
-    }
-
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         let stage_str = row.get_ref(19)?.as_str()?;
         let defaults: Option<DraftDefaults> = json_col_opt(row, 20)?;
@@ -130,10 +104,10 @@ impl DraftRecord {
             id: row.get(0)?,
             account: row.get(1)?,
             kind: row.get(2)?,
-            reply_all: row.get::<_, i64>(3)? != 0,
+            reply_all: row.get(3)?,
             thread: row.get(4)?,
             target: row.get(5)?,
-            started_on_latest: row.get::<_, i64>(6)? != 0,
+            started_on_latest: row.get(6)?,
             from,
             to: json_col(row, 8)?,
             cc: json_col(row, 9)?,
@@ -152,89 +126,13 @@ impl DraftRecord {
                 gmail_draft_id: row.get(22)?,
                 gmail_message_id: row.get(23)?,
                 gmail_thread_id: row.get(24)?,
-                gmail_create_sent: row.get::<_, i64>(25)? != 0,
-                gmail_change_skipped: row.get::<_, i64>(26)? != 0,
+                gmail_create_sent: row.get(25)?,
+                gmail_change_skipped: row.get(26)?,
             },
             rev: row.get(27)?,
-            in_outbox: row.get::<_, i64>(28)? != 0,
+            in_outbox: row.get(28)?,
         })
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct NewDraft {
-    pub id: DraftId,
-    pub account: AccountId,
-    pub kind: DraftKind,
-    pub reply_all: bool,
-    pub thread: Option<ThreadId>,
-    pub target: Option<MessageId>,
-    pub started_on_latest: bool,
-    pub from: Option<Addr>,
-    pub to: Vec<Addr>,
-    pub cc: Vec<Addr>,
-    pub bcc: Vec<Addr>,
-    pub subject: String,
-    pub body_html: String,
-    pub snippet: String,
-    pub quote_html: Option<String>,
-    pub attachments: Vec<DraftAttachmentItem>,
-    pub in_reply_to: Option<String>,
-    pub references: Vec<String>,
-    pub updated_at: Millis,
-    pub lifecycle: DraftLifecycle,
-}
-
-impl NewDraft {
-    #[must_use]
-    pub fn as_write(&self) -> DraftWrite<'_> {
-        DraftWrite {
-            id: &self.id,
-            account: self.account,
-            kind: self.kind,
-            reply_all: self.reply_all,
-            thread: self.thread,
-            target: self.target,
-            started_on_latest: self.started_on_latest,
-            from: self.from.as_ref(),
-            to: &self.to,
-            cc: &self.cc,
-            bcc: &self.bcc,
-            subject: &self.subject,
-            body_html: &self.body_html,
-            snippet: &self.snippet,
-            quote_html: self.quote_html.as_deref(),
-            attachments: &self.attachments,
-            in_reply_to: self.in_reply_to.as_deref(),
-            references: &self.references,
-            updated_at: self.updated_at,
-            lifecycle: &self.lifecycle,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct DraftWrite<'a> {
-    pub id: &'a DraftId,
-    pub account: AccountId,
-    pub kind: DraftKind,
-    pub reply_all: bool,
-    pub thread: Option<ThreadId>,
-    pub target: Option<MessageId>,
-    pub started_on_latest: bool,
-    pub from: Option<&'a Addr>,
-    pub to: &'a [Addr],
-    pub cc: &'a [Addr],
-    pub bcc: &'a [Addr],
-    pub subject: &'a str,
-    pub body_html: &'a str,
-    pub snippet: &'a str,
-    pub quote_html: Option<&'a str>,
-    pub attachments: &'a [DraftAttachmentItem],
-    pub in_reply_to: Option<&'a str>,
-    pub references: &'a [String],
-    pub updated_at: Millis,
-    pub lifecycle: &'a DraftLifecycle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,9 +178,9 @@ impl OutboxRecord {
                 state: row.get(5)?,
                 gmail_draft_id: row.get(6)?,
                 sent_message_id: row.get(7)?,
-                undo_requested: row.get::<_, i64>(8)? != 0,
-                toast_closed: row.get::<_, i64>(9)? != 0,
-                delayed: row.get::<_, i64>(10)? != 0,
+                undo_requested: row.get(8)?,
+                toast_closed: row.get(9)?,
+                delayed: row.get(10)?,
                 rev: row.get(11)?,
             },
             to: json_col(row, 12)?,
@@ -546,10 +444,9 @@ impl Db<'_> {
         account: AccountId,
         queue: OpQueue,
     ) -> Result<Option<OpRecord>, StoreError> {
-        let is_draft = i64::from(queue == OpQueue::Drafts);
         self.optional(
             "SELECT id, account_id, action, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 AND (kind IN (?2, ?3)) = ?4 ORDER BY id LIMIT 1",
-            params![account, OpKind::DraftUpsert, OpKind::DraftDelete, is_draft],
+            params![account, OpKind::DraftUpsert, OpKind::DraftDelete, queue == OpQueue::Drafts],
             "read next op",
             OpRecord::from_row,
         )
@@ -569,20 +466,6 @@ impl Db<'_> {
             "SELECT 1 FROM ops WHERE kind = ?1 AND draft_id = ?2 LIMIT 1",
             params![OpKind::DraftUpsert, draft],
             "check draft upsert op",
-            |r| r.get(0),
-        )?;
-        Ok(found.is_some())
-    }
-
-    pub fn has_draft_delete_for_gmail(
-        self,
-        account: AccountId,
-        gmail_draft_id: &GmailDraftId,
-    ) -> Result<bool, StoreError> {
-        let found: Option<i64> = self.optional(
-            "SELECT 1 FROM ops WHERE account_id = ?1 AND kind = ?2 AND gmail_draft_id = ?3 LIMIT 1",
-            params![account, OpKind::DraftDelete, gmail_draft_id],
-            "check draft delete op",
             |r| r.get(0),
         )?;
         Ok(found.is_some())
@@ -643,14 +526,23 @@ impl WriteTx<'_> {
             .flatten())
     }
 
-    pub fn put_draft(&mut self, draft: &DraftWrite<'_>) -> Result<Rev, StoreError> {
-        let old_thread = self.draft_thread_id(draft.id)?;
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ON CONFLICT upsert binds all 28 draft columns atomically"
+    )]
+    pub fn put_draft(&mut self, draft: &DraftRecord) -> Result<Rev, StoreError> {
+        let old_thread = self.draft_thread_id(&draft.id)?;
         let rev = self.stamp();
         let (stage_str, defaults_json) = match &draft.lifecycle.stage {
             DraftStage::Fresh { defaults } => ("fresh", Some(to_json(defaults)?)),
             DraftStage::Kept => ("kept", None),
         };
-        let from_json = draft.from.map(to_json).transpose()?.unwrap_or_default();
+        let from_json = draft
+            .from
+            .as_ref()
+            .map(to_json)
+            .transpose()?
+            .unwrap_or_default();
         self.read().execute(
             "INSERT INTO drafts (id, account_id, kind, reply_all, thread_id, target_message_id, started_on_latest, from_addr, to_addrs, cc_addrs, bcc_addrs, subject, body_html, snippet, quote_html, attachments, in_reply_to, references_hdr, updated_at, stage, defaults, waits_for, gmail_draft_id, gmail_message_id, gmail_thread_id, gmail_create_sent, gmail_change_skipped, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
@@ -670,10 +562,10 @@ impl WriteTx<'_> {
                 draft.id,
                 draft.account,
                 draft.kind,
-                i64::from(draft.reply_all),
+                draft.reply_all,
                 draft.thread,
                 draft.target,
-                i64::from(draft.started_on_latest),
+                draft.started_on_latest,
                 from_json,
                 to_json(&draft.to)?,
                 to_json(&draft.cc)?,
@@ -692,8 +584,8 @@ impl WriteTx<'_> {
                 draft.lifecycle.gmail_draft_id,
                 draft.lifecycle.gmail_message_id,
                 draft.lifecycle.gmail_thread_id,
-                i64::from(draft.lifecycle.gmail_create_sent),
-                i64::from(draft.lifecycle.gmail_change_skipped),
+                draft.lifecycle.gmail_create_sent,
+                draft.lifecycle.gmail_change_skipped,
                 rev,
             ],
             "upsert draft",
@@ -762,9 +654,9 @@ impl WriteTx<'_> {
                 item.state,
                 item.gmail_draft_id,
                 item.sent_message_id,
-                i64::from(item.undo_requested),
-                i64::from(item.toast_closed),
-                i64::from(item.delayed),
+                item.undo_requested,
+                item.toast_closed,
+                item.delayed,
                 rev,
             ],
             "update outbox row",
@@ -909,24 +801,6 @@ impl WriteTx<'_> {
             "DELETE FROM undo_entries WHERE account_id = ?1 AND outbox_id = ?2",
             params![account, outbox],
             "delete undo for outbox",
-        )?;
-        if changed > 0 {
-            self.touch(Some(account), Table::Undo);
-        }
-        Ok(())
-    }
-
-    pub fn update_undo_payload(
-        &mut self,
-        account: AccountId,
-        id: UndoEntryId,
-        action: &UndoAction,
-    ) -> Result<(), StoreError> {
-        let encoded = to_json(action)?;
-        let changed = self.read().execute(
-            "UPDATE undo_entries SET payload = ?3 WHERE account_id = ?1 AND id = ?2",
-            params![account, id, encoded],
-            "update undo payload",
         )?;
         if changed > 0 {
             self.touch(Some(account), Table::Undo);

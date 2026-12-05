@@ -47,8 +47,8 @@ impl AccountRecord {
             hue: row.get(5)?,
             history_id: row.get(6)?,
             sync_status: row.get(7)?,
-            needs_signin: row.get::<_, i64>(8)? != 0,
-            connected: row.get::<_, i64>(9)? != 0,
+            needs_signin: row.get(8)?,
+            connected: row.get(9)?,
         })
     }
 }
@@ -67,7 +67,7 @@ impl LabelRecord {
             id: row.get(0)?,
             gmail_id: row.get(1)?,
             name: row.get(2)?,
-            system: row.get::<_, i64>(3)? != 0,
+            system: row.get(3)?,
         })
     }
 }
@@ -219,8 +219,8 @@ impl Db<'_> {
                     kind: r.get(2)?,
                     position: r.get(3)?,
                     query: r.get(4)?,
-                    enabled: r.get::<_, i64>(5)? != 0,
-                    hide_when_empty: r.get::<_, i64>(6)? != 0,
+                    enabled: r.get(5)?,
+                    hide_when_empty: r.get(6)?,
                 })
             },
         )
@@ -406,6 +406,15 @@ impl WriteTx<'_> {
         Ok(())
     }
 
+    fn touch_if_changed(&mut self, changed: usize, account: AccountId, table: Table, global: bool) {
+        if changed > 0 {
+            if global {
+                self.touch(None, table);
+            }
+            self.touch(Some(account), table);
+        }
+    }
+
     pub fn set_history(
         &mut self,
         account: AccountId,
@@ -416,9 +425,7 @@ impl WriteTx<'_> {
             params![account, history_id],
             "update history_id",
         )?;
-        if changed > 0 {
-            self.touch(Some(account), Table::SyncCursor);
-        }
+        self.touch_if_changed(changed, account, Table::SyncCursor, false);
         Ok(())
     }
 
@@ -428,9 +435,7 @@ impl WriteTx<'_> {
             [account],
             "clear history_id",
         )?;
-        if changed > 0 {
-            self.touch(Some(account), Table::SyncCursor);
-        }
+        self.touch_if_changed(changed, account, Table::SyncCursor, false);
         Ok(())
     }
 
@@ -444,37 +449,27 @@ impl WriteTx<'_> {
             params![account, status],
             "update sync_status",
         )?;
-        if changed > 0 {
-            self.touch(None, Table::Accounts);
-            self.touch(Some(account), Table::Accounts);
-        }
+        self.touch_if_changed(changed, account, Table::Accounts, true);
         Ok(())
     }
 
     pub fn set_needs_signin(&mut self, account: AccountId, needs: bool) -> Result<(), StoreError> {
-        let flag = i64::from(needs);
         let changed = self.read().execute(
             "UPDATE accounts SET needs_signin = ?2 WHERE id = ?1 AND needs_signin != ?2",
-            params![account, flag],
+            params![account, needs],
             "update needs_signin",
         )?;
-        if changed > 0 {
-            self.touch(None, Table::Accounts);
-            self.touch(Some(account), Table::Accounts);
-        }
+        self.touch_if_changed(changed, account, Table::Accounts, true);
         Ok(())
     }
 
     pub fn set_connected(&mut self, account: AccountId, connected: bool) -> Result<(), StoreError> {
-        let flag = i64::from(connected);
         let changed = self.read().execute(
             "UPDATE accounts SET connected = ?2 WHERE id = ?1 AND connected != ?2",
-            params![account, flag],
+            params![account, connected],
             "update connected",
         )?;
-        if changed > 0 {
-            self.touch(Some(account), Table::SyncCursor);
-        }
+        self.touch_if_changed(changed, account, Table::SyncCursor, false);
         Ok(())
     }
 
@@ -484,25 +479,35 @@ impl WriteTx<'_> {
         remote: &[(LabelId, String, bool)],
     ) -> Result<(), StoreError> {
         let before = self.read().labels(account)?;
-        let before_names = self.read().user_label_names(account)?;
+        let by_gmail: HashMap<&LabelId, &LabelRecord> = before
+            .iter()
+            .filter_map(|l| l.gmail_id.as_ref().map(|g| (g, l)))
+            .collect();
         let remote_ids: HashSet<&LabelId> = remote.iter().map(|(id, _, _)| id).collect();
         let db = self.read();
+        let mut changed = false;
+        let mut names_changed = false;
 
         for (gmail_id, name, system) in remote {
-            let existing = db.label_by_gmail(account, gmail_id)?;
-            if let Some(local) = existing {
-                db.execute(
-                    "UPDATE labels SET name = ?3, system = ?4 WHERE account_id = ?1 AND id = ?2",
-                    params![account, local.id, name, i64::from(*system)],
-                    "update synced label",
-                )?;
+            if let Some(local) = by_gmail.get(gmail_id) {
+                if local.name != *name || local.system != *system {
+                    db.execute(
+                        "UPDATE labels SET name = ?3, system = ?4 WHERE account_id = ?1 AND id = ?2",
+                        params![account, local.id, name, system],
+                        "update synced label",
+                    )?;
+                    changed = true;
+                    names_changed |= !local.system || !*system;
+                }
             } else {
                 db.execute(
                     "INSERT INTO labels (account_id, id, gmail_id, name, system) VALUES (?1, ?2, ?2, ?3, ?4)
                      ON CONFLICT(account_id, id) DO UPDATE SET gmail_id = excluded.gmail_id, name = excluded.name, system = excluded.system",
-                    params![account, gmail_id, name, i64::from(*system)],
+                    params![account, gmail_id, name, system],
                     "upsert synced label",
                 )?;
+                changed = true;
+                names_changed |= !*system;
             }
         }
 
@@ -516,15 +521,15 @@ impl WriteTx<'_> {
                     params![account, old.id],
                     "prune deleted remote label",
                 )?;
+                changed = true;
+                names_changed = true;
             }
         }
 
-        let after = self.read().labels(account)?;
-        if after != before {
+        if changed {
             self.touch(Some(account), Table::Labels);
         }
-        let after_names = self.read().user_label_names(account)?;
-        if after_names != before_names {
+        if names_changed {
             self.invalidate_routing(account);
             self.reroute_inbox(account)?;
         }
@@ -693,8 +698,8 @@ impl WriteTx<'_> {
                     split.name,
                     pos,
                     split.query,
-                    i64::from(split.enabled),
-                    i64::from(split.hide_when_empty),
+                    split.enabled,
+                    split.hide_when_empty,
                 ],
                 "update split",
             )?;
@@ -707,8 +712,8 @@ impl WriteTx<'_> {
                     SplitKind::Custom,
                     pos,
                     split.query,
-                    i64::from(split.enabled),
-                    i64::from(split.hide_when_empty),
+                    split.enabled,
+                    split.hide_when_empty,
                 ],
                 "insert custom split",
             )?;
