@@ -5,16 +5,16 @@ use chrono::{TimeZone as _, Timelike as _, Utc};
 use chrono_tz::{America::New_York, Europe::Berlin};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use supermonkey_lib::domain::query::{ListRequirement, MatchTarget, Query, Scope, gmail_query};
-use supermonkey_lib::domain::snooze::{parse_snooze_text, snooze_options, snooze_picker};
-use supermonkey_lib::domain::{
+use supermonkey_lib::db::{
+    Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
+};
+use supermonkey_lib::model::ipc::Command;
+use supermonkey_lib::model::query::{ListRequirement, MatchTarget, Query, Scope, gmail_query};
+use supermonkey_lib::model::snooze::{parse_snooze_text, snooze_options, snooze_picker};
+use supermonkey_lib::model::{
     AccountId, Addr, GmailMessageId, GmailThreadId, IMPORTANT_POSITION, Identity, LabelId,
     MessageFacts, MessageId, Millis, OTHER_POSITION, Pin, Router, SendAsAddress, Split, SplitId,
     SplitKind, SystemLabel, Thread, ThreadId,
-};
-use supermonkey_lib::ipc::Command;
-use supermonkey_lib::store::{
-    Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
 };
 
 struct OracleMsg {
@@ -209,7 +209,7 @@ fn seed_oracle_db(path: &std::path::Path) -> Result<OracleSeed, StoreError> {
                 let atts = if m.has_att {
                     vec![NewAttachment {
                         part_id: "1".to_owned(),
-                        gmail_att_id: Some(supermonkey_lib::domain::GmailAttachmentId(
+                        gmail_att_id: Some(supermonkey_lib::model::GmailAttachmentId(
                             "a1".to_owned(),
                         )),
                         filename: "doc.pdf".to_owned(),

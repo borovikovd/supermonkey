@@ -1,0 +1,544 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::db::ReadPool;
+use crate::gmail::{
+    Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority, ThreadQuery,
+};
+use crate::model::ipc::{DbChanged, ListQuery};
+use crate::model::query::{Query, gmail_query};
+use crate::model::{AccountId, GmailListing, GmailThreadId, PageToken, SystemLabel, ThreadId};
+
+use super::network::Network;
+use super::runtime::{Activity, Clock, Tasks};
+use super::sync::AccountManager;
+use super::sync::ingest::{IngestOpts, fetch_and_ingest_thread};
+use super::sync::worker::AccountSlot;
+use super::writer_state::ChangeNotifier;
+
+const LISTING_PAGE_SIZE: u32 = 15;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ListingState {
+    pub(crate) remote_hits: Vec<ThreadId>,
+    pub(crate) searching: bool,
+    pub(crate) more: bool,
+}
+
+struct ActiveListing {
+    account: AccountId,
+    cancel: CancellationToken,
+    more: Arc<Notify>,
+    state: ListingState,
+}
+
+#[derive(Clone)]
+pub(crate) struct ListingManager {
+    inner: Arc<ListingInner>,
+}
+
+struct ListingInner {
+    accounts: AccountManager,
+    notifier: ChangeNotifier,
+    clock: Clock,
+    network: Network,
+    activity: Activity,
+    tasks: Tasks,
+    active: Mutex<HashMap<ListQuery, ActiveListing>>,
+}
+
+impl std::fmt::Debug for ListingManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListingManager").finish_non_exhaustive()
+    }
+}
+
+impl ListingManager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "listing manager coordinates Gmail pagination, change notifications, clock debounce, and network state"
+    )]
+    #[must_use]
+    pub(crate) fn new(
+        accounts: AccountManager,
+        notifier: ChangeNotifier,
+        clock: Clock,
+        network: Network,
+        activity: Activity,
+        tasks: Tasks,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ListingInner {
+                accounts,
+                notifier,
+                clock,
+                network,
+                activity,
+                tasks,
+                active: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn state_for(&self, key: &ListQuery) -> ListingState {
+        self.inner
+            .active
+            .lock()
+            .get(key)
+            .map(|e| e.state.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn watch(&self, key: ListQuery) {
+        let should_run = match &key {
+            ListQuery::Search { .. } => true,
+            ListQuery::View { view, .. } => view.has_gmail_listing(),
+        };
+        if !should_run {
+            return;
+        }
+        let account = key.account();
+        let cancel = self.inner.tasks.token().child_token();
+        let more = Arc::new(Notify::new());
+        {
+            let mut map = self.inner.active.lock();
+            if map.contains_key(&key) {
+                return;
+            }
+            map.insert(
+                key.clone(),
+                ActiveListing {
+                    account,
+                    cancel: cancel.clone(),
+                    more: Arc::clone(&more),
+                    state: ListingState::default(),
+                },
+            );
+        }
+        let inner = Arc::clone(&self.inner);
+        self.inner.tasks.spawn(async move {
+            run_listing(inner, key, account, more, cancel).await;
+        });
+    }
+
+    pub(crate) fn more_results(&self, key: &ListQuery) {
+        if let Some(entry) = self.inner.active.lock().get(key) {
+            entry.more.notify_one();
+        }
+    }
+
+    pub(crate) fn unwatch(&self, key: &ListQuery) {
+        let entry = self.inner.active.lock().remove(key);
+        if let Some(entry) = entry {
+            entry.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_account(&self, account: AccountId) {
+        let mut changed = false;
+        self.inner.active.lock().retain(|_, entry| {
+            if entry.account == account {
+                entry.cancel.cancel();
+                changed |= entry.state.searching || entry.state.more;
+                false
+            } else {
+                true
+            }
+        });
+        if changed {
+            let _rev = self.inner.notifier.emit(DbChanged {
+                lists: vec![account],
+                ..DbChanged::default()
+            });
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        let all = std::mem::take(&mut *self.inner.active.lock());
+        for (_, entry) in all {
+            entry.cancel.cancel();
+        }
+    }
+}
+
+enum RemoteQuery {
+    Search { q: String, include_spam_trash: bool },
+    View(GmailListing),
+}
+
+fn update_listing(inner: &ListingInner, key: &ListQuery, account: AccountId, state: ListingState) {
+    let changed = {
+        let mut map = inner.active.lock();
+        if let Some(entry) = map.get_mut(key) {
+            let diff = entry.state != state;
+            entry.state = state;
+            diff
+        } else {
+            false
+        }
+    };
+    if changed {
+        let _rev = inner.notifier.emit(DbChanged {
+            lists: vec![account],
+            ..DbChanged::default()
+        });
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "pagination loop handles search debounce, offline pause/resume, auth failures, and MoreResults"
+)]
+async fn run_listing(
+    inner: Arc<ListingInner>,
+    key: ListQuery,
+    account: AccountId,
+    more: Arc<Notify>,
+    cancel: CancellationToken,
+) {
+    let remote_query = match &key {
+        ListQuery::Search { query, .. } => {
+            let sleep = inner.clock.sleep(SEARCH_DEBOUNCE);
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = &mut sleep => {}
+            }
+            let gmail_q = gmail_query(query);
+            if gmail_q.trim().is_empty() {
+                update_listing(&inner, &key, account, ListingState::default());
+                return;
+            }
+            let parsed = Query::parse_search(query, &inner.clock.local_now());
+            RemoteQuery::Search {
+                q: gmail_q,
+                include_spam_trash: parsed.looks_in_trash(),
+            }
+        }
+        ListQuery::View { view, .. } => match view.clone().into_gmail_listing() {
+            Some(listing) => RemoteQuery::View(listing),
+            None => return,
+        },
+    };
+
+    let mut page_token: Option<PageToken> = None;
+    let mut remote_hits: Vec<ThreadId> = Vec::new();
+    let mut seen_hits: HashSet<ThreadId> = HashSet::new();
+    let mut online_rx = inner.network.subscribe();
+    let mut backoff = Backoff::new();
+
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if !inner.network.is_online() {
+            update_listing(
+                &inner,
+                &key,
+                account,
+                ListingState {
+                    remote_hits: remote_hits.clone(),
+                    searching: false,
+                    more: page_token.is_some(),
+                },
+            );
+            if !wait_for_online(&mut online_rx, &cancel).await {
+                return;
+            }
+            continue;
+        }
+
+        let Some(slot) = inner.accounts.slot(account) else {
+            return;
+        };
+        let Some((grant_gen, gmail)) = slot.gmail() else {
+            update_listing(
+                &inner,
+                &key,
+                account,
+                ListingState {
+                    remote_hits,
+                    searching: false,
+                    more: false,
+                },
+            );
+            return;
+        };
+
+        let busy = inner.activity.enter();
+        update_listing(
+            &inner,
+            &key,
+            account,
+            ListingState {
+                remote_hits: remote_hits.clone(),
+                searching: true,
+                more: page_token.is_some(),
+            },
+        );
+
+        let Some(loaded) = cancel
+            .run_until_cancelled(load_listing_page(
+                &slot,
+                &gmail,
+                &remote_query,
+                page_token.as_ref(),
+            ))
+            .await
+        else {
+            return;
+        };
+
+        let page = match loaded {
+            Ok(p) => p,
+            Err(err) if err.is_auth_failed() => {
+                slot.mark_auth_failed(grant_gen).await;
+                return;
+            }
+            Err(err) if err.outcome == Outcome::Offline || !inner.network.is_online() => {
+                inner.network.lost_if_unreachable(&err);
+                update_listing(
+                    &inner,
+                    &key,
+                    account,
+                    ListingState {
+                        remote_hits: remote_hits.clone(),
+                        searching: false,
+                        more: page_token.is_some(),
+                    },
+                );
+                drop(busy);
+                if !wait_for_online(&mut online_rx, &cancel).await {
+                    return;
+                }
+                continue;
+            }
+            Err(err) if err.is_transient() => {
+                drop(busy);
+                let pause = inner.clock.sleep(backoff.next_delay(err.retry_after()));
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = pause => {}
+                }
+                continue;
+            }
+            Err(_) => {
+                update_listing(
+                    &inner,
+                    &key,
+                    account,
+                    ListingState {
+                        remote_hits,
+                        searching: false,
+                        more: page_token.is_some(),
+                    },
+                );
+                return;
+            }
+        };
+        backoff.reset();
+
+        for tid in page.hits {
+            if seen_hits.insert(tid) {
+                remote_hits.push(tid);
+            }
+        }
+
+        page_token = page.next;
+        let has_more = page_token.is_some();
+        if !has_more {
+            update_listing(
+                &inner,
+                &key,
+                account,
+                ListingState {
+                    remote_hits,
+                    searching: false,
+                    more: false,
+                },
+            );
+            drop(busy);
+            return;
+        }
+        update_listing(
+            &inner,
+            &key,
+            account,
+            ListingState {
+                remote_hits: remote_hits.clone(),
+                searching: false,
+                more: true,
+            },
+        );
+        drop(busy);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = more.notified() => {}
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps search, query view, and label view listings to Gmail threads.list parameters"
+)]
+async fn fetch_listing_page(
+    gmail: &Gmail,
+    pool: &ReadPool,
+    account: AccountId,
+    query: &RemoteQuery,
+    page_token: Option<&PageToken>,
+) -> Result<crate::gmail::ThreadPage, GmailError> {
+    match query {
+        RemoteQuery::Search {
+            q,
+            include_spam_trash,
+        } => {
+            gmail
+                .list_threads(
+                    ThreadQuery {
+                        q: Some(q.as_str()),
+                        label_id: None,
+                        include_spam_trash: *include_spam_trash,
+                        max_results: Some(LISTING_PAGE_SIZE),
+                        page_token,
+                    },
+                    GmailPriority::P3,
+                )
+                .await
+        }
+        RemoteQuery::View(GmailListing::Query(q)) => {
+            gmail
+                .list_threads(
+                    ThreadQuery {
+                        q: (!q.is_empty()).then_some(q),
+                        label_id: None,
+                        include_spam_trash: false,
+                        max_results: Some(LISTING_PAGE_SIZE),
+                        page_token,
+                    },
+                    GmailPriority::P3,
+                )
+                .await
+        }
+        RemoteQuery::View(GmailListing::Label {
+            label,
+            include_spam_trash,
+        }) => {
+            let owned_gid;
+            let wire_label = if SystemLabel::is_system_id(label.as_str()) {
+                label
+            } else {
+                let found = pool
+                    .with(|db| db.label_by_id(account, label))
+                    .ok()
+                    .flatten()
+                    .and_then(|l| l.gmail_id);
+                let Some(gid) = found else {
+                    return Ok(crate::gmail::ThreadPage::default());
+                };
+                owned_gid = gid;
+                &owned_gid
+            };
+            gmail
+                .list_threads(
+                    ThreadQuery {
+                        q: None,
+                        label_id: Some(wire_label),
+                        include_spam_trash: *include_spam_trash,
+                        max_results: Some(LISTING_PAGE_SIZE),
+                        page_token,
+                    },
+                    GmailPriority::P3,
+                )
+                .await
+        }
+    }
+}
+
+async fn resolve_or_fetch_hit(
+    slot: &AccountSlot,
+    gmail: &Gmail,
+    gtid: &GmailThreadId,
+) -> Result<Option<ThreadId>, GmailError> {
+    if let Some(tid) = slot
+        .pool
+        .with(|db| db.thread_by_gmail(slot.account, gtid))
+        .ok()
+        .flatten()
+    {
+        return Ok(Some(tid));
+    }
+    fetch_and_ingest_thread(
+        slot,
+        gmail,
+        gtid,
+        IngestOpts {
+            format: Format::Metadata,
+            priority: GmailPriority::P3,
+            notify_new_mail: false,
+            save_attachments: false,
+        },
+    )
+    .await
+    .map(|r| r.thread_id)
+}
+
+struct LoadedPage {
+    hits: Vec<ThreadId>,
+    next: Option<PageToken>,
+}
+
+async fn load_listing_page(
+    slot: &AccountSlot,
+    gmail: &Gmail,
+    query: &RemoteQuery,
+    page_token: Option<&PageToken>,
+) -> Result<LoadedPage, GmailError> {
+    let page = fetch_listing_page(gmail, &slot.pool, slot.account, query, page_token).await?;
+    let mut hits = Vec::with_capacity(page.threads.len());
+    for tref in page.threads {
+        match resolve_or_fetch_hit(slot, gmail, &tref.id).await {
+            Ok(Some(tid)) => hits.push(tid),
+            Err(err) if err.is_transient() || err.is_auth_failed() => {
+                return Err(err);
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(LoadedPage {
+        hits,
+        next: page.next_page_token,
+    })
+}
+
+async fn wait_for_online(
+    rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel: &CancellationToken,
+) -> bool {
+    loop {
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            res = rx.changed() => {
+                if res.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}

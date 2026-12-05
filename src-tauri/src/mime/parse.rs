@@ -9,7 +9,7 @@ use mail_parser::HeaderForm;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
-use crate::domain::{Addr, DraftId, GmailAttachmentId, Millis};
+use crate::model::{Addr, DraftId, GmailAttachmentId, Millis};
 
 use super::html::{RawBody, collect_cid_refs};
 

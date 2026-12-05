@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, de};
 
-use crate::domain::{
+use crate::mime::WirePart;
+use crate::model::{
     FilterId, GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, Millis, PageToken,
     SystemLabel,
 };
-use crate::mime::WirePart;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {

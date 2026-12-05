@@ -8,7 +8,7 @@ use mail_builder::headers::raw::Raw;
 use mail_builder::mime::MimePart;
 use thiserror::Error;
 
-use crate::domain::{Addr, DraftId, Millis, is_forward_subject};
+use crate::model::{Addr, DraftId, Millis, is_forward_subject};
 
 use super::html::html_to_plain;
 use super::parse::{DRAFT_HEADER, is_draft_token, is_message_id};

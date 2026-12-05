@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sm_fake_gmail::{Answer, FakeMessage, Fault, Matcher, NewAttachment, NewMessage};
 
+use crate::db::{Priority as StorePriority, StoreError, with_write_tx};
 use crate::gmail::RefreshToken;
-use crate::store::{Priority as StorePriority, StoreError, with_write_tx};
 
 use super::server::{ServerState, SignInDirective};
 
@@ -783,7 +783,7 @@ async fn forget_token(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<EmailBody>,
 ) -> Response {
-    crate::core::log_err("delete test token", state.tokens().delete(&body.email));
+    crate::engine::log_err("delete test token", state.tokens().delete(&body.email));
     Json(Value::Null).into_response()
 }
 
@@ -1142,7 +1142,7 @@ async fn create_draft_folder(
 async fn block_draft_folders(State(state): State<Arc<ServerState>>) -> Response {
     let root = state.data_dir.join("drafts");
     if root.is_dir() {
-        crate::core::log_err(
+        crate::engine::log_err(
             "remove draft folder before blocking",
             std::fs::remove_dir_all(&root),
         );

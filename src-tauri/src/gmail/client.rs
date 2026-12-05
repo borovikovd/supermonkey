@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::domain::{
+use crate::mime::{WireBody, decode_base64_lenient};
+use crate::model::{
     FilterId, GmailAttachmentId, GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId,
     PageToken, SystemLabel,
 };
-use crate::mime::{WireBody, decode_base64_lenient};
 
 use super::http::{GmailError, HttpClient, Outcome, ReadResponse};
 use super::oauth::Tokens;

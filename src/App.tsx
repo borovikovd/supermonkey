@@ -1,29 +1,29 @@
 import { useEffect, useRef } from "react";
 import { Toaster } from "sonner";
 
-import { Composer } from "./compose/Composer";
-import { composerKind, useComposeState } from "./compose/session";
-import { followAccounts } from "./navigation";
-import { useChrome } from "./store/chrome";
+import { Composer } from "./features/compose/Composer";
+import { composerKind, useComposeState } from "./commands/compose-session";
+import { followAccounts } from "./commands/navigation";
+import { useChrome } from "./state/chrome";
 import {
   listQuery,
   useAppState,
   useNeedsSignin,
   useWatchAccount,
   useWatchList,
-} from "./store/queries";
-import { FirstRun, SignInAgain } from "./ui/AuthScreens";
-import { ConversationView } from "./ui/ConversationView";
-import { HintBar } from "./ui/HintBar";
-import { ListView } from "./ui/ListView";
-import { clearBodyCache } from "./ui/MessageFrame";
-import { Palette } from "./ui/Palette";
-import { Prefetch } from "./ui/Prefetch";
-import { Rail } from "./ui/Rail";
-import { Sheets } from "./ui/Sheets";
-import { SendToasts } from "./ui/SendToasts";
-import { SearchTips } from "./ui/SearchTips";
-import { TopBar } from "./ui/TopBar";
+} from "./state/queries";
+import { FirstRun, SignInAgain } from "./features/shell/AuthScreens";
+import { ConversationView } from "./features/conversation/ConversationView";
+import { HintBar } from "./features/shell/HintBar";
+import { ListView } from "./features/list/ListView";
+import { clearBodyCache } from "./features/conversation/MessageFrame";
+import { Palette } from "./features/overlays/Palette";
+import { Prefetch } from "./features/conversation/Prefetch";
+import { Rail } from "./features/shell/Rail";
+import { Sheets } from "./features/overlays/Sheets";
+import { SendToasts } from "./features/overlays/SendToasts";
+import { SearchTips } from "./features/shell/SearchTips";
+import { TopBar } from "./features/shell/TopBar";
 
 function AccountSubs({ account }: { account: number }) {
   useWatchAccount(account);

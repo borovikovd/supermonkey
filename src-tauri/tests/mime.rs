@@ -1,12 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
-use supermonkey_lib::domain::GmailAttachmentId;
 use supermonkey_lib::mime::{
     CidImages, WireBody, WireHeader, WirePart, data_images_to_cid, decode_encoded_words,
     html_to_text, is_valid_email, list_unsubscribe, parse_address_list, parse_message,
     sanitize_html, split_quoted_history, text_to_html,
 };
+use supermonkey_lib::model::GmailAttachmentId;
 
 #[derive(Deserialize)]
 struct AddrCase {
@@ -405,8 +405,8 @@ fn pictures_in_the_body_and_in_the_quote_get_different_content_ids() {
 
 #[test]
 fn outgoing_mime_round_trip_preserves_headers_attachments_and_unique_cids() {
-    use supermonkey_lib::domain::{Addr, DraftId, Millis};
     use supermonkey_lib::mime::{DRAFT_HEADER, OutAttachment, Outgoing, build_mime};
+    use supermonkey_lib::model::{Addr, DraftId, Millis};
 
     let pic_a = STANDARD.encode(b"png-bytes-a");
     let pic_b = STANDARD.encode(b"png-bytes-b");

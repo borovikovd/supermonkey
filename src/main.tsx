@@ -2,12 +2,12 @@ import { createRoot } from "react-dom/client";
 
 import "./theme.css";
 import { App } from "./App";
-import { closeComposers, closeGoneReplies } from "./compose/session";
-import { inTauri, onEvent, pendingWork, quitNow, whenCommitted } from "./ipc/client";
-import { installKeys } from "./keyboard/dispatch";
-import { openNotification, trackFocus } from "./navigation";
-import { useChrome } from "./store/chrome";
-import { startSession, useQueries } from "./store/queries";
+import { closeComposers, closeGoneReplies } from "./commands/compose-session";
+import { inTauri, onEvent, pendingWork, quitNow, whenCommitted } from "./api/client";
+import { installKeys } from "./commands/dispatch";
+import { openNotification, trackFocus } from "./commands/navigation";
+import { useChrome } from "./state/chrome";
+import { startSession, useQueries } from "./state/queries";
 
 if (import.meta.env.DEV || !inTauri)
   Object.assign(window, { __sm: { useChrome, useQueries, pending: pendingWork } });

@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 )]
 #[tokio::main]
 async fn main() {
-    supermonkey_lib::shell::logging::init();
+    supermonkey_lib::host::logging::init();
 
     let (port, now_ms) = parse_args();
     let dist_dir = resolve_dist_dir();

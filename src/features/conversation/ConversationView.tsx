@@ -1,0 +1,341 @@
+import { Check, Clock, File, Paperclip } from "lucide-react";
+import { useLayoutEffect, useRef } from "react";
+import { toast } from "sonner";
+
+import { Composer } from "../compose/Composer";
+import { composerOnScreen, useComposeState } from "../../commands/compose-session";
+import { resumeDraftById } from "../../commands/compose-start";
+import { errorText, openAttachment } from "../../api/client";
+import type { AttachmentInfo, DraftSummary, MessageSummary, OutboxRow } from "../../api/types";
+import { markReadOnOpen } from "../../commands/navigation";
+import { useChrome } from "../../state/chrome";
+import {
+  useAppState,
+  useConversation,
+  useQueries,
+  useWatchConversation,
+} from "../../state/queries";
+import { CommandButton } from "../shell/CommandButton";
+import { blocks } from "../../state/folds";
+import { formatTime } from "../shell/format";
+import { LoadingBody, MessageFrame } from "./MessageFrame";
+
+type Address = MessageSummary["from"];
+
+const name = (a: Address) => (a.me ? "Me" : a.name || a.email);
+
+const shortName = (a: Address) =>
+  a.me ? "Me" : (a.name ?? "").split(/\s+/)[0] || a.email.split("@")[0] || a.email;
+
+function recipients(m: MessageSummary): string {
+  const all = [...m.to, ...m.cc];
+  const seen = new Set<string>();
+  const others: string[] = [];
+  let me = false;
+  for (const a of all) {
+    const key = a.email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (a.me) me = true;
+    else others.push(shortName(a));
+  }
+  if (others.length === 0) return "";
+  const names = me ? [...others, "Me"] : others;
+  const last = names.pop();
+  return `to ${names.length > 0 ? `${names.join(", ")} & ${last}` : last}`;
+}
+
+function fullDate(ms: number) {
+  return new Date(ms).toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+const select = (id: number) => useChrome.getState().selectMessage(id);
+
+const toggle = (id: number) => useChrome.getState().toggleExpanded(id, true);
+
+export function ConversationView({ thread, trashMode }: { thread: number; trashMode: boolean }) {
+  useWatchConversation(thread, trashMode, true);
+  const data = useConversation(thread, trashMode);
+  const expandedArr = useChrome((s) => s.expanded);
+  const unfoldedArr = useChrome((s) => s.unfolded);
+  const expandAll = useChrome((s) => s.expandAll);
+  const selected = useChrome((s) => s.selectedMessage);
+  const inlineDraft = useComposeState((s) =>
+    s.onScreen?.thread === thread ? s.onScreen.draft : null,
+  );
+  const remoteImages = useAppState()?.settings.remoteImages ?? true;
+  const known = useRef<Set<number> | null>(null);
+  const latestRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    if (!data || data.gone) return;
+    const c = useChrome.getState();
+    const msgs = data.messages;
+    const latest = msgs.at(-1)?.id ?? null;
+    if (known.current === null) {
+      known.current = new Set(msgs.map((m) => m.id));
+      const expanded = msgs.filter((m) => m.unread).map((m) => m.id);
+      if (latest !== null) expanded.push(latest);
+      const onScreen = composerOnScreen();
+      const target =
+        onScreen?.thread === data.thread
+          ? (data.drafts.find((d) => d.id === onScreen.draft)?.target ?? null)
+          : null;
+      const initial = target !== null && msgs.some((m) => m.id === target) ? target : latest;
+      c.layoutConversation(expanded, initial);
+      latestRef.current = latest;
+      const firstUnread = msgs.find((m) => m.unread)?.id ?? latest;
+      requestAnimationFrame(() => {
+        if (composerOnScreen()?.thread === data.thread) return;
+        if (firstUnread !== null)
+          document
+            .querySelector(`[data-message="${firstUnread}"]`)
+            ?.scrollIntoView({ block: "start" });
+      });
+      return;
+    }
+    const seen = known.current;
+    const added = msgs.filter((m) => !seen.has(m.id));
+    for (const m of added) seen.add(m.id);
+    let expanded = c.expanded;
+    let sel = c.selectedMessage;
+    const fresh = added.filter((m) => m.id === latest || m.unread).map((m) => m.id);
+    if (fresh.length > 0) expanded = [...expanded, ...fresh];
+    if (latest !== latestRef.current && sel === latestRef.current) sel = latest;
+    if (sel !== null && !msgs.some((m) => m.id === sel)) sel = latest;
+    latestRef.current = latest;
+    if (expanded !== c.expanded || sel !== c.selectedMessage) c.layoutConversation(expanded, sel);
+    if (added.some((m) => m.unread) && document.hasFocus()) markReadOnOpen(thread, true);
+  }, [data, thread]);
+
+  if (!data) return <Opening thread={thread} />;
+  if (data.gone)
+    return (
+      <div className="flex flex-1 items-center justify-center text-text-2">
+        This conversation is gone.
+      </div>
+    );
+
+  const expanded = new Set(expandAll ? data.messages.map((m) => m.id) : expandedArr);
+  const unfolded = new Set(selected === null ? unfoldedArr : [...unfoldedArr, selected]);
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mr-auto reading-column max-w-reading min-w-content-min px-16 pt-2 pb-24">
+        <div className="mb-6 flex items-start gap-4">
+          <h1 className="selectable flex-1 text-subject">{data.subject || "(no subject)"}</h1>
+          <div className="flex h-8 shrink-0 items-center gap-1">
+            <CommandButton
+              command="done"
+              ariaLabel
+              className="flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
+            >
+              <Check size={16} strokeWidth={1.5} />
+            </CommandButton>
+            <CommandButton
+              command="snooze"
+              ariaLabel
+              className="flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
+            >
+              <Clock size={16} strokeWidth={1.5} />
+            </CommandButton>
+          </div>
+        </div>
+        {blocks(data.messages, expanded, unfolded).map((b) =>
+          b.type === "fold" ? (
+            <Fold key={`fold-${b.ids[0]}`} ids={b.ids} />
+          ) : (
+            <Message
+              key={b.m.id}
+              m={b.m}
+              expanded={expanded.has(b.m.id)}
+              selected={selected === b.m.id}
+              remoteImages={remoteImages}
+              quoteOpen={expandAll}
+            />
+          ),
+        )}
+        {data.outbox.map((o) => (
+          <PendingSend key={`ob${o.id}`} row={o} />
+        ))}
+        {data.drafts
+          .filter((d) => d.id !== inlineDraft)
+          .map((d) => (
+            <DraftStub key={d.id} draft={d} />
+          ))}
+        {inlineDraft !== null && <Composer key={inlineDraft} draft={inlineDraft} inline />}
+      </div>
+    </div>
+  );
+}
+
+function Fold({ ids }: { ids: number[] }) {
+  return (
+    <button onClick={() => useChrome.getState().unfold(ids)} className={`${ROW} text-text-2`}>
+      <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-fill px-1.5 text-hint font-medium text-text-2">
+        {ids.length}
+      </span>
+      older messages
+    </button>
+  );
+}
+
+function PendingSend({ row }: { row: OutboxRow }) {
+  const state = row.state === "sent" ? "Sent" : row.delayed ? "Email delayed" : "Sending";
+  return (
+    <div className="my-2 flex items-center gap-3 rounded-md bg-surface px-4 py-2 text-row">
+      <span className="font-medium">Me</span>
+      <span className="truncate text-text-2">{row.snippet}</span>
+      <span className="ml-auto text-hint text-accent">{state}</span>
+    </div>
+  );
+}
+
+function DraftStub({ draft }: { draft: DraftSummary }) {
+  return (
+    <button
+      onClick={() => resumeDraftById(draft.id)}
+      className="my-1 flex w-full items-center gap-3 rounded-md bg-surface px-4 py-2 text-left text-row hover:bg-fill-half"
+    >
+      <File size={14} strokeWidth={1.5} className="text-danger" />
+      <span className="font-medium text-danger">Draft</span>
+      <span className="truncate text-text-2">
+        {draft.snippet || (draft.kind === "forward" ? "Forward" : "Reply")}
+      </span>
+    </button>
+  );
+}
+
+const BLOCK = "relative bleed-x px-10";
+const ROW = `${BLOCK} flex h-12 items-center gap-3 text-left text-body hover:bg-fill-half`;
+const CARD = "rounded-sm bg-bg shadow-card hover:bg-bg";
+
+const Edge = () => (
+  <span className="absolute inset-y-0 left-0 w-0.75 rounded-l-sm bg-accent-edge" />
+);
+
+function Opening({ thread }: { thread: number }) {
+  const row = useQueries((s) => s.rows[String(thread)]);
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mr-auto reading-column max-w-reading min-w-content-min px-16 pt-2 pb-24">
+        <div className="mb-6 flex items-start gap-4">
+          <h1 className="selectable flex-1 text-subject">{row?.subject || "(no subject)"}</h1>
+        </div>
+        <div className={`${BLOCK} my-1 py-5`}>
+          {row && (
+            <div className="mb-3 flex w-full items-baseline gap-2 text-body">
+              <span className="truncate font-medium">{row.sender}</span>
+              <span className="tabular ml-auto shrink-0 text-row text-text-3">
+                {formatTime(row.time)}
+              </span>
+            </div>
+          )}
+          <LoadingBody snippet={row?.snippet ?? ""} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Message({
+  m,
+  expanded,
+  selected,
+  remoteImages,
+  quoteOpen,
+}: {
+  m: MessageSummary;
+  expanded: boolean;
+  selected: boolean;
+  remoteImages: boolean;
+  quoteOpen: boolean;
+}) {
+  if (!expanded) {
+    return (
+      <button
+        type="button"
+        data-message={m.id}
+        aria-expanded={false}
+        aria-current={selected || undefined}
+        onClick={() => toggle(m.id)}
+        className={`${ROW} ${selected ? CARD : ""}`}
+      >
+        {selected && <Edge />}
+        <span
+          className={`w-sender-narrow shrink-0 truncate ${m.unread ? "font-semibold" : "font-medium text-text-2"}`}
+        >
+          {name(m.from)}
+        </span>
+        <span className="flex-1 truncate text-text-2">{m.snippet}</span>
+        <span className="tabular shrink-0 text-time text-text-3">{formatTime(m.date)}</span>
+      </button>
+    );
+  }
+  const files = m.attachments.filter((a) => !a.inline);
+  const to = recipients(m);
+  return (
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- a pointer shortcut for n / p
+    <div
+      data-message={m.id}
+      aria-current={selected || undefined}
+      className={`${BLOCK} my-1 py-5 ${selected ? CARD : ""}`}
+      onMouseDown={() => select(m.id)}
+    >
+      {selected && <Edge />}
+      <button
+        type="button"
+        aria-expanded
+        className="mb-3 flex w-full items-baseline gap-2 text-left text-body"
+        onClick={() => toggle(m.id)}
+      >
+        <span className="truncate font-medium">
+          {name(m.from)}
+          {to && ` ${to}`}
+        </span>
+        <span title={fullDate(m.date)} className="tabular ml-auto shrink-0 text-row text-text-3">
+          {formatTime(m.date)}
+        </span>
+      </button>
+      <div className="selectable">
+        <MessageFrame
+          id={m.id}
+          hasBody={m.hasBody}
+          snippet={m.snippet}
+          onSelect={select}
+          remoteImages={remoteImages}
+          quoteOpen={quoteOpen}
+        />
+      </div>
+      {files.length > 0 && <Attachments files={files} />}
+    </div>
+  );
+}
+
+function Attachments({ files }: { files: AttachmentInfo[] }) {
+  return (
+    <div className="mt-3 flex flex-wrap gap-2">
+      {files.map((a) => (
+        <button
+          key={a.id}
+          onClick={() => {
+            openAttachment(a.id).catch((err: unknown) => {
+              toast.error(`Couldn't open ${a.filename}: ${errorText(err)}`);
+            });
+          }}
+          className="flex items-center gap-2 rounded-md border border-border px-2 py-1 text-row hover:bg-fill-half"
+        >
+          <Paperclip size={12} strokeWidth={1.5} className="text-text-3" />
+          <span className="max-w-filename truncate">{a.filename}</span>
+          <span className="text-hint text-text-3">{Math.max(1, Math.round(a.size / 1024))} KB</span>
+        </button>
+      ))}
+    </div>
+  );
+}

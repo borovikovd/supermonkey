@@ -34,3 +34,32 @@ test("every UI dependency is imported by the UI, or is a peer of one that is", (
   });
   expect(unused).toEqual([]);
 });
+
+const TS_LAYERS: Record<string, readonly string[]> = {
+  api: ["bindings"],
+  state: ["api", "bindings"],
+  commands: ["api", "state", "bindings"],
+  features: ["api", "state", "commands", "bindings"],
+};
+
+test("UI modules follow the strict api -> state -> commands -> features DAG", () => {
+  const srcRoot = path.join(root, "src");
+  const violations: string[] = [];
+  for (const file of sources(srcRoot, [".ts", ".tsx"])) {
+    const rel = path.relative(srcRoot, file).replaceAll("\\", "/");
+    const layer = rel.split("/")[0] ?? "";
+    const allowed = TS_LAYERS[layer];
+    if (!allowed) continue;
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(/(?:import|export)\s+[\s\S]*?\s+from\s+["'](\.[^"']+)["']/g)) {
+      const spec = m[1];
+      if (!spec) continue;
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
+      const targetLayer = target.split("/")[0] ?? "";
+      if (targetLayer !== layer && !allowed.includes(targetLayer)) {
+        violations.push(`${rel} -> ${target} (${layer} cannot import ${targetLayer})`);
+      }
+    }
+  }
+  expect(violations).toEqual([]);
+});

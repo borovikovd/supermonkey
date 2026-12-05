@@ -16,13 +16,13 @@ use serde::Serialize;
 use sm_fake_gmail::{FakeGmail, FakeUser};
 use tempfile::TempDir;
 
-use crate::core::{Clock, Core, CoreConfig, CoreError, Notification, Platform, log_err};
-use crate::domain::{Millis, ThreadId};
+use crate::db::{Priority as StorePriority, StoreError};
+use crate::engine::{Clock, Core, CoreConfig, CoreError, Notification, Platform, log_err};
 use crate::gmail::{HttpClient, OAuthConfig, QuotaConfig, TokenFile, Units};
-use crate::ipc::AppEvent;
-use crate::session::web::{BridgeState, WebEvents, router as web_router};
-use crate::session::{Host, Session};
-use crate::store::{Priority as StorePriority, StoreError};
+use crate::host::session::{Host, Session};
+use crate::host::web::{BridgeState, WebEvents, router as web_router};
+use crate::model::ipc::AppEvent;
+use crate::model::{Millis, ThreadId};
 
 use super::control;
 
@@ -283,7 +283,7 @@ impl ServerState {
             .map(|(_, gid)| gid.0)
     }
 
-    pub fn lookup_account_email(&self, account: crate::domain::AccountId) -> Option<String> {
+    pub fn lookup_account_email(&self, account: crate::model::AccountId) -> Option<String> {
         let session = self.bridge.session()?;
         session
             .core()

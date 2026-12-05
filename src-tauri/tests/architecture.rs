@@ -88,8 +88,8 @@ fn module_and_external_crate_boundaries_hold() {
 
         if mentions_crate(prod, "rusqlite") {
             assert_eq!(
-                top, "store",
-                "rusqlite may only be used in store/ (found in {rel})"
+                top, "db",
+                "rusqlite may only be used in db/ (found in {rel})"
             );
         }
         if mentions_crate(prod, "reqwest") {
@@ -99,36 +99,32 @@ fn module_and_external_crate_boundaries_hold() {
             );
         }
         if mentions_crate(prod, "tauri") {
-            assert_eq!(
-                top, "shell",
-                "tauri may only be used in shell/ (found in {rel})"
+            assert!(
+                top == "host" && rel != "host/session.rs" && rel != "host/web.rs",
+                "tauri may only be used in native host/ files (found in {rel})"
             );
         }
         if mentions_crate(prod, "axum") {
             assert!(
-                rel == "session/web.rs"
+                rel == "host/web.rs"
                     || top == "testkit"
                     || rel == "bin/e2e_server.rs"
-                    || rel == "shell/mod.rs",
-                "axum may only be used in session/web.rs, shell/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
+                    || rel == "host/mod.rs",
+                "axum may only be used in host/web.rs, host/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
             );
         }
 
         match top {
-            "domain" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
+            "model" => {
+                for forbidden in ["mime", "gmail", "db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "domain/ must not depend on {forbidden} (found in {rel})"
+                        "model/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
             "mime" => {
-                for forbidden in [
-                    "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
+                for forbidden in ["gmail", "db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
                         "mime/ must not depend on {forbidden} (found in {rel})"
@@ -136,46 +132,34 @@ fn module_and_external_crate_boundaries_hold() {
                 }
             }
             "gmail" => {
-                for forbidden in ["store", "ipc", "core", "session", "shell", "testkit"] {
+                for forbidden in ["db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
                         "gmail/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "store" => {
-                for forbidden in [
-                    "mime", "gmail", "ipc", "core", "session", "shell", "testkit",
-                ] {
+            "db" => {
+                for forbidden in ["mime", "gmail", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "store/ must not depend on {forbidden} (found in {rel})"
+                        "db/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "ipc" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "core", "session", "shell", "testkit",
-                ] {
+            "engine" => {
+                for forbidden in ["host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "ipc/ must not depend on {forbidden} (found in {rel})"
+                        "engine/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "core" => {
-                for forbidden in ["session", "shell", "testkit"] {
+            "host" if rel == "host/session.rs" || rel == "host/web.rs" => {
+                for forbidden in ["mime", "gmail", "db", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "core/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "session" => {
-                for forbidden in ["mime", "gmail", "store", "shell", "testkit"] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "session/ must not depend on {forbidden} (found in {rel})"
+                        "{rel} must not depend on {forbidden}"
                     );
                 }
             }

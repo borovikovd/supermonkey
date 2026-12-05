@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
-use supermonkey_lib::domain::{Rev, SettingKey};
-use supermonkey_lib::store::{Priority, ReadPool, SCHEMA_VERSION, StoreError, Writer, open_writer};
+use supermonkey_lib::db::{Priority, ReadPool, SCHEMA_VERSION, StoreError, Writer, open_writer};
+use supermonkey_lib::model::{Rev, SettingKey};
 
 #[test]
 fn writer_savepoints_rollbacks_panics_rev_and_idempotent_stop() {
@@ -68,7 +68,7 @@ fn writer_savepoints_rollbacks_panics_rev_and_idempotent_stop() {
     clippy::unwrap_used,
     reason = "test helper closure preserves higher-ranked lifetime over Db<'_>"
 )]
-fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::store::AccountRecord> {
+fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::db::AccountRecord> {
     pool.with(|db| db.accounts()).unwrap()
 }
 
