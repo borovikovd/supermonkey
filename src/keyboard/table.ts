@@ -24,8 +24,8 @@ import {
   type ComposeState,
 } from "../compose/session";
 import { notSent, resumeDraftById, startCompose, startReply } from "../compose/start";
-import { addAccount, act, subIdFor } from "../ipc/bridge";
-import type { View } from "../ipc/types";
+import { addAccount, queueSetSetting } from "../ipc/client";
+import type { ConversationData, View } from "../ipc/types";
 import {
   closeConversation,
   closeSearch,
@@ -40,16 +40,16 @@ import {
   switchAccountAt,
 } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { conversationData, listKey } from "../store/current";
-import { useMirror } from "../store/mirror";
 import {
-  accountSummary,
-  appState,
+  convKey,
+  listQuery,
+  listQueryKey,
   undoTarget,
+  useQueries,
   viewLabel,
   viewList,
-  type MirrorState,
-} from "../store/mirror-core";
+  type QueryState,
+} from "../store/queries";
 import { STATIC_VIEWS, type StaticViewCommand } from "../store/views";
 import { reportSignIn, signInAgainOnScreen } from "../ui/AuthScreens";
 import { bindingChips, bindingText, chordMatches, parseBinding, type Binding } from "./keymap";
@@ -92,19 +92,19 @@ export type Ctx = {
 
 type ChromeState = ReturnType<typeof useChrome.getState>;
 
-let cached: { chrome: ChromeState; mirror: MirrorState; compose: ComposeState; ctx: Ctx } | null =
+let cached: { chrome: ChromeState; queries: QueryState; compose: ComposeState; ctx: Ctx } | null =
   null;
 
-function contextOf(chrome: ChromeState, mirror: MirrorState, compose: ComposeState): Ctx {
-  if (cached?.chrome === chrome && cached.mirror === mirror && cached.compose === compose) {
+function contextOf(chrome: ChromeState, queries: QueryState, compose: ComposeState): Ctx {
+  if (cached?.chrome === chrome && cached.queries === queries && cached.compose === compose) {
     return cached.ctx;
   }
   const { account } = chrome;
   const cur = account === null ? undefined : chrome.perAccount[account];
-  const app = appState(mirror);
-  const summary = account === null ? null : accountSummary(mirror, account);
-  const subId = account !== null && cur ? subIdFor(listKey(account, cur.where)) : undefined;
-  const entries = subId ? viewList(mirror, subId).ids : [];
+  const app = queries.app;
+  const summary = account === null ? null : (queries.accounts[account] ?? null);
+  const lk = account !== null && cur ? listQueryKey(listQuery(account, cur.where)) : null;
+  const entries = lk ? viewList(queries, lk).ids : [];
   const shown = new Set(entries.map((e) => e.key));
   const view = cur?.where.kind === "view" ? cur.where.view : null;
   const screen = cur?.screen ?? { kind: "list" as const };
@@ -121,7 +121,7 @@ function contextOf(chrome: ChromeState, mirror: MirrorState, compose: ComposeSta
   const splits = new Set(entries.map((e) => e.split).filter((s) => s !== null)).size;
   const open =
     screen.kind === "conversation"
-      ? conversationData(mirror, screen.thread, screen.trashMode)
+      ? (queries.conversations[convKey(screen.thread, screen.trashMode)] ?? null)
       : null;
   const ctx: Ctx = {
     account,
@@ -141,24 +141,24 @@ function contextOf(chrome: ChromeState, mirror: MirrorState, compose: ComposeSta
     selection: chrome.selection.length > 0,
     loaded: open !== null,
     gone: open?.gone ?? false,
-    undo: account !== null && undoTarget(mirror, account) !== null,
+    undo: account !== null && undoTarget(queries, account) !== null,
     labels: summary?.labels.some((l) => !l.system) ?? false,
     accounts: app?.accounts.length ?? 0,
     muted: summary?.account.muted ?? false,
   };
-  cached = { chrome, mirror, compose, ctx };
+  cached = { chrome, queries, compose, ctx };
   return ctx;
 }
 
 export function context(): Ctx {
-  return contextOf(useChrome.getState(), useMirror.getState(), composeState());
+  return contextOf(useChrome.getState(), useQueries.getState(), composeState());
 }
 
 export function useCtx(): Ctx {
   const chrome = useChrome((s) => s);
-  const mirror = useMirror((s) => s);
+  const queries = useQueries((s) => s);
   const compose = useComposeState((s) => s);
-  return contextOf(chrome, mirror, compose);
+  return contextOf(chrome, queries, compose);
 }
 
 const mailScreen = (c: Ctx) => c.account !== null && !c.signedOut && c.composer === null;
@@ -510,7 +510,7 @@ const DEFS = {
     when: anyScreen,
     run: (c) => {
       if (c.account !== null)
-        act({ type: "setSetting", setting: "muted", account: c.account, on: !c.muted });
+        void queueSetSetting({ setting: "muted", account: c.account, on: !c.muted });
     },
   },
   settings: {
@@ -777,13 +777,10 @@ export type CommandId = keyof typeof DEFS | StaticViewCommand | ComposeFocusComm
 
 export type Command = Def & { id: string; scope: Scope; bindings: Binding[] };
 
-function withConversation(
-  c: Ctx,
-  run: (data: NonNullable<ReturnType<typeof conversationData>>) => void,
-) {
+function withConversation(c: Ctx, run: (data: ConversationData) => void) {
   const screen = useChrome.getState().current()?.screen;
   if (c.screen !== "conversation" || screen?.kind !== "conversation") return;
-  const data = conversationData(useMirror.getState(), screen.thread, screen.trashMode);
+  const data = useQueries.getState().conversations[convKey(screen.thread, screen.trashMode)];
   if (data) run(data);
 }
 
@@ -863,11 +860,11 @@ export function sheet(): { group: (typeof GROUPS)[number]; commands: Command[] }
 
 function subscribeCtx(onStoreChange: () => void) {
   const unsubChrome = useChrome.subscribe(onStoreChange);
-  const unsubMirror = useMirror.subscribe(onStoreChange);
+  const unsubQueries = useQueries.subscribe(onStoreChange);
   const unsubCompose = subscribeCompose(onStoreChange);
   return () => {
     unsubChrome();
-    unsubMirror();
+    unsubQueries();
     unsubCompose();
   };
 }

@@ -792,6 +792,7 @@ impl WriteTx<'_> {
             &msg.subject,
             existing_body.as_deref().unwrap_or(&msg.snippet),
         )?;
+        self.record().thread(account, thread);
         self.touch(Some(account), Table::Messages);
         Ok(msg_id)
     }
@@ -914,6 +915,7 @@ impl WriteTx<'_> {
             params![msg_id, encoded, is_live, rev],
             "set message labels",
         )?;
+        self.record().thread(msg.account, msg.thread);
         self.touch(Some(msg.account), Table::Messages);
         Ok(Some(msg.thread))
     }

@@ -1,31 +1,26 @@
-mod actions;
-mod subs;
 mod types;
 
 use std::fmt;
-use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
 use crate::domain::{
-    AccountId, ActionNo, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId,
-    Rev, SplitId, SubId, ThreadId, UndoEntryId,
+    AccountId, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId, Rev, SplitId,
+    ThreadId, UndoEntryId,
 };
 
 pub use crate::domain::{
     Addr, DraftKind, ModifyKind, NoticeKind, OutboxState, PinKind, SplitKind, SyncStatus, View,
 };
-pub use actions::{
-    Action, ModifyAction, NumberedAction, Setting, SnoozeChange, Submitted, Unreadable,
-};
-pub use subs::{ChannelMessage, RejectReason, Rejection, SubKey, SubUpdate};
 pub use types::{
-    AccountInfo, AccountSummary, AppState, AttachmentInfo, ConversationData, DraftAttachment,
-    DraftFields, DraftSave, DraftState, DraftSummary, GlobalSettings, LabelInfo, ListEntry,
-    ListMove, ListRow, MessageAddr, MessageBody, MessageSummary, Notice, OutboxRow, SendAs,
-    SplitInfo, UndoEntryInfo, avatar_hue,
+    AccountInfo, AccountSummary, AppState, AttachmentInfo, BlockResult, BlockedSender,
+    BlockedSenders, ContactSuggestion, ConversationData, DbChanged, DraftAttachment, DraftFields,
+    DraftSave, DraftState, DraftSummary, GlobalSettings, LabelInfo, LaunchInfo, ListEntry,
+    ListQuery, ListRow, ListSnapshot, MessageAddr, MessageBody, MessageSummary, ModifyAction,
+    Notice, OutboxRow, SendAs, Setting, SnoozeChange, SnoozeChoice, SplitInfo, UndoEntryInfo,
+    Unsubscribed, avatar_hue,
 };
 
 macro_rules! impl_ts_primitive {
@@ -58,11 +53,10 @@ impl_ts_primitive!(
     NoticeId,
     AttachmentId,
     Rev,
-    ActionNo,
     Millis
 );
 
-impl_ts_primitive!("string": DraftId, SubId, LabelId);
+impl_ts_primitive!("string": DraftId, LabelId);
 
 macro_rules! commands {
     ($(
@@ -76,9 +70,6 @@ macro_rules! commands {
                 #[serde(rename_all = "camelCase")]
                 $command {
                     $($(#[$attr])* $arg: $ty,)*
-                    #[serde(skip)]
-                    #[ts(skip)]
-                    reply: Replier<$reply>,
                 },
             )+
         }
@@ -111,31 +102,77 @@ macro_rules! commands {
 
 commands! {
     Connect {} -> LaunchInfo;
-    Submit {
-        #[ts(as = "Vec<NumberedAction>")]
-        actions: Vec<Submitted>,
+    GetAppState {} -> AppState;
+    GetAccountSummary { account: AccountId } -> Option<AccountSummary>;
+    GetList { key: ListQuery } -> ListSnapshot;
+    WatchListing { key: ListQuery } -> ();
+    UnwatchListing { key: ListQuery } -> ();
+    MoreResults { key: ListQuery } -> ();
+    GetConversation {
+        thread: ThreadId,
+        trash_mode: bool,
+        open: bool,
+    } -> ConversationData;
+    CloseConversation {
+        thread: ThreadId,
+        open: bool,
     } -> ();
+    OpenDraft { draft: DraftId } -> DraftState;
+    GetDraft { draft: DraftId } -> DraftState;
     FetchRows {
         drafts: bool,
         keys: Vec<String>,
     } -> Vec<ListRow>;
-    GetBodies {
-        ids: Vec<MessageId>,
-    } -> Vec<MessageBody>;
+    GetBodies { ids: Vec<MessageId> } -> Vec<MessageBody>;
     Autocomplete {
         account: AccountId,
         query: String,
     } -> Vec<ContactSuggestion>;
-    AddAccount {} -> AccountId;
-    SignInAgain {
+    SnoozeOptions { text: String } -> Vec<SnoozeChoice>;
+    ModifyThreads { action: ModifyAction } -> Option<UndoEntryId>;
+    CreateLabel {
         account: AccountId,
+        id: LabelId,
+        name: String,
+        apply: Option<ModifyAction>,
+    } -> Option<UndoEntryId>;
+    Undo {
+        account: AccountId,
+        entry: Option<UndoEntryId>,
+    } -> bool;
+    SaveDraft {
+        draft: DraftId,
+        save: DraftSave,
     } -> ();
-    OpenAttachment {
-        attachment: AttachmentId,
+    CloseComposer { draft: DraftId } -> ();
+    SendDraft { draft: DraftId } -> UndoEntryId;
+    DiscardDraft { draft: DraftId } -> ();
+    CloseToast { outbox: OutboxId } -> ();
+    AckNotice { notice: NoticeId } -> ();
+    SetSetting { setting: Setting } -> ();
+    PinSplit {
+        account: AccountId,
+        kind: PinKind,
+        value: String,
+        split: SplitId,
+    } -> UndoEntryId;
+    SaveSplits {
+        account: AccountId,
+        splits: Vec<SplitInfo>,
+        #[ts(type = "number[]")]
+        deleted: Vec<SplitId>,
     } -> ();
-    OpenUrl {
-        url: String,
-    } -> ();
+    RemoveAccount { account: AccountId } -> ();
+    AddAccount {} -> AccountId;
+    SignInAgain { account: AccountId } -> ();
+    AddAttachment {
+        draft: DraftId,
+        filename: String,
+        mime_type: String,
+        data: String,
+    } -> DraftAttachment;
+    OpenAttachment { attachment: AttachmentId } -> ();
+    OpenUrl { url: String } -> ();
     Unsubscribe {
         account: AccountId,
         thread: ThreadId,
@@ -145,9 +182,7 @@ commands! {
         thread: ThreadId,
         domain: bool,
     } -> BlockResult;
-    BlockedSenders {
-        account: AccountId,
-    } -> BlockedSenders;
+    BlockedSenders { account: AccountId } -> BlockedSenders;
     Unblock {
         account: AccountId,
         id: String,
@@ -156,72 +191,39 @@ commands! {
         account: AccountId,
         thread: ThreadId,
     } -> Vec<ThreadId>;
-    AddAttachment {
-        draft: DraftId,
-        filename: String,
-        mime_type: String,
-        data: String,
-    } -> DraftAttachment;
     QuitNow {} -> ();
     PerfReport {
         action: String,
         ms: f64,
         budget: f64,
     } -> ();
-    SnoozeOptions {
-        text: String,
-    } -> Vec<SnoozeChoice>;
 }
 
 impl Command {
-    pub fn parse(name: &str, args: Value) -> Result<Self, String> {
+    pub fn parse(name: &str, args: Value) -> Result<Self, CommandError> {
         let invoke = serde_json::Map::from_iter([
             ("command".to_owned(), Value::String(name.to_owned())),
             ("args".to_owned(), args),
         ]);
-        Self::deserialize(Value::Object(invoke)).map_err(|e| format!("{name}: {e}"))
-    }
-}
-
-pub struct Replier<T>(PhantomData<fn(T)>);
-
-impl<T> fmt::Debug for Replier<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Replier")
-    }
-}
-
-impl<T> Default for Replier<T> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<T: Serialize> Replier<T> {
-    #[expect(
-        clippy::unused_self,
-        reason = "replying consumes the replier so each command answers once"
-    )]
-    pub fn send(self, value: T) -> Result<Reply, serde_json::Error> {
-        serde_json::to_value(value).map(Reply)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reply(Value);
-
-impl Reply {
-    #[must_use]
-    pub fn into_json(self) -> Value {
-        self.0
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "serde error can quote user text, which must never reach logs or UI"
+        )]
+        Self::deserialize(Value::Object(invoke)).map_err(|_| CommandError {
+            kind: ErrorKind::Other,
+            message: "Couldn't do that because of a bug in Supermonkey".to_owned(),
+            split: None,
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CommandError {
     pub kind: ErrorKind,
     pub message: String,
+    pub split: Option<SplitId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -230,13 +232,15 @@ pub struct CommandError {
 pub enum ErrorKind {
     SignInCancelled,
     DraftGone,
+    SplitRule,
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(tag = "event", content = "payload", rename_all = "kebab-case")]
 #[ts(export)]
 pub enum AppEvent {
+    DbChanged(DbChanged),
     NotificationOpen {
         account: AccountId,
         thread: Option<ThreadId>,
@@ -258,64 +262,4 @@ impl AppEvent {
             .unwrap_or_default();
         Ok((name, payload))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct LaunchInfo {
-    pub last_action: ActionNo,
-    pub debug: bool,
-    pub max_attachment_bytes: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ContactSuggestion {
-    pub name: String,
-    pub email: String,
-    pub match_field: String,
-    pub match_start: u32,
-    pub match_end: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct SnoozeChoice {
-    pub label: String,
-    pub at: Millis,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export)]
-pub enum Unsubscribed {
-    OneClick { sender: String },
-    Emailed { sender: String },
-    OpenedPage { sender: String },
-    NoLink { sender: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export)]
-pub enum BlockResult {
-    Blocked { from: String },
-    NeedsPermission,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct BlockedSender {
-    pub id: String,
-    pub from: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[ts(export)]
-pub enum BlockedSenders {
-    List { senders: Vec<BlockedSender> },
-    NeedsPermission,
 }

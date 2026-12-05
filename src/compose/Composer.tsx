@@ -10,7 +10,7 @@ import type { DraftAttachment } from "../ipc/types";
 import { command, keyText, shortHintOf, useCommand } from "../keyboard/table";
 import { openPalette } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { useAppState, useDraft } from "../store/hooks";
+import { useAppState, useDraft } from "../store/queries";
 import { UntrustedFrame } from "../ui/UntrustedFrame";
 import { RecipientField, formatAddr, type RecipientHandle } from "./RecipientField";
 import {

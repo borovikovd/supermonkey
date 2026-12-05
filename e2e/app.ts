@@ -7,9 +7,8 @@ type PagePending = {
   invokes: number;
   signIns: number;
   timers: number;
-  buffered: number;
+  queued: number;
   rev: number;
-  ack: number;
 };
 
 declare global {
@@ -25,7 +24,7 @@ const PAGE_PENDING = `(async () => {
   return window.__sm.pending();
 })()`;
 
-const NAVIGATING: PagePending = { invokes: 1, signIns: 0, timers: 0, buffered: 0, rev: 0, ack: 0 };
+const NAVIGATING: PagePending = { invokes: 1, signIns: 0, timers: 0, queued: 0, rev: 0 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -163,10 +162,9 @@ export class App {
       page === null ||
       (page.invokes === 0 &&
         page.timers === 0 &&
-        page.buffered === 0 &&
+        page.queued === 0 &&
         page.signIns <= core.signIns &&
-        page.rev >= core.rev &&
-        page.ack >= core.ack);
+        page.rev >= core.rev);
     const seen = idle ? JSON.stringify([core, page]) : "";
     if (idle && seen === previous) return;
     if (Date.now() > deadline) {
@@ -227,12 +225,12 @@ export class App {
   }
 
   async park(
-    cmd: string,
+    cmd: string | RegExp,
     which: (body: string) => boolean = () => true,
   ): Promise<() => Promise<void>> {
     const parked: Route[] = [];
     let open = false;
-    const url = new RegExp(`/invoke/${cmd}$`);
+    const url = typeof cmd === "string" ? new RegExp(`/invoke/${cmd}$`) : cmd;
     await this.page.route(url, async (route) => {
       if (open || !which(route.request().postData() ?? "")) await route.continue();
       else parked.push(route);

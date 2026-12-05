@@ -29,7 +29,7 @@ pub use queues::{
 };
 pub use sql::Db;
 
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 pub const SEARCH_LIMIT: usize = 500;
 pub const CANDIDATE_LIMIT: usize = 5_000;
 pub const UNDO_KEPT: usize = 50;

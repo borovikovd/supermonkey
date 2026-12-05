@@ -1,9 +1,8 @@
-import { fetchRows } from "../ipc/bridge";
+import { fetchRows } from "../ipc/client";
 import type { ConversationData } from "../ipc/types";
 import { focusOf, formerNeighbor, highlight, openConversation, visibleSplits } from "../navigation";
 import { toggled, useChrome } from "../store/chrome";
-import { currentListView, currentView, rowOf, visibleIds } from "../store/current";
-import { useMirror } from "../store/mirror";
+import { currentListView, currentView, putRows, rowOf, visibleIds } from "../store/queries";
 import { blocks } from "../ui/folds";
 
 const chrome = () => useChrome.getState();
@@ -89,7 +88,7 @@ export function selectAll(fromHere: boolean) {
   const missing = keys.filter((k) => !rowOf(k));
   if (missing.length === 0) return;
   fetchRows(false, missing)
-    .then((rows) => useMirror.getState().putRows(rows))
+    .then(putRows)
     .catch((err: unknown) => console.warn("rows of the selection", err));
 }
 

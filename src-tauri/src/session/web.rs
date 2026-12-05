@@ -15,11 +15,12 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use futures_util::stream;
 use parking_lot::RwLock;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::core::ChannelSink;
-use crate::ipc::{AppEvent, ChannelMessage};
+use crate::core::CoreError;
+use crate::ipc::{AppEvent, Command, CommandError};
 
 use super::Session;
 
@@ -27,9 +28,9 @@ const SSE_BUFFER: usize = 512;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-pub enum SseFrame {
-    Channel(String),
-    Event { name: String, data: String },
+pub struct SseFrame {
+    pub name: String,
+    pub data: String,
 }
 
 #[derive(Clone)]
@@ -56,21 +57,11 @@ impl WebEvents {
         Self { tx }
     }
 
-    #[must_use]
-    pub fn channel_sink(&self) -> ChannelSink {
-        let tx = self.tx.clone();
-        ChannelSink::new(move |msg: ChannelMessage| {
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _receivers = tx.send(SseFrame::Channel(json)).ok();
-            }
-        })
-    }
-
     pub fn emit(&self, event: AppEvent) {
         if let Ok((name, payload)) = event.parts()
             && let Ok(data) = serde_json::to_string(&payload)
         {
-            let _receivers = self.tx.send(SseFrame::Event { name, data }).ok();
+            let _receivers = self.tx.send(SseFrame { name, data }).ok();
         }
     }
 
@@ -106,9 +97,6 @@ impl BridgeState {
     }
 
     pub fn set_session(&self, session: Option<Session>) {
-        if let Some(ref s) = session {
-            s.core().set_channel(Some(self.events.channel_sink()));
-        }
         *self.session.write() = session;
     }
 
@@ -140,10 +128,7 @@ async fn sse_events(
         }
         loop {
             match rx.recv().await {
-                Ok(SseFrame::Channel(json)) => {
-                    return Some((Ok(Event::default().data(json)), (rx, true)));
-                }
-                Ok(SseFrame::Event { name, data }) => {
+                Ok(SseFrame { name, data }) => {
                     return Some((Ok(Event::default().event(name).data(data)), (rx, true)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -162,9 +147,119 @@ async fn invoke_command(
     let Some(session) = state.session() else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json("app is not running")).into_response();
     };
-    match session.dispatch(&command, args).await {
-        Ok(reply) => (StatusCode::OK, Json(reply.into_json())).into_response(),
+    match dispatch_json(&session, &command, args).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(err)).into_response(),
+    }
+}
+
+fn encode<T: Serialize>(value: T) -> Result<Value, CommandError> {
+    serde_json::to_value(value)
+        .map_err(|err| CoreError::internal(err.to_string()).into_command_error())
+}
+
+fn map_core<T: Serialize>(res: Result<T, CoreError>) -> Result<Value, CommandError> {
+    res.map_err(CoreError::into_command_error).and_then(encode)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "maps web bridge JSON commands onto typed Session and Core methods"
+)]
+async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Value, CommandError> {
+    let cmd = Command::parse(name, args)?;
+    let core = session.core();
+    match cmd {
+        Command::Connect {} => session.connect().await.and_then(encode),
+        Command::GetAppState {} => map_core(core.get_app_state()),
+        Command::GetAccountSummary { account } => map_core(core.get_account_summary(account)),
+        Command::GetList { key } => map_core(core.get_list(&key)),
+        Command::WatchListing { key } => {
+            core.watch_listing(key);
+            encode(())
+        }
+        Command::UnwatchListing { key } => {
+            core.unwatch_listing(&key);
+            encode(())
+        }
+        Command::MoreResults { key } => {
+            core.more_results(&key);
+            encode(())
+        }
+        Command::GetConversation {
+            thread,
+            trash_mode,
+            open,
+        } => map_core(core.get_conversation(thread, trash_mode, open)),
+        Command::CloseConversation { thread, open } => {
+            core.close_conversation(thread, open);
+            encode(())
+        }
+        Command::OpenDraft { draft } => map_core(core.open_draft(draft)),
+        Command::GetDraft { draft } => map_core(core.get_draft(&draft)),
+        Command::FetchRows { drafts, keys } => map_core(core.fetch_rows(drafts, keys)),
+        Command::GetBodies { ids } => map_core(core.get_bodies(&ids)),
+        Command::Autocomplete { account, query } => map_core(core.autocomplete(account, &query)),
+        Command::SnoozeOptions { text } => encode(core.snooze_options(&text)),
+        Command::ModifyThreads { action } => map_core(core.modify_threads(action).await),
+        Command::CreateLabel {
+            account,
+            id,
+            name,
+            apply,
+        } => map_core(core.create_label(account, id, name, apply).await),
+        Command::Undo { account, entry } => map_core(core.undo(account, entry).await),
+        Command::SaveDraft { draft, save } => map_core(core.save_draft(draft, save).await),
+        Command::CloseComposer { draft } => map_core(core.close_composer(draft).await),
+        Command::SendDraft { draft } => map_core(core.send_draft(draft).await),
+        Command::DiscardDraft { draft } => map_core(core.discard_draft(draft).await),
+        Command::CloseToast { outbox } => map_core(core.close_toast(outbox).await),
+        Command::AckNotice { notice } => map_core(core.ack_notice(notice).await),
+        Command::SetSetting { setting } => map_core(core.set_setting(setting).await),
+        Command::PinSplit {
+            account,
+            kind,
+            value,
+            split,
+        } => map_core(core.pin_split(account, kind, value, split).await),
+        Command::SaveSplits {
+            account,
+            splits,
+            deleted,
+        } => map_core(core.save_splits(account, splits, deleted).await),
+        Command::RemoveAccount { account } => map_core(core.remove_account(account).await),
+        Command::AddAccount {} => map_core(core.add_account().await),
+        Command::SignInAgain { account } => map_core(core.sign_in_again(account).await),
+        Command::AddAttachment {
+            draft,
+            filename,
+            mime_type,
+            data,
+        } => map_core(core.add_attachment(draft, filename, mime_type, &data).await),
+        Command::OpenAttachment { attachment } => map_core(core.open_attachment(attachment).await),
+        Command::OpenUrl { url } => map_core(core.open_url(&url)),
+        Command::Unsubscribe { account, thread } => {
+            map_core(core.unsubscribe(account, thread).await)
+        }
+        Command::Block {
+            account,
+            thread,
+            domain,
+        } => map_core(core.block(account, thread, domain).await),
+        Command::BlockedSenders { account } => map_core(core.blocked_senders(account).await),
+        Command::Unblock { account, id } => map_core(core.unblock(account, &id).await),
+        Command::SenderThreads { account, thread } => {
+            map_core(core.sender_threads(account, thread))
+        }
+        Command::QuitNow {} => {
+            session.quit_now();
+            encode(())
+        }
+        Command::PerfReport { action, ms, budget } => {
+            session.perf_report(&action, ms, budget);
+            encode(())
+        }
     }
 }
 

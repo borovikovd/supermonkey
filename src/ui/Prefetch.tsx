@@ -1,10 +1,16 @@
 import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 
-import { listShowsTrash, visibleIds } from "../store/current";
-import { later, subscribe, unsubscribe } from "../ipc/bridge";
-import type { SubKey } from "../ipc/types";
+import { later } from "../ipc/client";
 import { useChrome } from "../store/chrome";
+import {
+  listShowsTrash,
+  unwatchConversation,
+  visibleIds,
+  watchConversation,
+} from "../store/queries";
+
+type Held = { thread: number; trashMode: boolean };
 
 export function Prefetch() {
   const { thread, openTrashMode, row } = useChrome(
@@ -15,7 +21,7 @@ export function Prefetch() {
         : { thread: null, openTrashMode: false, row: cur?.highlight || null };
     }),
   );
-  const held = useRef<SubKey[]>([]);
+  const held = useRef<Held[]>([]);
 
   useEffect(() => {
     const center = thread === null ? row : String(thread);
@@ -27,21 +33,16 @@ export function Prefetch() {
       const around = [ids[at - 1], thread === null ? center : undefined, ids[at + 1]].filter(
         (x): x is string => x !== undefined && !Number.isNaN(Number(x)),
       );
-      const next: SubKey[] = around.map((x) => ({
-        type: "conversation",
-        thread: Number(x),
-        trashMode,
-        open: false,
-      }));
-      for (const k of next) subscribe(k);
-      for (const k of held.current) unsubscribe(k);
+      const next: Held[] = around.map((x) => ({ thread: Number(x), trashMode }));
+      for (const k of next) watchConversation(k.thread, k.trashMode, false);
+      for (const k of held.current) unwatchConversation(k.thread, k.trashMode, false);
       held.current = next;
     }, 100);
   }, [thread, openTrashMode, row]);
 
   useEffect(
     () => () => {
-      for (const k of held.current) unsubscribe(k);
+      for (const k of held.current) unwatchConversation(k.thread, k.trashMode, false);
       held.current = [];
     },
     [],

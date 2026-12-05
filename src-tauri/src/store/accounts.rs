@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Row, params};
 
 use crate::domain::{
-    AccountId, ActionNo, DraftId, HistoryId, IMPORTANT_POSITION, Identity, LabelId, NoticeId,
-    NoticeKind, OTHER_POSITION, Pin, PinKind, Rev, SendAsAddress, SettingKey, Split, SplitId,
-    SplitKind, SyncStatus, SystemLabel, ThreadId, split_position,
+    AccountId, DraftId, HistoryId, IMPORTANT_POSITION, Identity, LabelId, NoticeId, NoticeKind,
+    OTHER_POSITION, Pin, PinKind, Rev, SendAsAddress, SettingKey, Split, SplitId, SplitKind,
+    SyncStatus, SystemLabel, ThreadId, split_position,
 };
 
 use super::sql::{id_list, json_col, to_json};
@@ -101,15 +101,6 @@ impl Db<'_> {
             "SELECT rev FROM meta WHERE id = 1",
             [],
             "read meta rev",
-            |r| r.get(0),
-        )
-    }
-
-    pub fn last_action(self) -> Result<ActionNo, StoreError> {
-        self.one(
-            "SELECT last_action FROM meta WHERE id = 1",
-            [],
-            "read last_action",
             |r| r.get(0),
         )
     }
@@ -286,18 +277,6 @@ pub struct NewNotice<'a> {
 }
 
 impl WriteTx<'_> {
-    pub fn set_last_action(&mut self, n: ActionNo) -> Result<(), StoreError> {
-        let changed = self.read().execute(
-            "UPDATE meta SET last_action = ?1 WHERE id = 1 AND last_action < ?1",
-            [n],
-            "update last_action",
-        )?;
-        if changed > 0 {
-            self.wrote = true;
-        }
-        Ok(())
-    }
-
     pub fn create_account(
         &mut self,
         email: &str,

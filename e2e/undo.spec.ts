@@ -50,7 +50,7 @@ test("UND-01 z walks back through the stack", async ({ app, gmail }) => {
   expect(await has(gmail, s, "p2", "TRASH")).toBe(false);
   expect(await has(gmail, s, "p2", "INBOX")).toBe(true);
 
-  const release = await app.park("submit");
+  const release = await app.park("undo");
   await app.press("z");
   await expect.poll(() => app.subjects()).toEqual(order);
   await release();

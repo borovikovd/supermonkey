@@ -83,7 +83,6 @@ int_id!(UndoEntryId);
 int_id!(NoticeId);
 int_id!(AttachmentId);
 int_id!(Rev);
-int_id!(ActionNo);
 int_id!(OpId);
 int_id!(Millis);
 
@@ -114,7 +113,6 @@ impl Millis {
 }
 
 str_id!(DraftId);
-str_id!(SubId);
 str_id!(LabelId);
 str_id!(GmailThreadId);
 str_id!(GmailMessageId);

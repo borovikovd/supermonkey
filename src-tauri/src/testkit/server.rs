@@ -187,23 +187,24 @@ impl ServerState {
         clippy::too_many_lines,
         reason = "drains writer and waits for held-aware core quiescence with double-check yield"
     )]
-    pub async fn wait_idle(&self, timeout: Duration) -> (i64, i64, usize, usize) {
+    pub async fn wait_idle(&self, timeout: Duration) -> (i64, usize, usize) {
         let Some(session) = self.bridge.session() else {
-            return (0, 0, 0, self.fake.held());
+            return (0, 0, self.fake.held());
         };
         let core = session.core();
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut last_snap: Option<(i64, i64, usize, usize, usize, usize)> = None;
+        let mut last_snap: Option<(i64, usize, usize, usize, usize)> = None;
         let mut stable_ticks = 0u8;
 
         loop {
-            let (rev, ack) = core
+            let _drained = core
                 .writer()
-                .call(StorePriority::Background, |_tx, state| {
-                    Ok::<_, StoreError>((state.sent_rev.0, state.ack.0))
+                .call(StorePriority::Background, |_tx, _state| {
+                    Ok::<_, StoreError>(())
                 })
                 .await
-                .unwrap_or((0, 0));
+                .is_ok();
+            let rev = core.latest_rev().0;
             let held = self.fake.held();
             let in_flight = self.fake.in_flight();
             let busy = core.activity().busy_count();
@@ -217,13 +218,14 @@ impl ServerState {
 
             if fast_idle {
                 tokio::task::yield_now().await;
-                let (rev2, ack2) = core
+                let _drained = core
                     .writer()
-                    .call(StorePriority::Background, |_tx, state| {
-                        Ok::<_, StoreError>((state.sent_rev.0, state.ack.0))
+                    .call(StorePriority::Background, |_tx, _state| {
+                        Ok::<_, StoreError>(())
                     })
                     .await
-                    .unwrap_or((rev, ack));
+                    .is_ok();
+                let rev2 = core.latest_rev().0;
                 let held2 = self.fake.held();
                 let in_flight2 = self.fake.in_flight();
                 let busy2 = core.activity().busy_count();
@@ -232,8 +234,8 @@ impl ServerState {
                 } else {
                     in_flight2 == held2 && busy2 <= held2
                 };
-                if still_idle && rev2 == rev && ack2 == ack {
-                    return (rev2, ack2, core.activity().sign_in_count(), held2);
+                if still_idle && rev2 == rev {
+                    return (rev2, core.activity().sign_in_count(), held2);
                 }
                 last_snap = None;
                 stable_ticks = 0;
@@ -242,11 +244,11 @@ impl ServerState {
 
             if held > 0 && in_flight == held {
                 let reqs = self.fake.requests().len();
-                let snap = (rev, ack, busy, held, in_flight, reqs);
+                let snap = (rev, busy, held, in_flight, reqs);
                 if last_snap == Some(snap) {
                     stable_ticks = stable_ticks.saturating_add(1);
                     if stable_ticks >= 3 {
-                        return (rev, ack, sign_ins, held);
+                        return (rev, sign_ins, held);
                     }
                 } else {
                     last_snap = Some(snap);
@@ -259,7 +261,7 @@ impl ServerState {
 
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return (rev, ack, sign_ins, held);
+                return (rev, sign_ins, held);
             }
             let step = (deadline - now).min(Duration::from_millis(5));
             if held == 0 {
@@ -385,7 +387,9 @@ impl Host for TestHost {
     }
 
     fn emit(&self, event: AppEvent) {
-        if let Ok((name, _)) = event.parts() {
+        if !matches!(event, AppEvent::DbChanged(_))
+            && let Ok((name, _)) = event.clone().parts()
+        {
             self.state
                 .recorded
                 .lock()

@@ -1,9 +1,8 @@
 CREATE TABLE meta (
-  id          INTEGER PRIMARY KEY CHECK (id = 1),
-  rev         INTEGER NOT NULL,
-  last_action INTEGER NOT NULL
+  id  INTEGER PRIMARY KEY CHECK (id = 1),
+  rev INTEGER NOT NULL
 );
-INSERT INTO meta (id, rev, last_action) VALUES (1, 0, 0);
+INSERT INTO meta (id, rev) VALUES (1, 0);
 
 CREATE TABLE accounts (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,7 +210,6 @@ CREATE INDEX outbox_draft   ON outbox (draft_id);
 CREATE TABLE ops (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id     INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
-  action         INTEGER,
   kind           TEXT NOT NULL,
   draft_id       TEXT,
   gmail_draft_id TEXT,
@@ -221,7 +219,7 @@ CREATE INDEX ops_account ON ops (account_id, id);
 CREATE INDEX ops_draft   ON ops (kind, draft_id) WHERE draft_id IS NOT NULL;
 
 CREATE TABLE undo_entries (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
   outbox_id  INTEGER,
   payload    TEXT NOT NULL

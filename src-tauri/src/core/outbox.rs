@@ -293,7 +293,6 @@ fn trash_sent_and_delete(
     trash_local_sent_message(tx, account, &message_id)?;
     tx.queue_op(&NewOp {
         account,
-        action: None,
         kind: OpKind::TrashMessage,
         draft_id: None,
         gmail_draft_id: None,

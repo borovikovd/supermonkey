@@ -2,29 +2,26 @@ import { toast } from "sonner";
 import { create } from "zustand";
 
 import {
-  act,
   addAttachment,
   errorText,
   failedWith,
-  forgetSub,
   later,
   launch,
-  resubscribe,
-  subIdFor,
-  subscribe,
-} from "../ipc/bridge";
-import type {
-  Addr,
-  DraftAttachment,
-  DraftFields,
-  DraftSave,
-  DraftState,
-  SubKey,
-} from "../ipc/types";
+  queueCloseComposer,
+  queueSaveDraft,
+} from "../ipc/client";
+import type { Addr, DraftAttachment, DraftFields, DraftSave, DraftState } from "../ipc/types";
 import { dom, useChrome } from "../store/chrome";
-import { conversationData } from "../store/current";
-import { useMirror } from "../store/mirror";
-import { composerDraft } from "../store/mirror-core";
+import {
+  convKey,
+  forgetDraft,
+  isDraftWatched,
+  runDiscardDraft,
+  runSendDraft,
+  trackDraftWrite,
+  useQueries,
+  watchDraft,
+} from "../store/queries";
 
 export type UpdateSave = Extract<DraftSave, { type: "update" }>;
 
@@ -165,10 +162,8 @@ export function inOverlay(): boolean {
   );
 }
 
-const composerKey = (draft: string): SubKey => ({ type: "composer", draft });
-
 export function loadedDraft(draft: string): DraftState | null {
-  return composerDraft(useMirror.getState(), draft);
+  return useQueries.getState().drafts[draft] ?? null;
 }
 
 const timers = new Map<string, () => void>();
@@ -190,7 +185,7 @@ function scheduleSave(draft: string) {
     later(() => {
       timers.delete(draft);
       const save = takePendingSave(draft, false);
-      if (save) act({ type: "saveDraft", draft, save });
+      if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
     }, SAVE_DELAY),
   );
 }
@@ -355,11 +350,11 @@ function filesIn(draft: string): Promise<boolean> | null {
 
 function whenReady(draft: string): Promise<boolean> | null {
   const files = filesIn(draft);
-  const loaded = () => subIdFor(composerKey(draft)) === undefined || loadedDraft(draft) !== null;
+  const loaded = () => !isDraftWatched(draft) || loadedDraft(draft) !== null;
   const load = loaded()
     ? null
     : new Promise<void>((resolve) => {
-        const unsub = useMirror.subscribe(() => {
+        const unsub = useQueries.subscribe(() => {
           if (!loaded()) return;
           unsub();
           resolve();
@@ -377,15 +372,15 @@ function open(draft: string) {
     useCompose.setState((s) => ({
       drafts: { ...s.drafts, [draft]: emptyEdit() },
     }));
-    subscribe(composerKey(draft));
+    watchDraft(draft, false);
     return;
   }
   const save = takePendingSave(draft, false);
-  if (save) act({ type: "saveDraft", draft, save });
+  if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
   useCompose.setState((s) => ({
     drafts: { ...s.drafts, [draft]: emptyEdit() },
   }));
-  resubscribe(composerKey(draft));
+  watchDraft(draft, true);
 }
 
 export function openScreen(draft: string) {
@@ -463,9 +458,9 @@ export function closeComposers(): Promise<void> {
 
 function close(draft: string) {
   const save = takePendingSave(draft, false);
-  if (save) act({ type: "saveDraft", draft, save });
-  act({ type: "closeComposer", draft });
-  forgetSub(composerKey(draft));
+  if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
+  trackDraftWrite(draft, queueCloseComposer(draft));
+  forgetDraft(draft);
   dropDraft(draft);
 }
 
@@ -474,11 +469,11 @@ function replyGone(): boolean {
   if (thread === null) return false;
   const screen = useChrome.getState().current()?.screen;
   if (screen?.kind !== "conversation" || screen.thread !== thread) return false;
-  return conversationData(useMirror.getState(), thread, screen.trashMode)?.gone === true;
+  return useQueries.getState().conversations[convKey(thread, screen.trashMode)]?.gone === true;
 }
 
 export function closeGoneReplies() {
-  useMirror.subscribe(closeIfGone);
+  useQueries.subscribe(closeIfGone);
   useCompose.subscribe(closeIfGone);
 }
 
@@ -495,7 +490,7 @@ export function leaveGoneDraft(draft: string) {
 }
 
 function leave(draft: string, forget = true) {
-  if (forget) forgetSub(composerKey(draft));
+  if (forget) forgetDraft(draft);
   if (draftOnScreen() === draft) useCompose.setState({ onScreen: null, blurred: false });
   if (mounted?.draft === draft) mounted = null;
 }
@@ -523,7 +518,7 @@ export function sendOnScreen(refused: Refused) {
 
 function send(draft: string, refused: Refused) {
   const save = takePendingSave(draft, true);
-  if (save) act({ type: "saveDraft", draft, save });
+  if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
   const fields = save?.fields ?? useCompose.getState().drafts[draft]?.fields ?? loadedDraft(draft);
   const invalid = fields
     ? [...fields.to, ...fields.cc, ...fields.bcc]
@@ -543,10 +538,11 @@ function send(draft: string, refused: Refused) {
     return;
   }
   const sent = loadedDraft(draft);
-  act({ type: "sendDraft", draft }, ({ refusal }) => {
-    if (!refusal) return;
-    if (sent) refused(sent.account, draft, sent.thread, refusal.message);
-    else toast.error(refusal.message);
+  const account = sent?.account ?? useChrome.getState().account ?? 0;
+  const thread = sent?.thread ?? composerOnScreen()?.thread ?? null;
+  runSendDraft(account, draft, thread, (err) => {
+    if (sent) refused(sent.account, draft, sent.thread, err.message);
+    else toast.error(err.message);
   });
   leave(draft);
   dropDraft(draft);
@@ -557,7 +553,7 @@ export function discardOnScreen() {
   if (!draft) return;
   gone.add(draft);
   cancelWaiting(draft);
-  act({ type: "discardDraft", draft });
+  runDiscardDraft(draft);
   leave(draft);
   dropDraft(draft);
   toast("Draft discarded");

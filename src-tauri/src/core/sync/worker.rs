@@ -12,7 +12,7 @@ use super::super::drafts::DraftFiles;
 use super::super::events::Effect;
 use super::super::network::Network;
 use super::super::runtime::{Activity, Clock, Kick, Tasks};
-use super::super::writer_state::{SubOp, WriterState};
+use super::super::writer_state::WriterState;
 use super::ingest::{IngestOpts, IngestResult, fetch_and_ingest_thread};
 use super::queue::{FetchJob, FetchPriority, FetchQueue, FetchReq};
 
@@ -263,7 +263,7 @@ impl AccountSlot {
             if status == SyncStatus::NeedsSignin {
                 tx.set_needs_signin(acct, true)?;
                 tx.set_sync_status(acct, status)?;
-                state.stage_sub(SubOp::StopSearching(acct));
+                state.emit(Effect::CancelAccountListings(acct));
             }
             Ok(())
         })
@@ -280,7 +280,7 @@ impl AccountSlot {
             self.mark_auth_failed(grant_gen).await;
             return None;
         }
-        self.network.lost_if_unreachable(err).await;
+        self.network.lost_if_unreachable(err);
         if !self.is_online() {
             let mark_offline = {
                 let mut st = self.state.lock();
@@ -396,7 +396,7 @@ async fn fetch_one(
             Some(true)
         }
         Err(err) => {
-            slot.network.lost_if_unreachable(&err).await;
+            slot.network.lost_if_unreachable(&err);
             if err.is_auth_failed() {
                 slot.mark_auth_failed(grant_gen).await;
                 return Some(false);
@@ -526,9 +526,9 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::core::ChannelSink;
     use crate::core::events::EffectBus;
-    use crate::domain::{ActionNo, Rev};
+    use crate::core::writer_state::{ChangeNotifier, Presence};
+    use crate::domain::Rev;
     use crate::gmail::{
         HttpClient, OAuthConfig, Outcome, QuotaConfig, RefreshToken, Scheduler, Tokens,
     };
@@ -571,10 +571,11 @@ mod tests {
         let clock = Clock::manual(Millis(1_000));
         let activity = Activity::new();
         let (bus, _rx) = EffectBus::new(activity.clone());
-        let channel: Arc<Mutex<Option<ChannelSink>>> = Arc::new(Mutex::new(None));
+        let presence = Arc::new(Mutex::new(Presence::default()));
+        let notifier = ChangeNotifier::new(Rev(0));
         let writer = Writer::start(
             &db_path,
-            WriterState::new(ActionNo(0), Rev(0), true, clock.clone(), bus, channel),
+            WriterState::new(clock.clone(), bus.clone(), presence, notifier.clone()),
             WriterState::on_commit,
             WriterState::on_rollback,
         )
@@ -584,7 +585,8 @@ mod tests {
         let network = Network::new(
             "http://127.0.0.1:1",
             http.clone(),
-            writer.clone(),
+            bus,
+            notifier,
             clock.clone(),
             activity.clone(),
         );

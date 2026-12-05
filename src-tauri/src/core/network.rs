@@ -4,11 +4,11 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::gmail::{GmailError, HttpClient, Outcome};
-use crate::store::{Priority as StorePriority, StoreError, Writer};
+use crate::ipc::DbChanged;
 
-use super::events::Effect;
+use super::events::{Effect, EffectBus};
 use super::runtime::{Activity, Clock, Kick, Signal, Tasks, WaitOutcome};
-use super::writer_state::WriterState;
+use super::writer_state::ChangeNotifier;
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -21,7 +21,8 @@ struct NetworkInner {
     online: Signal<bool>,
     probe_url: String,
     http: HttpClient,
-    writer: Writer<WriterState>,
+    bus: EffectBus,
+    notifier: ChangeNotifier,
     clock: Clock,
     activity: Activity,
     kick: Kick,
@@ -36,11 +37,16 @@ impl std::fmt::Debug for Network {
 }
 
 impl Network {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "network monitor wires probe URL, HTTP client, effect bus, notifier, clock, and activity"
+    )]
     #[must_use]
     pub(crate) fn new(
         gmail_base_url: &str,
         http: HttpClient,
-        writer: Writer<WriterState>,
+        bus: EffectBus,
+        notifier: ChangeNotifier,
         clock: Clock,
         activity: Activity,
     ) -> Self {
@@ -50,7 +56,8 @@ impl Network {
                 online: Signal::new(true),
                 probe_url,
                 http,
-                writer,
+                bus,
+                notifier,
                 clock,
                 activity,
                 kick: Kick::new(),
@@ -68,36 +75,30 @@ impl Network {
         self.inner.online.subscribe()
     }
 
-    pub(crate) async fn set_online(&self, online: bool) {
+    pub(crate) fn set_online(&self, online: bool) {
         if !self.inner.online.set(online) {
             return;
         }
-        super::log_err(
-            "broadcast online state",
-            self.inner
-                .writer
-                .call(StorePriority::Ui, move |_tx, state| {
-                    state.stage_online(online);
-                    state.emit(Effect::NetworkChanged { online });
-                    Ok::<_, StoreError>(())
-                })
-                .await,
-        );
+        self.inner.bus.emit(Effect::NetworkChanged { online });
+        let _rev = self.inner.notifier.emit(DbChanged {
+            app: true,
+            ..DbChanged::default()
+        });
         if !online {
             self.inner.kick.wake(&self.inner.activity);
         }
     }
 
-    pub(crate) async fn lost_if_unreachable(&self, err: &GmailError) {
+    pub(crate) fn lost_if_unreachable(&self, err: &GmailError) {
         if err.outcome == Outcome::Offline {
-            self.set_online(false).await;
+            self.set_online(false);
         }
     }
 
     #[cfg(any(test, feature = "fake"))]
     pub(crate) async fn probe_now(&self) {
         let reachable = self.probe_once().await;
-        self.set_online(reachable).await;
+        self.set_online(reachable);
     }
 
     pub(crate) fn spawn_probe(&self, tasks: &Tasks) {
@@ -130,7 +131,7 @@ impl Network {
                     return;
                 }
                 if outcome == WaitOutcome::Elapsed && !net.is_online() && net.probe_once().await {
-                    net.set_online(true).await;
+                    net.set_online(true);
                 }
                 drop(guard);
             }

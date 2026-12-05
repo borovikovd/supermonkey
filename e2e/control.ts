@@ -151,7 +151,7 @@ type Recorded = {
 
 type TokenItem = { account: string; token: string };
 
-type CoreIdle = { rev: number; ack: number; signIns: number; held: number };
+type CoreIdle = { rev: number; signIns: number; held: number };
 
 export class Control {
   readonly url: string;

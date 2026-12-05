@@ -3,28 +3,20 @@ import { createRoot } from "react-dom/client";
 import "./theme.css";
 import { App } from "./App";
 import { closeComposers, closeGoneReplies } from "./compose/session";
-import {
-  connect,
-  inTauri,
-  onEvent,
-  pendingWork,
-  quitNow,
-  subscribe,
-  whenCommitted,
-} from "./ipc/bridge";
+import { inTauri, onEvent, pendingWork, quitNow, whenCommitted } from "./ipc/client";
 import { installKeys } from "./keyboard/dispatch";
 import { openNotification, trackFocus } from "./navigation";
 import { useChrome } from "./store/chrome";
-import { useMirror } from "./store/mirror";
+import { startSession, useQueries } from "./store/queries";
 
 if (import.meta.env.DEV || !inTauri)
-  Object.assign(window, { __sm: { useChrome, useMirror, pending: pendingWork } });
+  Object.assign(window, { __sm: { useChrome, useQueries, pending: pendingWork } });
 
 installKeys();
 trackFocus();
 closeGoneReplies();
 
-void connect().then(() => subscribe({ type: "app" }));
+void startSession();
 
 onEvent("notification-open", ({ account, thread }) => openNotification(account, thread));
 

@@ -5,8 +5,13 @@ import { Composer } from "./compose/Composer";
 import { composerKind, useComposeState } from "./compose/session";
 import { followAccounts } from "./navigation";
 import { useChrome } from "./store/chrome";
-import { listKey } from "./store/current";
-import { useAppState, useNeedsSignin, useSubscription } from "./store/hooks";
+import {
+  listQuery,
+  useAppState,
+  useNeedsSignin,
+  useWatchAccount,
+  useWatchList,
+} from "./store/queries";
 import { FirstRun, SignInAgain } from "./ui/AuthScreens";
 import { ConversationView } from "./ui/ConversationView";
 import { HintBar } from "./ui/HintBar";
@@ -21,9 +26,9 @@ import { SearchTips } from "./ui/SearchTips";
 import { TopBar } from "./ui/TopBar";
 
 function AccountSubs({ account }: { account: number }) {
-  useSubscription({ type: "account", account });
+  useWatchAccount(account);
   const where = useChrome((s) => s.perAccount[account]?.where ?? null);
-  useSubscription(where ? listKey(account, where) : null);
+  useWatchList(where ? listQuery(account, where) : null);
   return null;
 }
 

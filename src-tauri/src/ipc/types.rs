@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    AccountId, Addr, AttachmentId, DraftId, DraftKind, LabelId, MessageId, Millis, NoticeId,
-    NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId, UndoEntryId,
+    AccountId, Addr, AttachmentId, DraftId, DraftKind, LabelId, MessageId, Millis, ModifyKind,
+    NoticeId, NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId,
+    UndoEntryId, View,
 };
 
 const AVATAR_HUES: [&str; 6] = [
@@ -14,6 +15,80 @@ const AVATAR_HUES: [&str; 6] = [
 pub fn avatar_hue(slot: i64) -> &'static str {
     let idx = usize::try_from(slot.rem_euclid(6)).unwrap_or(0);
     AVATAR_HUES.get(idx).copied().unwrap_or(AVATAR_HUES[0])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LaunchInfo {
+    pub rev: Rev,
+    pub debug: bool,
+    pub max_attachment_bytes: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbChanged {
+    pub rev: Rev,
+    pub app: bool,
+    #[ts(type = "number[]")]
+    pub accounts: Vec<AccountId>,
+    #[ts(type = "number[]")]
+    pub lists: Vec<AccountId>,
+    #[ts(type = "number[]")]
+    pub threads: Vec<ThreadId>,
+    pub drafts: Vec<DraftId>,
+    pub all_threads: bool,
+    pub all_drafts: bool,
+}
+
+impl DbChanged {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !self.app
+            && self.accounts.is_empty()
+            && self.lists.is_empty()
+            && self.threads.is_empty()
+            && self.drafts.is_empty()
+            && !self.all_threads
+            && !self.all_drafts
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(export)]
+pub enum ListQuery {
+    View { account: AccountId, view: View },
+    Search { account: AccountId, query: String },
+}
+
+impl ListQuery {
+    #[must_use]
+    pub const fn account(&self) -> AccountId {
+        match self {
+            Self::View { account, .. } | Self::Search { account, .. } => *account,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "list snapshot carries independent UI status flags"
+)]
+pub struct ListSnapshot {
+    pub ids: Vec<ListEntry>,
+    pub rows: Vec<ListRow>,
+    pub searching: bool,
+    pub needs_gmail: bool,
+    pub looks_in_trash: bool,
+    pub terms: Vec<String>,
+    pub more: bool,
+    pub oldest_hit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -136,15 +211,6 @@ pub struct ListRow {
 pub struct ListEntry {
     pub key: String,
     pub split: Option<SplitId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct ListMove {
-    pub key: String,
-    pub split: Option<SplitId>,
-    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -304,4 +370,85 @@ pub struct DraftAttachment {
     pub size: i64,
     pub path: Option<String>,
     pub source: Option<AttachmentId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "setting", rename_all = "camelCase")]
+#[ts(export)]
+pub enum Setting {
+    RemoteImages { on: bool },
+    Muted { account: AccountId, on: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModifyAction {
+    pub account: AccountId,
+    pub kind: ModifyKind,
+    #[ts(type = "number[]")]
+    pub threads: Vec<ThreadId>,
+    pub add: Vec<LabelId>,
+    pub remove: Vec<LabelId>,
+    pub snooze: Option<SnoozeChange>,
+    pub undoable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", content = "at", rename_all = "camelCase")]
+#[ts(export)]
+pub enum SnoozeChange {
+    Set(Millis),
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ContactSuggestion {
+    pub name: String,
+    pub email: String,
+    pub match_field: String,
+    pub match_start: u32,
+    pub match_end: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SnoozeChoice {
+    pub label: String,
+    pub at: Millis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum Unsubscribed {
+    OneClick { sender: String },
+    Emailed { sender: String },
+    OpenedPage { sender: String },
+    NoLink { sender: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BlockResult {
+    Blocked { from: String },
+    NeedsPermission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BlockedSender {
+    pub id: String,
+    pub from: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BlockedSenders {
+    List { senders: Vec<BlockedSender> },
+    NeedsPermission,
 }

@@ -4,7 +4,7 @@ use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AccountId, ActionNo, Addr, AttachmentId, DraftContentRef, DraftDefaults, DraftId, DraftKind,
+    AccountId, Addr, AttachmentId, DraftContentRef, DraftDefaults, DraftId, DraftKind,
     DraftLifecycle, DraftStage, DraftWait, GmailAttachmentId, GmailDraftId, GmailMessageId,
     MessageId, Millis, OpId, OpKind, OpQueue, OutboxId, OutboxState, PinKind, Rev, SplitId,
     ThreadChange, ThreadId, UndoEntryId,
@@ -195,7 +195,6 @@ impl OutboxRecord {
 pub struct OpRecord {
     pub id: OpId,
     pub account: AccountId,
-    pub action: Option<ActionNo>,
     pub kind: OpKind,
     pub draft_id: Option<DraftId>,
     pub gmail_draft_id: Option<GmailDraftId>,
@@ -207,11 +206,10 @@ impl OpRecord {
         Ok(Self {
             id: row.get(0)?,
             account: row.get(1)?,
-            action: row.get(2)?,
-            kind: row.get(3)?,
-            draft_id: row.get(4)?,
-            gmail_draft_id: row.get(5)?,
-            payload: row.get(6)?,
+            kind: row.get(2)?,
+            draft_id: row.get(3)?,
+            gmail_draft_id: row.get(4)?,
+            payload: row.get(5)?,
         })
     }
 
@@ -445,7 +443,7 @@ impl Db<'_> {
         queue: OpQueue,
     ) -> Result<Option<OpRecord>, StoreError> {
         self.optional(
-            "SELECT id, account_id, action, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 AND (kind IN (?2, ?3)) = ?4 ORDER BY id LIMIT 1",
+            "SELECT id, account_id, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 AND (kind IN (?2, ?3)) = ?4 ORDER BY id LIMIT 1",
             params![account, OpKind::DraftUpsert, OpKind::DraftDelete, queue == OpQueue::Drafts],
             "read next op",
             OpRecord::from_row,
@@ -454,7 +452,7 @@ impl Db<'_> {
 
     pub fn all_ops(self, account: AccountId) -> Result<Vec<OpRecord>, StoreError> {
         self.all(
-            "SELECT id, account_id, action, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, account_id, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 ORDER BY id",
             [account],
             "list account ops",
             OpRecord::from_row,
@@ -492,6 +490,15 @@ impl Db<'_> {
             UndoRecord::from_row,
         )
     }
+
+    pub fn latest_undo_entry(self, account: AccountId) -> Result<Option<UndoRecord>, StoreError> {
+        self.optional(
+            "SELECT id, account_id, outbox_id, payload FROM undo_entries WHERE account_id = ?1 ORDER BY id DESC LIMIT 1",
+            [account],
+            "read latest undo entry",
+            UndoRecord::from_row,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -506,7 +513,6 @@ pub struct NewOutbox<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct NewOp<'a, P> {
     pub account: AccountId,
-    pub action: Option<ActionNo>,
     pub kind: OpKind,
     pub draft_id: Option<&'a DraftId>,
     pub gmail_draft_id: Option<&'a GmailDraftId>,
@@ -662,6 +668,7 @@ impl WriteTx<'_> {
             "update outbox row",
         )?;
         self.touch(Some(item.account), Table::Outbox);
+        self.record().draft(item.account, item.draft.clone());
         self.stamp_threads(item.account, [old_thread, item.thread], rev)?;
         Ok(())
     }
@@ -697,10 +704,9 @@ impl WriteTx<'_> {
     pub fn queue_op<P: Serialize>(&mut self, op: &NewOp<'_, P>) -> Result<OpId, StoreError> {
         let encoded = to_json(op.payload)?;
         let id = OpId(self.read().insert(
-            "INSERT INTO ops (account_id, action, kind, draft_id, gmail_draft_id, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO ops (account_id, kind, draft_id, gmail_draft_id, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 op.account,
-                op.action,
                 op.kind,
                 op.draft_id,
                 op.gmail_draft_id,
@@ -758,18 +764,17 @@ impl WriteTx<'_> {
 
     pub fn record_undo(
         &mut self,
-        id: UndoEntryId,
         account: AccountId,
         outbox: Option<OutboxId>,
         action: &UndoAction,
-    ) -> Result<(), StoreError> {
+    ) -> Result<UndoEntryId, StoreError> {
         let encoded = to_json(action)?;
         let db = self.read();
-        db.execute(
-            "INSERT OR REPLACE INTO undo_entries (id, account_id, outbox_id, payload) VALUES (?1, ?2, ?3, ?4)",
-            params![id, account, outbox, encoded],
+        let id = UndoEntryId(db.insert(
+            "INSERT INTO undo_entries (account_id, outbox_id, payload) VALUES (?1, ?2, ?3)",
+            params![account, outbox, encoded],
             "insert undo entry",
-        )?;
+        )?);
         let keep = i64::try_from(UNDO_KEPT).unwrap_or(50);
         db.execute(
             "DELETE FROM undo_entries WHERE account_id = ?1 AND id NOT IN (SELECT id FROM undo_entries WHERE account_id = ?1 ORDER BY id DESC LIMIT ?2)",
@@ -777,7 +782,7 @@ impl WriteTx<'_> {
             "trim undo entries",
         )?;
         self.touch(Some(account), Table::Undo);
-        Ok(())
+        Ok(id)
     }
 
     pub fn delete_undo(&mut self, account: AccountId, id: UndoEntryId) -> Result<(), StoreError> {

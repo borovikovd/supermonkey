@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { openUrlInCore } from "../ipc/bridge";
+import { openUrlInCore } from "../ipc/client";
 
 const TOKENS = [
   "--color-text",

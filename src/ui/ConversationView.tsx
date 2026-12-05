@@ -5,12 +5,11 @@ import { toast } from "sonner";
 import { Composer } from "../compose/Composer";
 import { composerOnScreen, useComposeState } from "../compose/session";
 import { resumeDraftById } from "../compose/start";
-import { errorText, openAttachment } from "../ipc/bridge";
+import { errorText, openAttachment } from "../ipc/client";
 import type { AttachmentInfo, DraftSummary, MessageSummary, OutboxRow } from "../ipc/types";
 import { markReadOnOpen } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { useAppState, useConversation, useSubscription } from "../store/hooks";
-import { useMirror } from "../store/mirror";
+import { useAppState, useConversation, useQueries, useWatchConversation } from "../store/queries";
 import { CommandButton } from "./CommandButton";
 import { blocks } from "./folds";
 import { formatTime } from "./format";
@@ -56,7 +55,7 @@ const select = (id: number) => useChrome.getState().selectMessage(id);
 const toggle = (id: number) => useChrome.getState().toggleExpanded(id, true);
 
 export function ConversationView({ thread, trashMode }: { thread: number; trashMode: boolean }) {
-  useSubscription({ type: "conversation", thread, trashMode, open: true });
+  useWatchConversation(thread, trashMode, true);
   const data = useConversation(thread, trashMode);
   const expandedArr = useChrome((s) => s.expanded);
   const unfoldedArr = useChrome((s) => s.unfolded);
@@ -107,7 +106,7 @@ export function ConversationView({ thread, trashMode }: { thread: number; trashM
     if (sel !== null && !msgs.some((m) => m.id === sel)) sel = latest;
     latestRef.current = latest;
     if (expanded !== c.expanded || sel !== c.selectedMessage) c.layoutConversation(expanded, sel);
-    if (added.some((m) => m.unread) && document.hasFocus()) markReadOnOpen(thread);
+    if (added.some((m) => m.unread) && document.hasFocus()) markReadOnOpen(thread, true);
   }, [data, thread]);
 
   if (!data) return <Opening thread={thread} />;
@@ -217,7 +216,7 @@ const Edge = () => (
 );
 
 function Opening({ thread }: { thread: number }) {
-  const row = useMirror((s) => s.rows[String(thread)]);
+  const row = useQueries((s) => s.rows[String(thread)]);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mr-auto reading-column max-w-reading min-w-content-min px-16 pt-2 pb-24">

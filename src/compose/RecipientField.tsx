@@ -1,6 +1,6 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 
-import { autocomplete, later } from "../ipc/bridge";
+import { autocomplete, later } from "../ipc/client";
 import type { Addr, ContactSuggestion } from "../ipc/types";
 import { registerKeys } from "../keyboard/dispatch";
 import { measure } from "../keyboard/meter";

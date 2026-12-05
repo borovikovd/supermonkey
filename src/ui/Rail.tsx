@@ -3,7 +3,7 @@ import { Archive, Clock, File, Inbox, Send, Star } from "lucide-react";
 import type { AccountInfo, View } from "../ipc/types";
 import type { CommandId } from "../keyboard/table";
 import { openSheet, switchAccount } from "../navigation";
-import { useCurrent } from "../store/hooks";
+import { useCurrent } from "../store/queries";
 import { CommandButton } from "./CommandButton";
 import { countLabel } from "./format";
 

@@ -1,21 +1,30 @@
 import { toast } from "sonner";
 
-import { undoSend } from "./compose/start";
+import { reopenDraft, undoSend } from "./compose/start";
 import {
-  act,
   blockSender,
   errorText,
   fetchRows,
   senderThreads,
   signInAgain,
   unsubscribeFrom,
-} from "./ipc/bridge";
+} from "./ipc/client";
 import type { ListRow, ModifyAction, ModifyKind, PinKind } from "./ipc/types";
 import { moveOn, openPalette } from "./navigation";
 import { useChrome } from "./store/chrome";
-import { currentRows, currentView, visibleIds } from "./store/current";
-import { accountSummary, undoTarget, viewLabel } from "./store/mirror-core";
-import { useMirror } from "./store/mirror";
+import {
+  currentRows,
+  currentView,
+  putRows,
+  runCreateLabel,
+  runModify,
+  runPinSplit,
+  runUndo,
+  undoTarget,
+  useQueries,
+  viewLabel,
+  visibleIds,
+} from "./store/queries";
 import { reportSignIn } from "./ui/AuthScreens";
 
 export function targetsOf(
@@ -74,8 +83,7 @@ export function modify(
   if (account === null) return;
   const threads = opts.threads ?? targets(opts.bound);
   if (threads.length === 0) return;
-  act({
-    type: "modify",
+  runModify({
     account,
     kind,
     threads,
@@ -106,7 +114,7 @@ function withRows(
   }
   fetchRows(false, missing)
     .then((fetched) => {
-      useMirror.getState().putRows(fetched);
+      putRows(fetched);
       resolve({ account, threads }, currentRows());
     })
     .catch((err: unknown) => {
@@ -176,28 +184,26 @@ export function applyLabel(labelId: string, bound?: number[]) {
 export function createAndApplyLabel(account: number, name: string, bound: number[]) {
   const id = `local-${crypto.randomUUID()}`;
   const threads = stillShown(bound);
-  act({
-    type: "createLabel",
+  runCreateLabel(
     account,
     id,
     name,
-    apply:
-      threads.length === 0
-        ? null
-        : {
-            account,
-            kind: "label",
-            threads,
-            add: [id],
-            remove: [],
-            snooze: null,
-            undoable: true,
-          },
-  });
+    threads.length === 0
+      ? null
+      : {
+          account,
+          kind: "label",
+          threads,
+          add: [id],
+          remove: [],
+          snooze: null,
+          undoable: true,
+        },
+  );
 }
 
 export function pinSplit(account: number, kind: PinKind, value: string, split: number) {
-  act({ type: "pin", account, kind, value, split });
+  runPinSplit(account, kind, value, split);
 }
 
 export function removeViewLabel(bound?: number[]) {
@@ -210,16 +216,26 @@ export function removeViewLabel(bound?: number[]) {
 export function undo() {
   const c = useChrome.getState();
   if (c.account === null) return;
-  const entry = undoTarget(useMirror.getState(), c.account);
+  const s = useQueries.getState();
+  const entry = undoTarget(s, c.account);
   if (entry === null) return;
-  const summary = accountSummary(useMirror.getState(), c.account);
+  const summary = s.accounts[c.account];
   const outbox = summary?.undo.find((u) => u.id === entry)?.outbox;
   const row = outbox == null ? undefined : summary?.outbox.find((o) => o.id === outbox);
   if (row) {
     undoSend(row);
     return;
   }
-  act({ type: "undo", account: c.account, entry });
+  const pendingSend = s.pending.find(
+    (p) => p.kind === "sendDraft" && (p.id === entry || p.realUndoId === entry),
+  );
+  runUndo(c.account, entry > 0 ? entry : null, {
+    onOk: (reopen) => {
+      if (reopen && pendingSend?.kind === "sendDraft") {
+        reopenDraft(pendingSend.account, pendingSend.draft, pendingSend.thread);
+      }
+    },
+  });
 }
 
 type UnsubscribeThen = "keep" | "done" | "trash";

@@ -766,7 +766,7 @@ test("REP-13 reply keys pressed before the conversation loads open one composer"
 }) => {
   await seeds.standard(gmail, app);
   await app.highlight("Offsite venue");
-  const release = await app.park("submit");
+  const release = await app.park("get_conversation");
   await app.press("r", "Enter");
   await release();
   await app.settle();
@@ -779,7 +779,7 @@ test("REP-13 reply keys pressed before the conversation loads open one composer"
 
   await app.press("Escape");
   await app.highlight("Person 5");
-  const again = await app.park("submit");
+  const again = await app.park("get_conversation");
   await app.press("r", "Escape", "Enter");
   await again();
   await app.settle();
@@ -803,7 +803,7 @@ test("REP-14 compose keys work while focus is inside a message", async ({ app, g
 test("REP-15 text typed before the reply opens goes into the reply", async ({ app, gmail }) => {
   await seeds.standard(gmail, app);
   await app.highlight("Person 3");
-  const release = await app.park("submit");
+  const release = await app.park("get_conversation");
   await app.press("r");
   await app.type("thanks");
   await release();
@@ -908,7 +908,7 @@ test("REP-17 a forward started while the message's body downloads carries all of
   const remove = app.page.getByRole("button", { name: "Remove contract.pdf" });
   await expect(remove).toHaveCount(0);
 
-  const saves = await app.park("submit", (b) => b.includes('"saveDraft"'));
+  const saves = await app.park("save_draft");
   await app.type("Forwarding the contract");
   await app.press("Meta+Shift+o");
   await app.type("kim@kite.test,");
@@ -996,7 +996,7 @@ test("REP-19 a reply discarded before its target's body or its own first load ar
   await app.press("Enter");
   await expect(app.conversationTitle).toHaveText(s.thread("p3").subject);
   await app.settle();
-  const release = await app.park("submit");
+  const release = await app.park(/\/invoke\/(save_draft|open_draft|discard_draft)$/);
   await app.press("r");
   await expect(app.editor).toBeFocused();
   await app.type("Never loaded");
@@ -1021,7 +1021,7 @@ test("REP-20 Cmd+Q before a reply's first load arrives keeps what was typed", as
   await app.press("Enter");
   await expect(app.conversationTitle).toHaveText(s.thread("p3").subject);
   await app.settle();
-  const release = await app.park("submit");
+  const release = await app.park(/\/invoke\/(save_draft|open_draft)$/);
   await app.press("r");
   await expect(app.editor).toBeFocused();
   await app.type("Typed before it loaded");

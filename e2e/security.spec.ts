@@ -27,7 +27,7 @@ const WEBVIEW_STATE = `(async () => {
     return stores.join("\\n");
   }));
   const json = (v) => JSON.stringify(v, (_k, x) => (x instanceof Map ? Object.fromEntries(x) : x));
-  const stores = [window.__sm.useChrome.getState(), window.__sm.useMirror.getState()].map(json);
+  const stores = [window.__sm.useChrome.getState(), window.__sm.useQueries.getState()].map(json);
   return [dump(localStorage), dump(sessionStorage), ...idb, ...stores, document.documentElement.outerHTML].join("\\n");
 })()`;
 

@@ -232,7 +232,7 @@ pub(crate) async fn reload_single_draft_from_gmail(
         if local.in_outbox
             || local.rev > before_rev
             || tx.read().has_draft_upsert(&local.id)?
-            || state.registry.is_draft_open(&local.id)
+            || state.is_draft_open(&local.id)
         {
             return Ok(());
         }
@@ -306,7 +306,7 @@ fn ingest_remote_draft_tx(
         {
             return Ok(RemoteDraftAction::None);
         }
-        if state.registry.is_draft_open(&rec.id) {
+        if state.is_draft_open(&rec.id) {
             let changed = rec.body_html != remote.body_html
                 || rec.subject != remote.subject
                 || rec.to != remote.to
@@ -464,7 +464,7 @@ fn prune_deleted_remote_drafts(
         if remote_ids.contains(gid) || tx.read().has_draft_upsert(&local.id)? {
             continue;
         }
-        if state.registry.is_draft_open(&local.id) {
+        if state.is_draft_open(&local.id) {
             local.lifecycle.clear_gmail_ids();
             local.lifecycle.gmail_change_skipped = false;
             tx.put_draft(&local)?;
@@ -712,7 +712,6 @@ fn attach_created_id_to_delete(
     }
     tx.queue_op(&NewOp {
         account,
-        action: None,
         kind: OpKind::DraftDelete,
         draft_id: Some(draft_id),
         gmail_draft_id: Some(gmail_draft_id),

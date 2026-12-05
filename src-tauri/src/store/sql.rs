@@ -6,10 +6,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::domain::{
-    AccountId, ActionNo, AttachmentId, DraftId, DraftKind, DraftWait, GmailAttachmentId,
-    GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, ModifyKind,
-    NoticeId, NoticeKind, OpId, OpKind, OutboxId, OutboxState, PinKind, Rev, SettingKey, SplitId,
-    SplitKind, SyncStatus, ThreadId, UndoEntryId,
+    AccountId, AttachmentId, DraftId, DraftKind, DraftWait, GmailAttachmentId, GmailDraftId,
+    GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, ModifyKind, NoticeId,
+    NoticeKind, OpId, OpKind, OutboxId, OutboxState, PinKind, Rev, SettingKey, SplitId, SplitKind,
+    SyncStatus, ThreadId, UndoEntryId,
 };
 
 use super::StoreError;
@@ -79,7 +79,6 @@ sql_int_id!(
     NoticeId,
     AttachmentId,
     Rev,
-    ActionNo,
     OpId,
     Millis
 );

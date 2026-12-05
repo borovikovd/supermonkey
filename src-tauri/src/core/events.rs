@@ -1,7 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::domain::{AccountId, DraftId, GmailDraftId, GmailThreadId, SubId, ThreadId};
-use crate::ipc::SubKey;
+use crate::domain::{AccountId, DraftId, GmailDraftId, GmailThreadId, ThreadId};
 
 use super::runtime::{Activity, Busy};
 
@@ -24,18 +23,8 @@ pub(crate) enum Effect {
         account: AccountId,
         thread: ThreadId,
     },
-    SubscribeList {
-        sub: SubId,
-        account: AccountId,
-        key: SubKey,
-    },
-    MoreResults {
-        sub: SubId,
-    },
-    Unsubscribe(SubId),
     CancelAccountListings(AccountId),
-    ResetSubs,
-    FetchSubscribedBodies,
+    FetchWatchedBodies,
     NetworkChanged {
         online: bool,
     },

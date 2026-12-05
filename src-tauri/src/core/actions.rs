@@ -2,18 +2,16 @@ use std::collections::HashMap;
 
 use crate::domain::query::Query;
 use crate::domain::{
-    AccountId, ActionNo, DraftId, GmailMessageId, LabelDelta, LabelId, Millis, OpKind, OutboxId,
-    PinKind, SnoozeEdit, Split, SplitId, SubId, SystemLabel, Thread, ThreadChange, ThreadModify,
-    UndoEntryId, plan_modify,
+    AccountId, DraftId, GmailMessageId, LabelDelta, LabelId, Millis, OpKind, OutboxId, PinKind,
+    SnoozeEdit, Split, SplitId, SystemLabel, Thread, ThreadChange, ThreadModify, UndoEntryId,
+    plan_modify,
 };
-use crate::ipc::{
-    Action, DraftSave, ModifyAction, RejectReason, Rejection, Setting, SnoozeChange, SplitInfo,
-    SubKey, Submitted,
-};
+use crate::ipc::{DraftSave, ModifyAction, Setting, SnoozeChange, SplitInfo};
 use crate::store::{
     Db, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction, WriteTx,
 };
 
+use super::CoreError;
 use super::drafts::{
     CreateDraftArgs, apply_update_fields, build_new_draft, draft_is_untouched,
     has_carried_sources_needing_download, validate_sendable,
@@ -21,155 +19,17 @@ use super::drafts::{
 use super::events::Effect;
 use super::outbox::{OutboxEvent, apply_outbox_event_tx};
 use super::writer_state::{
-    CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, SubOp, ThreadChangeRef,
-    WriterState,
+    CreateLabelOpPayloadRef, DraftOpPayloadRef, ModifyOpPayloadRef, ThreadChangeRef, WriterState,
 };
 
 pub(crate) const SEND_DELAY_MS: i64 = 10_000;
 
-#[derive(Debug)]
-struct ActionReject {
-    message: String,
-    reason: RejectReason,
-}
-
-impl ActionReject {
-    fn other(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            reason: RejectReason::Other,
-        }
-    }
-
-    fn split_rule(split: SplitId, msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-            reason: RejectReason::SplitRule { split },
-        }
-    }
-}
-
-enum StepErr {
-    Reject(ActionReject),
-    Store(StoreError),
-}
-
-impl From<StoreError> for StepErr {
-    fn from(value: StoreError) -> Self {
-        Self::Store(value)
-    }
-}
-
-impl From<ActionReject> for StepErr {
-    fn from(value: ActionReject) -> Self {
-        Self::Reject(value)
-    }
-}
-
-pub(crate) fn apply_batch(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    batch: Vec<Submitted>,
-) -> Result<(), StoreError> {
-    let mut last_ack = tx.read().last_action()?;
-    for item in &batch {
-        if item.n > last_ack {
-            state.staged_batch_ns.push(item.n);
-        }
-    }
-
-    for item in batch {
-        if item.n <= last_ack {
-            continue;
-        }
-        last_ack = item.n;
-        match item.action {
-            Err(bad) => {
-                tracing::warn!(n = item.n.0, kind = ?bad.kind, "refused unreadable action");
-                state.staged_rejections.push(Rejection {
-                    n: item.n,
-                    message: "Couldn't do that because of a bug in Supermonkey".to_owned(),
-                    reason: RejectReason::Other,
-                });
-            }
-            Ok(action) => {
-                let mark = state.effects_mark();
-                let res = tx.savepoint(|tx| apply_one(tx, state, item.n, action));
-                match res {
-                    Ok(()) => {}
-                    Err(StepErr::Reject(rej)) => {
-                        state.truncate_staged(mark);
-                        state.staged_rejections.push(Rejection {
-                            n: item.n,
-                            message: rej.message,
-                            reason: rej.reason,
-                        });
-                    }
-                    Err(StepErr::Store(err)) => return Err(err),
-                }
-            }
-        }
-    }
-
-    tx.set_last_action(last_ack)?;
-    state.staged_ack = Some(last_ack);
-    Ok(())
-}
-
-fn apply_one(
-    tx: &mut WriteTx<'_>,
-    state: &mut WriterState,
-    n: ActionNo,
-    action: Action,
-) -> Result<(), StepErr> {
-    match action {
-        Action::Reset => apply_reset(tx, state),
-        Action::Subscribe { sub, key } => apply_subscribe(tx, state, sub, key),
-        Action::Unsubscribe { sub } => {
-            state.stage_sub(SubOp::Unsubscribe(sub.clone()));
-            state.emit(Effect::Unsubscribe(sub));
-            Ok(())
-        }
-        Action::Modify(m) => apply_modify(tx, state, n, m),
-        Action::Undo { account, entry } => apply_undo(tx, state, account, entry),
-        Action::CreateLabel {
-            account,
-            id,
-            name,
-            apply,
-        } => apply_create_label(tx, state, n, account, &id, &name, apply),
-        Action::SaveDraft { draft, save } => apply_save_draft(tx, state, draft, save),
-        Action::CloseComposer { draft } => apply_close_composer(tx, state, draft),
-        Action::SendDraft { draft } => apply_send_draft(tx, state, n, draft),
-        Action::DiscardDraft { draft } => apply_discard_draft(tx, state, draft),
-        Action::CloseToast { outbox } => apply_close_toast(tx, state, outbox),
-        Action::AckNotice { notice } => {
-            tx.delete_notice(notice)?;
-            Ok(())
-        }
-        Action::SetSetting(setting) => apply_setting(tx, state, setting),
-        Action::Pin {
-            account,
-            kind,
-            value,
-            split,
-        } => apply_pin(tx, state, n, account, kind, &value, split),
-        Action::SaveSplits {
-            account,
-            splits,
-            deleted,
-        } => apply_save_splits(tx, account, splits, &deleted),
-        Action::RemoveAccount { account } => apply_remove_account(tx, state, account),
-        Action::MoreResults { sub } => {
-            state.emit(Effect::MoreResults { sub });
-            Ok(())
-        }
-    }
-}
-
-fn require_account(db: Db<'_>, account: AccountId) -> Result<crate::store::AccountRecord, StepErr> {
+fn require_account(
+    db: Db<'_>,
+    account: AccountId,
+) -> Result<crate::store::AccountRecord, CoreError> {
     db.account(account)?
-        .ok_or_else(|| ActionReject::other("That account is no longer in Supermonkey").into())
+        .ok_or_else(|| CoreError::other("That account is no longer in Supermonkey"))
 }
 
 pub(crate) fn sweep_untouched_drafts(
@@ -194,78 +54,17 @@ pub(crate) fn sweep_untouched_drafts(
     Ok(())
 }
 
-fn apply_reset(tx: &mut WriteTx<'_>, state: &mut WriterState) -> Result<(), StepErr> {
-    state.stage_sub(SubOp::Reset);
-    state.emit(Effect::ResetSubs);
-    sweep_untouched_drafts(tx, state)?;
-    Ok(())
-}
-
-fn apply_subscribe(
-    tx: &WriteTx<'_>,
-    state: &mut WriterState,
-    sub: SubId,
-    key: SubKey,
-) -> Result<(), StepErr> {
-    match &key {
-        SubKey::Conversation { thread, .. } => {
-            if let Some(row) = tx.read().thread_row(*thread)? {
-                state.emit(Effect::OpenConversation {
-                    account: row.account,
-                    thread: *thread,
-                });
-            }
-        }
-        SubKey::List { account, view } if view.has_gmail_listing() => {
-            state.emit(Effect::SubscribeList {
-                sub: sub.clone(),
-                account: *account,
-                key: key.clone(),
-            });
-        }
-        SubKey::Search { account, .. } => {
-            state.emit(Effect::SubscribeList {
-                sub: sub.clone(),
-                account: *account,
-                key: key.clone(),
-            });
-        }
-        SubKey::Composer { draft } => {
-            if let Some(rec) = tx.read().draft(draft)? {
-                if rec.lifecycle.waits_for.is_some()
-                    && let Some(thread) = rec.thread
-                {
-                    state.emit(Effect::OpenConversation {
-                        account: rec.account,
-                        thread,
-                    });
-                }
-                if has_carried_sources_needing_download(&rec) {
-                    state.emit(Effect::EnsureDraftAttachments {
-                        account: rec.account,
-                        draft: rec.id,
-                    });
-                }
-            }
-        }
-        SubKey::App | SubKey::Account { .. } | SubKey::List { .. } => {}
-    }
-    state.stage_sub(SubOp::Subscribe(sub, key));
-    Ok(())
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "modify plans per-thread label and snooze deltas, queues ops, and records undo atomically"
 )]
-fn apply_modify(
+pub(crate) fn apply_modify(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    n: ActionNo,
     m: ModifyAction,
-) -> Result<(), StepErr> {
+) -> Result<Option<UndoEntryId>, CoreError> {
     let _acct = require_account(tx.read(), m.account)?;
-    let delta = LabelDelta::new(m.add, m.remove).map_err(|e| ActionReject::other(e.to_string()))?;
+    let delta = LabelDelta::new(m.add, m.remove).map_err(|e| CoreError::other(e.to_string()))?;
     let snooze_edit = m.snooze.map(|s| match s {
         SnoozeChange::Set(at) => SnoozeEdit::Set(at),
         SnoozeChange::Clear => SnoozeEdit::Clear,
@@ -346,7 +145,6 @@ fn apply_modify(
             };
             tx.queue_op(&NewOp {
                 account: m.account,
-                action: Some(n),
                 kind: OpKind::Modify,
                 draft_id: None,
                 gmail_draft_id: None,
@@ -359,45 +157,40 @@ fn apply_modify(
         }
     }
 
-    if m.undoable && !changes.is_empty() {
-        tx.record_undo(
-            UndoEntryId(n.0),
-            m.account,
-            None,
-            &UndoAction::Mail { threads: changes },
-        )?;
-    }
+    let undo_id = if m.undoable && !changes.is_empty() {
+        Some(tx.record_undo(m.account, None, &UndoAction::Mail { threads: changes })?)
+    } else {
+        None
+    };
     if any_op {
         state.emit(Effect::KickOps(m.account));
     }
     state.emit(Effect::KickSnooze);
     state.emit(Effect::RefreshBadge);
-    Ok(())
+    Ok(undo_id)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "create label command unpacks action fields with writer transaction and state"
+    reason = "create label command unpacks command fields with writer transaction and state"
 )]
-fn apply_create_label(
+pub(crate) fn apply_create_label(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    n: ActionNo,
     account: AccountId,
     id: &LabelId,
     name: &str,
     apply: Option<ModifyAction>,
-) -> Result<(), StepErr> {
+) -> Result<Option<UndoEntryId>, CoreError> {
     let _acct = require_account(tx.read(), account)?;
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(ActionReject::other("Label name cannot be empty").into());
+        return Err(CoreError::other("Label name cannot be empty"));
     }
     tx.create_local_label(account, id, trimmed)?;
     state.freshness.bump_labels(account);
     tx.queue_op(&NewOp {
         account,
-        action: Some(n),
         kind: OpKind::CreateLabel,
         draft_id: None,
         gmail_draft_id: None,
@@ -408,24 +201,29 @@ fn apply_create_label(
     })?;
     state.emit(Effect::KickOps(account));
     if let Some(modify) = apply {
-        apply_modify(tx, state, n, modify)?;
+        return apply_modify(tx, state, modify);
     }
-    Ok(())
+    Ok(None)
 }
 
-fn apply_undo(
+pub(crate) fn apply_undo(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     account: AccountId,
-    entry: UndoEntryId,
-) -> Result<(), StepErr> {
+    entry: Option<UndoEntryId>,
+) -> Result<bool, CoreError> {
     let _acct = require_account(tx.read(), account)?;
-    let Some(rec) = tx.read().undo_entry(account, entry)? else {
-        return Err(ActionReject::other("That change can no longer be undone").into());
-    };
-    tx.delete_undo(account, entry)?;
+    let rec = match entry {
+        Some(id) => tx.read().undo_entry(account, id)?,
+        None => tx.read().latest_undo_entry(account)?,
+    }
+    .ok_or_else(|| CoreError::other("That change can no longer be undone"))?;
+    tx.delete_undo(account, rec.id)?;
     match rec.action {
-        UndoAction::Mail { threads } => undo_modify(tx, state, account, threads),
+        UndoAction::Mail { threads } => {
+            undo_modify(tx, state, account, threads)?;
+            Ok(false)
+        }
         UndoAction::Pin {
             pin_kind,
             value,
@@ -445,7 +243,7 @@ fn apply_undo(
             } else {
                 tx.remove_pin(account, pin_kind, &value)?;
             }
-            Ok(())
+            Ok(false)
         }
         UndoAction::Send { outbox } => undo_send(tx, state, outbox),
     }
@@ -460,7 +258,7 @@ fn undo_modify(
     state: &mut WriterState,
     account: AccountId,
     changes: Vec<ThreadChange>,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     let mut any_op = false;
     for change in changes {
         let Some(row) = tx.read().thread_row(change.thread)? else {
@@ -515,7 +313,6 @@ fn undo_modify(
             };
             tx.queue_op(&NewOp {
                 account,
-                action: None,
                 kind: OpKind::Modify,
                 draft_id: None,
                 gmail_draft_id: None,
@@ -536,20 +333,21 @@ fn undo_send(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     outbox: OutboxId,
-) -> Result<(), StepErr> {
-    if tx.read().outbox_row(outbox)?.is_none() {
-        return Err(ActionReject::other("That change can no longer be undone").into());
-    }
+) -> Result<bool, CoreError> {
+    let Some(row) = tx.read().outbox_row(outbox)? else {
+        return Err(CoreError::other("That change can no longer be undone"));
+    };
+    let reopen = row.item.state == crate::domain::OutboxState::Waiting && !row.item.undo_requested;
     apply_outbox_event_tx(tx, state, outbox, OutboxEvent::UndoRequested)?;
-    Ok(())
+    Ok(reopen)
 }
 
-fn apply_save_draft(
+pub(crate) fn apply_save_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     draft: DraftId,
     save: DraftSave,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     match save {
         DraftSave::Create {
             account,
@@ -610,7 +408,6 @@ pub(crate) fn schedule_draft_upsert(
     tx.delete_draft_upserts(draft.account, &draft.id)?;
     tx.queue_op(&NewOp {
         account: draft.account,
-        action: None,
         kind: OpKind::DraftUpsert,
         draft_id: Some(&draft.id),
         gmail_draft_id: draft.lifecycle.gmail_draft_id.as_ref(),
@@ -629,13 +426,13 @@ pub(crate) fn schedule_draft_upsert(
     Ok(())
 }
 
-fn apply_close_composer(
+pub(crate) fn apply_close_composer(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     draft: DraftId,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     let rec = tx.read().draft(&draft)?;
-    state.stage_sub(SubOp::DropComposer(draft));
+    state.drop_open_draft(draft);
     let Some(mut rec) = rec else {
         return Ok(());
     };
@@ -659,22 +456,21 @@ fn apply_close_composer(
     Ok(())
 }
 
-fn apply_send_draft(
+pub(crate) fn apply_send_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    n: ActionNo,
     draft: DraftId,
-) -> Result<(), StepErr> {
+) -> Result<UndoEntryId, CoreError> {
     let Some(mut rec) = tx.read().draft(&draft)? else {
-        return Err(ActionReject::other("That draft is gone").into());
+        return Err(CoreError::other("That draft is gone"));
     };
     if rec.in_outbox {
-        return Err(ActionReject::other("That draft is already sending").into());
+        return Err(CoreError::other("That draft is already sending"));
     }
     if let Err(msg) = validate_sendable(&rec) {
-        return Err(ActionReject::other(msg).into());
+        return Err(CoreError::other(msg));
     }
-    state.stage_sub(SubOp::DropComposer(draft));
+    state.drop_open_draft(draft);
     rec.lifecycle.keep();
     rec.lifecycle.gmail_change_skipped = false;
     tx.put_draft(&rec)?;
@@ -687,23 +483,22 @@ fn apply_send_draft(
         send_after,
         gmail_draft_id: None,
     })?;
-    tx.record_undo(
-        UndoEntryId(n.0),
+    let undo_id = tx.record_undo(
         rec.account,
         Some(outbox_id),
         &UndoAction::Send { outbox: outbox_id },
     )?;
     state.emit(Effect::KickOutbox(rec.account));
-    Ok(())
+    Ok(undo_id)
 }
 
-fn apply_discard_draft(
+pub(crate) fn apply_discard_draft(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     draft: DraftId,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     let rec = tx.read().draft(&draft)?;
-    state.stage_sub(SubOp::DropComposer(draft));
+    state.drop_open_draft(draft);
     let Some(rec) = rec else {
         return Ok(());
     };
@@ -724,7 +519,6 @@ fn discard_draft_record(
     if rec.lifecycle.gmail_draft_id.is_some() || rec.lifecycle.gmail_create_sent {
         tx.queue_op(&NewOp {
             account: rec.account,
-            action: None,
             kind: OpKind::DraftDelete,
             draft_id: Some(&rec.id),
             gmail_draft_id: rec.lifecycle.gmail_draft_id.as_ref(),
@@ -739,20 +533,20 @@ fn discard_draft_record(
     Ok(())
 }
 
-fn apply_close_toast(
+pub(crate) fn apply_close_toast(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     outbox: OutboxId,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     apply_outbox_event_tx(tx, state, outbox, OutboxEvent::ToastClosed)?;
     Ok(())
 }
 
-fn apply_setting(
+pub(crate) fn apply_setting(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     setting: Setting,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     match setting {
         Setting::RemoteImages { on } => {
             tx.set_setting(None, crate::domain::SettingKey::RemoteImages, on)?;
@@ -766,19 +560,13 @@ fn apply_setting(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pin command unpacks action fields with writer transaction and state"
-)]
-fn apply_pin(
+pub(crate) fn apply_pin(
     tx: &mut WriteTx<'_>,
-    _state: &mut WriterState,
-    n: ActionNo,
     account: AccountId,
     kind: PinKind,
     value: &str,
     split: SplitId,
-) -> Result<(), StepErr> {
+) -> Result<UndoEntryId, CoreError> {
     let _acct = require_account(tx.read(), account)?;
     let trimmed = value.trim();
     let normalized = match kind {
@@ -786,8 +574,7 @@ fn apply_pin(
         PinKind::Label => trimmed.to_owned(),
     };
     let prev = tx.set_pin(account, kind, &normalized, split)?;
-    tx.record_undo(
-        UndoEntryId(n.0),
+    let undo_id = tx.record_undo(
         account,
         None,
         &UndoAction::Pin {
@@ -796,15 +583,15 @@ fn apply_pin(
             previous: prev,
         },
     )?;
-    Ok(())
+    Ok(undo_id)
 }
 
-fn apply_save_splits(
+pub(crate) fn apply_save_splits(
     tx: &mut WriteTx<'_>,
     account: AccountId,
     splits: Vec<SplitInfo>,
     deleted: &[SplitId],
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     let _acct = require_account(tx.read(), account)?;
     let mut converted = Vec::with_capacity(splits.len());
     for (idx, s) in splits.into_iter().enumerate() {
@@ -812,7 +599,7 @@ fn apply_save_splits(
             && !s.query.trim().is_empty()
             && let Err(err) = Query::parse_rule(&s.query)
         {
-            return Err(ActionReject::split_rule(s.id, err.to_string()).into());
+            return Err(CoreError::split_rule(s.id, err.to_string()));
         }
         converted.push(Split {
             id: s.id,
@@ -828,18 +615,18 @@ fn apply_save_splits(
     Ok(())
 }
 
-fn apply_remove_account(
+pub(crate) fn apply_remove_account(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     account: AccountId,
-) -> Result<(), StepErr> {
+) -> Result<(), CoreError> {
     let Some(acct) = tx.read().account(account)? else {
         return Ok(());
     };
     let drafts = tx.read().drafts_for_account(account)?;
     let outbox_rows = tx.read().outbox_for_account(account)?;
     for d in drafts {
-        state.stage_sub(SubOp::DropComposer(d.id.clone()));
+        state.drop_open_draft(d.id.clone());
         state.emit(Effect::RemoveDraftFiles(d.id));
     }
     for o in outbox_rows {
@@ -849,7 +636,7 @@ fn apply_remove_account(
     if !files.is_empty() {
         state.emit(Effect::RemoveAttachmentFiles(files));
     }
-    state.stage_sub(SubOp::StopSearching(account));
+    state.emit(Effect::CancelAccountListings(account));
     state.freshness.clear_account(account);
     tx.remove_account(account)?;
     state.emit(Effect::RemoveAccount {

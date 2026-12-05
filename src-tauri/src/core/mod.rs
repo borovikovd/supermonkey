@@ -7,14 +7,13 @@ pub(crate) mod listings;
 pub(crate) mod network;
 pub(crate) mod notify;
 pub(crate) mod outbox;
+mod queries;
 pub(crate) mod runtime;
 pub(crate) mod snooze;
-pub(crate) mod subs;
 pub(crate) mod sync;
 pub(crate) mod unwanted;
 pub(crate) mod writer_state;
 
-use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +24,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::domain::{AccountId, SettingKey, ThreadId};
+use crate::domain::{AccountId, Rev, SettingKey, SplitId, ThreadId};
 use crate::gmail::{
     HttpClient, OAuthConfig, Priority as GmailPriority, QuotaConfig, Scheduler, TokenFile,
 };
@@ -40,13 +39,13 @@ use runtime::{Kick, Tasks};
 use snooze::{run_snooze_loop, wake_due_snoozes};
 use sync::AccountManager;
 use sync::drafts::{download_carried_draft_attachments, reload_single_draft_from_gmail};
+use writer_state::{ChangeNotifier, Presence};
 
 pub use drafts::DraftFiles;
 #[cfg(any(test, feature = "fake"))]
 pub use runtime::ManualClock;
 pub use runtime::{Activity, Busy, Clock, ClockSleep};
-pub use subs::diff_list;
-pub use writer_state::{ChannelSink, WriterState};
+pub use writer_state::{ChangeSink, WriterState};
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -76,7 +75,14 @@ pub trait Platform: Send + Sync {
 pub struct CoreError {
     pub kind: ErrorKind,
     pub message: String,
+    pub split: Option<SplitId>,
     pub internal: bool,
+}
+
+impl From<StoreError> for CoreError {
+    fn from(err: StoreError) -> Self {
+        Self::internal(err.to_string())
+    }
 }
 
 impl CoreError {
@@ -85,6 +91,7 @@ impl CoreError {
         Self {
             kind: ErrorKind::Other,
             message: message.into(),
+            split: None,
             internal: false,
         }
     }
@@ -94,6 +101,7 @@ impl CoreError {
         Self {
             kind: ErrorKind::Other,
             message: message.into(),
+            split: None,
             internal: true,
         }
     }
@@ -103,6 +111,7 @@ impl CoreError {
         Self {
             kind: ErrorKind::SignInCancelled,
             message: "Sign-in was cancelled".to_owned(),
+            split: None,
             internal: false,
         }
     }
@@ -112,6 +121,17 @@ impl CoreError {
         Self {
             kind: ErrorKind::DraftGone,
             message: "Draft was sent or deleted elsewhere".to_owned(),
+            split: None,
+            internal: false,
+        }
+    }
+
+    #[must_use]
+    pub fn split_rule(split: SplitId, message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::SplitRule,
+            message: message.into(),
+            split: Some(split),
             internal: false,
         }
     }
@@ -127,6 +147,7 @@ impl CoreError {
         CommandError {
             kind: self.kind,
             message,
+            split: self.split,
         }
     }
 }
@@ -155,7 +176,9 @@ pub struct Core {
     pub(crate) notifications: NotificationTracker,
     pub(crate) snooze_kick: Kick,
     pub(crate) platform: Box<dyn Platform>,
-    channel: Arc<Mutex<Option<ChannelSink>>>,
+    pub(crate) presence: Arc<Mutex<Presence>>,
+    pub(crate) notifier: ChangeNotifier,
+    pub(crate) bus: EffectBus,
     effects_rx: Mutex<Option<mpsc::UnboundedReceiver<(Effect, Busy)>>>,
 }
 
@@ -179,42 +202,40 @@ impl Core {
         let files = DraftFiles::new(&config.data_dir);
         let activity = Activity::new();
         let (bus, effects_rx) = EffectBus::new(activity.clone());
-        let channel: Arc<Mutex<Option<ChannelSink>>> = Arc::new(Mutex::new(None));
+        let presence = Arc::new(Mutex::new(Presence::default()));
 
-        let initial_conn =
-            crate::store::open_writer(&db_path).map_err(|e| CoreError::internal(e.to_string()))?;
+        let initial_conn = crate::store::open_writer(&db_path)?;
         drop(initial_conn);
 
         let pool_size = NonZeroUsize::new(READ_POOL_SIZE).unwrap_or(NonZeroUsize::MIN);
-        let pool = Arc::new(
-            ReadPool::open(&db_path, pool_size).map_err(|e| CoreError::internal(e.to_string()))?,
-        );
-        let (ack, rev) = pool
-            .with(|db| Ok::<_, StoreError>((db.last_action()?, db.rev()?)))
-            .map_err(|e| CoreError::internal(e.to_string()))?;
+        let pool = Arc::new(ReadPool::open(&db_path, pool_size)?);
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
+        )]
+        let rev = pool.with(|db| db.rev())?;
+        let notifier = ChangeNotifier::new(rev);
 
         let writer_state = WriterState::new(
-            ack,
-            rev,
-            true,
             config.clock.clone(),
-            bus,
-            Arc::clone(&channel),
+            bus.clone(),
+            Arc::clone(&presence),
+            notifier.clone(),
         );
         let writer = Writer::start(
             &db_path,
             writer_state,
             WriterState::on_commit,
             WriterState::on_rollback,
-        )
-        .map_err(|e| CoreError::internal(e.to_string()))?;
+        )?;
 
         let tasks = Tasks::new(activity.clone());
         let scheduler = Scheduler::new(config.quota);
         let network = Network::new(
             &config.gmail_base_url,
             http.clone(),
-            writer.clone(),
+            bus.clone(),
+            notifier.clone(),
             config.clock.clone(),
             activity.clone(),
         );
@@ -235,7 +256,7 @@ impl Core {
         );
         let listings = ListingManager::new(
             accounts.clone(),
-            writer.clone(),
+            notifier.clone(),
             config.clock.clone(),
             network.clone(),
             activity.clone(),
@@ -257,13 +278,20 @@ impl Core {
             notifications: NotificationTracker::new(),
             snooze_kick: Kick::new(),
             platform,
-            channel,
+            presence,
+            notifier,
+            bus,
             effects_rx: Mutex::new(Some(effects_rx)),
         }))
     }
 
-    pub fn set_channel(&self, sink: Option<ChannelSink>) {
-        *self.channel.lock() = sink;
+    pub fn set_change_sink(&self, sink: Option<ChangeSink>) {
+        self.notifier.set_sink(sink);
+    }
+
+    #[must_use]
+    pub fn latest_rev(&self) -> Rev {
+        self.notifier.latest_rev()
     }
 
     async fn sweep_crashed_drafts(&self) {
@@ -328,10 +356,7 @@ impl Core {
         ));
 
         self.network.spawn_probe(&self.tasks);
-        self.accounts
-            .start_existing()
-            .await
-            .map_err(|e| CoreError::internal(e.to_string()))?;
+        self.accounts.start_existing().await?;
         Ok(())
     }
 
@@ -412,12 +437,12 @@ async fn run_effect_loop(
             }
         };
         let (effect, busy) = item;
-        handle_effect(&core, effect).await;
+        handle_effect(&core, effect);
         drop(busy);
     }
 }
 
-async fn handle_effect(core: &Arc<Core>, effect: Effect) {
+fn handle_effect(core: &Arc<Core>, effect: Effect) {
     match effect {
         Effect::KickOps(account) => core.accounts.kick_ops(account),
         Effect::KickOutbox(account) => core.accounts.kick_outbox(account),
@@ -426,17 +451,11 @@ async fn handle_effect(core: &Arc<Core>, effect: Effect) {
         Effect::OpenConversation { account, thread } => {
             core.accounts.open_conversation(account, thread);
         }
-        Effect::SubscribeList { sub, account, key } => {
-            core.listings.subscribe(sub, account, key);
-        }
-        Effect::MoreResults { sub } => core.listings.more_results(&sub),
-        Effect::Unsubscribe(sub) => core.listings.unsubscribe(&sub),
         Effect::CancelAccountListings(account) => core.listings.cancel_account(account),
-        Effect::ResetSubs => core.listings.reset(),
-        Effect::FetchSubscribedBodies => fetch_subscribed_bodies(core).await,
+        Effect::FetchWatchedBodies => fetch_watched_bodies(core),
         Effect::NetworkChanged { online: true } => {
             core.accounts.on_online();
-            fetch_subscribed_bodies(core).await;
+            fetch_watched_bodies(core);
         }
         Effect::NetworkChanged { online: false } => core.accounts.on_offline(),
         Effect::RemoveAccount { account, email } => {
@@ -456,7 +475,7 @@ async fn handle_effect(core: &Arc<Core>, effect: Effect) {
             account,
             email,
             items,
-        } => dispatch_new_mail_notification(core, account, email, items).await,
+        } => dispatch_new_mail_notification(core, account, email, items),
     }
 }
 
@@ -505,14 +524,8 @@ fn spawn_reload_draft(
     });
 }
 
-async fn fetch_subscribed_bodies(core: &Core) {
-    let threads: Vec<ThreadId> = core
-        .writer
-        .call(StorePriority::Sync, |_tx, state| {
-            Ok::<_, StoreError>(state.registry.subscribed_threads().into_iter().collect())
-        })
-        .await
-        .unwrap_or_default();
+fn fetch_watched_bodies(core: &Core) {
+    let threads = core.presence.lock().watched_threads();
     for tid in threads {
         if let Ok(Some(row)) = core.pool.with(|db| db.thread_row(tid)) {
             core.accounts.open_conversation(row.account, tid);
@@ -520,7 +533,7 @@ async fn fetch_subscribed_bodies(core: &Core) {
     }
 }
 
-async fn dispatch_new_mail_notification(
+fn dispatch_new_mail_notification(
     core: &Core,
     account: AccountId,
     email: String,
@@ -530,13 +543,7 @@ async fn dispatch_new_mail_notification(
         .pool
         .with(|db| db.setting_is_on(Some(account), SettingKey::Muted))
         .unwrap_or(false);
-    let open_threads: HashSet<ThreadId> = core
-        .writer
-        .call(StorePriority::Sync, |_tx, state| {
-            Ok::<_, StoreError>(state.registry.open_threads())
-        })
-        .await
-        .unwrap_or_default();
+    let open_threads = core.presence.lock().open_threads();
     core.notifications.notify_new_mail(
         account,
         email,

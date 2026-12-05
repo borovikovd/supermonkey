@@ -1,18 +1,17 @@
 import { closeComposerOnScreen } from "./compose/session";
-import { act } from "./ipc/bridge";
 import type { View } from "./ipc/types";
 import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "./store/chrome";
 import {
   currentListLoaded,
+  currentListView,
   currentView,
   listShowsTrash,
   rowOf,
+  runModify,
   splitIdOf,
+  useQueries,
   visibleIds,
-  currentListView,
-} from "./store/current";
-import { useMirror } from "./store/mirror";
-import { appState } from "./store/mirror-core";
+} from "./store/queries";
 
 const chrome = () => useChrome.getState();
 
@@ -33,7 +32,7 @@ export function visibleSplits(): { split: number; first: string }[] {
   return out;
 }
 
-function whenMirrorHas<T>(
+function whenQueriesHave<T>(
   find: () => T | undefined,
   left: (s: ReturnType<typeof chrome>) => boolean,
   run: (found: T) => void,
@@ -44,10 +43,10 @@ function whenMirrorHas<T>(
     return null;
   }
   const stop = () => {
-    unsubMirror();
+    unsubQueries();
     unsubChrome();
   };
-  const unsubMirror = useMirror.subscribe(() => {
+  const unsubQueries = useQueries.subscribe(() => {
     const found = find();
     if (found === undefined) return;
     stop();
@@ -67,7 +66,7 @@ export function goToSplit(kind: "important" | "other") {
   chrome().forceSplit(target);
   stopSplitWait?.();
   const { account } = chrome();
-  stopSplitWait = whenMirrorHas(
+  stopSplitWait = whenQueriesHave(
     () => visibleSplits().find((s) => s.split === target),
     (s) => s.account !== account || currentView()?.kind !== "inbox",
     (split) => chrome().setHighlight(split.first),
@@ -79,12 +78,11 @@ export function highlight(key: string, opts: { headerToTop?: boolean } = {}) {
   chrome().setHighlight(key);
 }
 
-export function markReadOnOpen(thread: number) {
+export function markReadOnOpen(thread: number, unread?: boolean) {
   const { account } = chrome();
-  const row = rowOf(String(thread));
-  if (account === null || (row && !row.unread)) return;
-  act({
-    type: "modify",
+  const isUnread = unread ?? rowOf(String(thread))?.unread ?? true;
+  if (account === null || !isUnread) return;
+  runModify({
     account,
     kind: "read",
     threads: [thread],
@@ -97,17 +95,19 @@ export function markReadOnOpen(thread: number) {
 
 function markReadWhenLoaded(thread: number) {
   const loaded = () =>
-    Object.values(useMirror.getState().subs).some(
-      (s) => s.type === "conversation" && s.key.thread === thread && s.data,
-    );
+    Object.values(useQueries.getState().conversations).find((c) => c.thread === thread);
   const onScreen = () => {
     const screen = chrome().current()?.screen;
     return screen?.kind === "conversation" && screen.thread === thread;
   };
-  whenMirrorHas(
-    () => (loaded() ? thread : undefined),
+  whenQueriesHave(
+    loaded,
     () => !onScreen(),
-    markReadOnOpen,
+    (conv) =>
+      markReadOnOpen(
+        thread,
+        conv.messages.some((m) => m.unread),
+      ),
   );
 }
 
@@ -170,7 +170,7 @@ function followFocus() {
 }
 
 export function trackFocus() {
-  useMirror.subscribe(followFocus);
+  useQueries.subscribe(followFocus);
   useChrome.subscribe(followFocus);
 }
 
@@ -219,7 +219,7 @@ export function switchAccount(account: number) {
 }
 
 export function switchAccountAt(index: number) {
-  const a = appState(useMirror.getState())?.accounts[index];
+  const a = useQueries.getState().app?.accounts[index];
   if (a) switchAccount(a.id);
 }
 

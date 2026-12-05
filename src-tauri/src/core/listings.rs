@@ -7,30 +7,35 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::query::{Query, gmail_query};
-use crate::domain::{
-    AccountId, GmailListing, GmailThreadId, PageToken, SubId, SystemLabel, ThreadId,
-};
+use crate::domain::{AccountId, GmailListing, GmailThreadId, PageToken, SystemLabel, ThreadId};
 use crate::gmail::{
     Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority, ThreadQuery,
 };
-use crate::ipc::SubKey;
-use crate::store::{Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::ipc::{DbChanged, ListQuery};
+use crate::store::ReadPool;
 
 use super::network::Network;
 use super::runtime::{Activity, Clock, Tasks};
-use super::subs::ListingState;
 use super::sync::AccountManager;
 use super::sync::ingest::{IngestOpts, fetch_and_ingest_thread};
 use super::sync::worker::AccountSlot;
-use super::writer_state::{SubOp, WriterState};
+use super::writer_state::ChangeNotifier;
 
 const LISTING_PAGE_SIZE: u32 = 15;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
-struct SubListing {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ListingState {
+    pub(crate) remote_hits: Vec<ThreadId>,
+    pub(crate) searching: bool,
+    pub(crate) more: bool,
+}
+
+struct ActiveListing {
     account: AccountId,
     cancel: CancellationToken,
     more: Arc<Notify>,
+    state: ListingState,
 }
 
 #[derive(Clone)]
@@ -40,12 +45,12 @@ pub(crate) struct ListingManager {
 
 struct ListingInner {
     accounts: AccountManager,
-    writer: Writer<WriterState>,
+    notifier: ChangeNotifier,
     clock: Clock,
     network: Network,
     activity: Activity,
     tasks: Tasks,
-    subs: Mutex<HashMap<SubId, SubListing>>,
+    active: Mutex<HashMap<ListQuery, ActiveListing>>,
 }
 
 impl std::fmt::Debug for ListingManager {
@@ -57,12 +62,12 @@ impl std::fmt::Debug for ListingManager {
 impl ListingManager {
     #[expect(
         clippy::too_many_arguments,
-        reason = "listing manager coordinates Gmail pagination, storage writes, clock debounce, and network state"
+        reason = "listing manager coordinates Gmail pagination, change notifications, clock debounce, and network state"
     )]
     #[must_use]
     pub(crate) fn new(
         accounts: AccountManager,
-        writer: Writer<WriterState>,
+        notifier: ChangeNotifier,
         clock: Clock,
         network: Network,
         activity: Activity,
@@ -71,60 +76,92 @@ impl ListingManager {
         Self {
             inner: Arc::new(ListingInner {
                 accounts,
-                writer,
+                notifier,
                 clock,
                 network,
                 activity,
                 tasks,
-                subs: Mutex::new(HashMap::new()),
+                active: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    pub(crate) fn subscribe(&self, sub: SubId, account: AccountId, key: SubKey) {
-        self.unsubscribe(&sub);
+    #[must_use]
+    pub(crate) fn state_for(&self, key: &ListQuery) -> ListingState {
+        self.inner
+            .active
+            .lock()
+            .get(key)
+            .map(|e| e.state.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn watch(&self, key: ListQuery) {
+        let should_run = match &key {
+            ListQuery::Search { .. } => true,
+            ListQuery::View { view, .. } => view.has_gmail_listing(),
+        };
+        if !should_run {
+            return;
+        }
+        let account = key.account();
         let cancel = self.inner.tasks.token().child_token();
         let more = Arc::new(Notify::new());
-        self.inner.subs.lock().insert(
-            sub.clone(),
-            SubListing {
-                account,
-                cancel: cancel.clone(),
-                more: Arc::clone(&more),
-            },
-        );
+        {
+            let mut map = self.inner.active.lock();
+            if map.contains_key(&key) {
+                return;
+            }
+            map.insert(
+                key.clone(),
+                ActiveListing {
+                    account,
+                    cancel: cancel.clone(),
+                    more: Arc::clone(&more),
+                    state: ListingState::default(),
+                },
+            );
+        }
         let inner = Arc::clone(&self.inner);
         self.inner.tasks.spawn(async move {
-            run_listing(inner, sub, account, key, more, cancel).await;
+            run_listing(inner, key, account, more, cancel).await;
         });
     }
 
-    pub(crate) fn more_results(&self, sub: &SubId) {
-        if let Some(entry) = self.inner.subs.lock().get(sub) {
+    pub(crate) fn more_results(&self, key: &ListQuery) {
+        if let Some(entry) = self.inner.active.lock().get(key) {
             entry.more.notify_one();
         }
     }
 
-    pub(crate) fn unsubscribe(&self, sub: &SubId) {
-        let entry = self.inner.subs.lock().remove(sub);
+    pub(crate) fn unwatch(&self, key: &ListQuery) {
+        let entry = self.inner.active.lock().remove(key);
         if let Some(entry) = entry {
             entry.cancel.cancel();
         }
     }
 
     pub(crate) fn cancel_account(&self, account: AccountId) {
-        self.inner.subs.lock().retain(|_, entry| {
+        let mut changed = false;
+        self.inner.active.lock().retain(|_, entry| {
             if entry.account == account {
                 entry.cancel.cancel();
+                changed |= entry.state.searching || entry.state.more;
                 false
             } else {
                 true
             }
         });
+        if changed {
+            let _rev = self.inner.notifier.emit(DbChanged {
+                lists: vec![account],
+                ..DbChanged::default()
+            });
+        }
     }
 
     pub(crate) fn reset(&self) {
-        let all = std::mem::take(&mut *self.inner.subs.lock());
+        let all = std::mem::take(&mut *self.inner.active.lock());
         for (_, entry) in all {
             entry.cancel.cancel();
         }
@@ -136,22 +173,39 @@ enum RemoteQuery {
     View(GmailListing),
 }
 
+fn update_listing(inner: &ListingInner, key: &ListQuery, account: AccountId, state: ListingState) {
+    let changed = {
+        let mut map = inner.active.lock();
+        if let Some(entry) = map.get_mut(key) {
+            let diff = entry.state != state;
+            entry.state = state;
+            diff
+        } else {
+            false
+        }
+    };
+    if changed {
+        let _rev = inner.notifier.emit(DbChanged {
+            lists: vec![account],
+            ..DbChanged::default()
+        });
+    }
+}
+
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     reason = "pagination loop handles search debounce, offline pause/resume, auth failures, and MoreResults"
 )]
 async fn run_listing(
     inner: Arc<ListingInner>,
-    sub: SubId,
+    key: ListQuery,
     account: AccountId,
-    key: SubKey,
     more: Arc<Notify>,
     cancel: CancellationToken,
 ) {
-    let remote_query = match key {
-        SubKey::Search { query, .. } => {
+    let remote_query = match &key {
+        ListQuery::Search { query, .. } => {
             let sleep = inner.clock.sleep(SEARCH_DEBOUNCE);
             tokio::pin!(sleep);
             tokio::select! {
@@ -159,25 +213,21 @@ async fn run_listing(
                 () = cancel.cancelled() => return,
                 () = &mut sleep => {}
             }
-            let gmail_q = gmail_query(&query);
+            let gmail_q = gmail_query(query);
             if gmail_q.trim().is_empty() {
-                set_listing_state(&inner.writer, sub, ListingState::default()).await;
+                update_listing(&inner, &key, account, ListingState::default());
                 return;
             }
-            let parsed = Query::parse_search(&query, &inner.clock.local_now());
+            let parsed = Query::parse_search(query, &inner.clock.local_now());
             RemoteQuery::Search {
                 q: gmail_q,
                 include_spam_trash: parsed.looks_in_trash(),
             }
         }
-        SubKey::List { view, .. } => match view.into_gmail_listing() {
+        ListQuery::View { view, .. } => match view.clone().into_gmail_listing() {
             Some(listing) => RemoteQuery::View(listing),
             None => return,
         },
-        SubKey::App
-        | SubKey::Account { .. }
-        | SubKey::Conversation { .. }
-        | SubKey::Composer { .. } => return,
     };
 
     let mut page_token: Option<PageToken> = None;
@@ -191,16 +241,16 @@ async fn run_listing(
             return;
         }
         if !inner.network.is_online() {
-            set_listing_state(
-                &inner.writer,
-                sub.clone(),
+            update_listing(
+                &inner,
+                &key,
+                account,
                 ListingState {
                     remote_hits: remote_hits.clone(),
                     searching: false,
                     more: page_token.is_some(),
                 },
-            )
-            .await;
+            );
             if !wait_for_online(&mut online_rx, &cancel).await {
                 return;
             }
@@ -211,30 +261,30 @@ async fn run_listing(
             return;
         };
         let Some((grant_gen, gmail)) = slot.gmail() else {
-            set_listing_state(
-                &inner.writer,
-                sub,
+            update_listing(
+                &inner,
+                &key,
+                account,
                 ListingState {
                     remote_hits,
                     searching: false,
                     more: false,
                 },
-            )
-            .await;
+            );
             return;
         };
 
         let busy = inner.activity.enter();
-        set_listing_state(
-            &inner.writer,
-            sub.clone(),
+        update_listing(
+            &inner,
+            &key,
+            account,
             ListingState {
                 remote_hits: remote_hits.clone(),
                 searching: true,
                 more: page_token.is_some(),
             },
-        )
-        .await;
+        );
 
         let Some(loaded) = cancel
             .run_until_cancelled(load_listing_page(
@@ -255,17 +305,17 @@ async fn run_listing(
                 return;
             }
             Err(err) if err.outcome == Outcome::Offline || !inner.network.is_online() => {
-                inner.network.lost_if_unreachable(&err).await;
-                set_listing_state(
-                    &inner.writer,
-                    sub.clone(),
+                inner.network.lost_if_unreachable(&err);
+                update_listing(
+                    &inner,
+                    &key,
+                    account,
                     ListingState {
                         remote_hits: remote_hits.clone(),
                         searching: false,
                         more: page_token.is_some(),
                     },
-                )
-                .await;
+                );
                 drop(busy);
                 if !wait_for_online(&mut online_rx, &cancel).await {
                     return;
@@ -283,16 +333,16 @@ async fn run_listing(
                 continue;
             }
             Err(_) => {
-                set_listing_state(
-                    &inner.writer,
-                    sub,
+                update_listing(
+                    &inner,
+                    &key,
+                    account,
                     ListingState {
                         remote_hits,
                         searching: false,
                         more: page_token.is_some(),
                     },
-                )
-                .await;
+                );
                 return;
             }
         };
@@ -307,29 +357,29 @@ async fn run_listing(
         page_token = page.next;
         let has_more = page_token.is_some();
         if !has_more {
-            set_listing_state(
-                &inner.writer,
-                sub,
+            update_listing(
+                &inner,
+                &key,
+                account,
                 ListingState {
                     remote_hits,
                     searching: false,
                     more: false,
                 },
-            )
-            .await;
+            );
             drop(busy);
             return;
         }
-        set_listing_state(
-            &inner.writer,
-            sub.clone(),
+        update_listing(
+            &inner,
+            &key,
+            account,
             ListingState {
                 remote_hits: remote_hits.clone(),
                 searching: false,
                 more: true,
             },
-        )
-        .await;
+        );
         drop(busy);
         tokio::select! {
             biased;
@@ -471,18 +521,6 @@ async fn load_listing_page(
         hits,
         next: page.next_page_token,
     })
-}
-
-async fn set_listing_state(writer: &Writer<WriterState>, sub: SubId, listing: ListingState) {
-    super::log_err(
-        "update listing state",
-        writer
-            .call(StorePriority::Sync, move |_tx, state| {
-                state.stage_sub(SubOp::SetListing(sub, listing));
-                Ok::<_, StoreError>(())
-            })
-            .await,
-    );
 }
 
 async fn wait_for_online(

@@ -3,13 +3,12 @@ import { Paperclip, Star } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { resumeDraftById } from "../compose/start";
-import { act, fetchRows } from "../ipc/bridge";
+import { fetchRows } from "../ipc/client";
 import type { ListRow } from "../ipc/types";
 import { highlight as setHighlight, openConversation } from "../navigation";
 import { listScroll, useChrome } from "../store/chrome";
+import { putRows, requestMoreResults, useAppState, useCurrent } from "../store/queries";
 import { marked } from "./highlight";
-import { useAppState, useCurrent } from "../store/hooks";
-import { useMirror } from "../store/mirror";
 import { useCurrentList, useSplitCounts } from "./current-list";
 import { countLabel, formatTime } from "./format";
 
@@ -174,9 +173,9 @@ export function ListView() {
 
   const hovered = useRef<string | null>(null);
   const shown = useRef<string | null>(null);
-  const listSub = list.sub;
+  const listKey = list.listKey;
   useEffect(() => {
-    const target = highlight === null ? null : `${listSub ?? ""}:${highlight}`;
+    const target = highlight === null ? null : `${listKey ?? ""}:${highlight}`;
     if (target === shown.current) return;
     const fromPointer = hovered.current === highlight;
     hovered.current = null;
@@ -193,7 +192,7 @@ export function ListView() {
     if (header && (toTop || header.start < (v.scrollOffset ?? 0)))
       v.scrollToIndex(i - 1, { align: "start" });
     else v.scrollToIndex(i, { align: "auto" });
-  }, [highlight, items, v, listSub]);
+  }, [highlight, items, v, listKey]);
 
   const virtual = v.getVirtualItems();
   const rows = list.rows;
@@ -212,7 +211,7 @@ export function ListView() {
     const t = setTimeout(() => {
       for (const k of missing) fetching.add(k);
       fetchRows(isDrafts, missing)
-        .then((r) => useMirror.getState().putRows(r))
+        .then(putRows)
         .catch((err: unknown) => console.warn("fetch list rows", err))
         .finally(() => {
           for (const k of missing) fetching.delete(k);
@@ -230,13 +229,13 @@ export function ListView() {
   }, [items, oldestHit]);
   useEffect(() => {
     const tail = virtual.at(-1);
-    if (!list.more || !list.sub || !tail) return;
-    const at = `${list.sub}:${oldestHit ?? ""}:${items.length}`;
+    if (!list.more || !list.listKey || !list.query || !tail) return;
+    const at = `${list.listKey}:${oldestHit ?? ""}:${items.length}`;
     if (tail.index >= anchor - 14 && asked.current !== at) {
       asked.current = at;
-      act({ type: "moreResults", sub: list.sub });
+      requestMoreResults(list.query);
     }
-  }, [virtual, anchor, oldestHit, items.length, list.more, list.sub]);
+  }, [virtual, anchor, oldestHit, items.length, list.more, list.listKey, list.query]);
 
   const onClick = useCallback(
     (k: string) => {

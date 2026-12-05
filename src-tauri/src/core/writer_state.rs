@@ -1,39 +1,142 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AccountId, ActionNo, DraftId, GmailDraftId, GmailMessageId, HistoryId, LabelId, MessageChange,
-    Millis, Rev, SubId, ThreadChange, ThreadId,
+    AccountId, DraftId, GmailDraftId, GmailMessageId, HistoryId, LabelId, MessageChange, Millis,
+    Rev, ThreadChange, ThreadId,
 };
-use crate::ipc::{ChannelMessage, RejectReason, Rejection, SubKey};
-use crate::store::{Commit, Db};
+use crate::ipc::DbChanged;
+use crate::store::{Changes, Commit, Db, Table};
 
 use super::events::{Effect, EffectBus};
 use super::runtime::Clock;
-use super::subs::{ListingState, Registry};
 
 const MAX_LANDED_OPS: usize = 128;
 
 #[derive(Clone)]
-pub struct ChannelSink(Arc<dyn Fn(ChannelMessage) + Send + Sync>);
+pub struct ChangeSink(Arc<dyn Fn(DbChanged) + Send + Sync>);
 
-impl ChannelSink {
+impl ChangeSink {
     #[must_use]
-    pub fn new(f: impl Fn(ChannelMessage) + Send + Sync + 'static) -> Self {
+    pub fn new(f: impl Fn(DbChanged) + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
-    pub fn send(&self, msg: ChannelMessage) {
+    pub fn send(&self, msg: DbChanged) {
         (self.0)(msg);
     }
 }
 
-impl std::fmt::Debug for ChannelSink {
+impl std::fmt::Debug for ChangeSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ChannelSink(..)")
+        f.write_str("ChangeSink(..)")
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChangeNotifier {
+    seq: Arc<AtomicI64>,
+    sink: Arc<Mutex<Option<ChangeSink>>>,
+}
+
+impl std::fmt::Debug for ChangeNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeNotifier")
+            .field("rev", &self.latest_rev())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChangeNotifier {
+    #[must_use]
+    pub(crate) fn new(initial_rev: Rev) -> Self {
+        Self {
+            seq: Arc::new(AtomicI64::new(initial_rev.0)),
+            sink: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn latest_rev(&self) -> Rev {
+        Rev(self.seq.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_sink(&self, sink: Option<ChangeSink>) {
+        *self.sink.lock() = sink;
+    }
+
+    pub(crate) fn emit(&self, mut change: DbChanged) -> Rev {
+        if change.is_empty() {
+            return self.latest_rev();
+        }
+        let rev = Rev(self.seq.fetch_add(1, Ordering::AcqRel).saturating_add(1));
+        change.rev = rev;
+        let sink = self.sink.lock().clone();
+        if let Some(sink) = sink {
+            sink.send(change);
+        }
+        rev
+    }
+}
+
+const FLAG_OPEN: u8 = 1;
+const FLAG_PREFETCH: u8 = 2;
+
+#[derive(Debug, Default)]
+pub(crate) struct Presence {
+    open_drafts: HashSet<DraftId>,
+    threads: HashMap<ThreadId, u8>,
+}
+
+impl Presence {
+    pub(crate) fn open_draft(&mut self, draft: DraftId) {
+        self.open_drafts.insert(draft);
+    }
+
+    pub(crate) fn close_draft(&mut self, draft: &DraftId) {
+        self.open_drafts.remove(draft);
+    }
+
+    #[must_use]
+    pub(crate) fn is_draft_open(&self, draft: &DraftId) -> bool {
+        self.open_drafts.contains(draft)
+    }
+
+    pub(crate) fn watch_thread(&mut self, thread: ThreadId, open: bool) {
+        let bit = if open { FLAG_OPEN } else { FLAG_PREFETCH };
+        *self.threads.entry(thread).or_insert(0) |= bit;
+    }
+
+    pub(crate) fn unwatch_thread(&mut self, thread: ThreadId, open: bool) {
+        let bit = if open { FLAG_OPEN } else { FLAG_PREFETCH };
+        if let Some(flags) = self.threads.get_mut(&thread) {
+            *flags &= !bit;
+            if *flags == 0 {
+                self.threads.remove(&thread);
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn open_threads(&self) -> HashSet<ThreadId> {
+        self.threads
+            .iter()
+            .filter_map(|(&tid, &flags)| (flags & FLAG_OPEN != 0).then_some(tid))
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn watched_threads(&self) -> Vec<ThreadId> {
+        self.threads.keys().copied().collect()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.open_drafts.clear();
+        self.threads.clear();
     }
 }
 
@@ -165,74 +268,38 @@ impl Freshness {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum SubOp {
-    Reset,
-    Subscribe(SubId, SubKey),
-    Unsubscribe(SubId),
-    DropComposer(DraftId),
-    SetListing(SubId, ListingState),
-    StopSearching(AccountId),
-}
-
 pub struct WriterState {
-    pub(crate) registry: Registry,
     pub(crate) freshness: Freshness,
-    pub(crate) ack: ActionNo,
-    pub(crate) last_rev: Rev,
-    pub(crate) sent_rev: Rev,
-    pub(crate) online: bool,
     pub(crate) clock: Clock,
     pub(crate) bus: EffectBus,
-    pub(crate) channel: Arc<Mutex<Option<ChannelSink>>>,
+    presence: Arc<Mutex<Presence>>,
+    notifier: ChangeNotifier,
     staged_effects: Vec<Effect>,
-    staged_sub_ops: Vec<SubOp>,
-    pub(crate) staged_rejections: Vec<Rejection>,
-    pub(crate) staged_ack: Option<ActionNo>,
-    pub(crate) staged_batch_ns: Vec<ActionNo>,
-    staged_online: Option<bool>,
+    staged_drop_drafts: Vec<DraftId>,
 }
 
 impl std::fmt::Debug for WriterState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WriterState")
-            .field("ack", &self.ack)
-            .field("last_rev", &self.last_rev)
-            .field("online", &self.online)
-            .finish_non_exhaustive()
+        f.debug_struct("WriterState").finish_non_exhaustive()
     }
 }
 
 impl WriterState {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "writer state owns initial cursors, network flag, clock, effect bus, and channel sink"
-    )]
     #[must_use]
     pub(crate) fn new(
-        ack: ActionNo,
-        last_rev: Rev,
-        online: bool,
         clock: Clock,
         bus: EffectBus,
-        channel: Arc<Mutex<Option<ChannelSink>>>,
+        presence: Arc<Mutex<Presence>>,
+        notifier: ChangeNotifier,
     ) -> Self {
         Self {
-            registry: Registry::new(),
             freshness: Freshness::default(),
-            ack,
-            last_rev,
-            sent_rev: Rev(0),
-            online,
             clock,
             bus,
-            channel,
+            presence,
+            notifier,
             staged_effects: Vec::new(),
-            staged_sub_ops: Vec::new(),
-            staged_rejections: Vec::new(),
-            staged_ack: None,
-            staged_batch_ns: Vec::new(),
-            staged_online: None,
+            staged_drop_drafts: Vec::new(),
         }
     }
 
@@ -240,148 +307,116 @@ impl WriterState {
         self.staged_effects.push(effect);
     }
 
-    pub(crate) fn stage_sub(&mut self, op: SubOp) {
-        self.staged_sub_ops.push(op);
-    }
-
-    pub(crate) const fn stage_online(&mut self, online: bool) {
-        self.staged_online = Some(online);
+    pub(crate) fn drop_open_draft(&mut self, draft: DraftId) {
+        self.staged_drop_drafts.push(draft);
     }
 
     #[must_use]
-    pub(crate) const fn effects_mark(&self) -> (usize, usize) {
-        (self.staged_effects.len(), self.staged_sub_ops.len())
+    pub(crate) fn is_draft_open(&self, draft: &DraftId) -> bool {
+        self.presence.lock().is_draft_open(draft)
     }
 
-    pub(crate) fn truncate_staged(&mut self, mark: (usize, usize)) {
-        self.staged_effects.truncate(mark.0);
-        self.staged_sub_ops.truncate(mark.1);
-    }
-
-    fn apply_sub_ops(&mut self, sub_ops: Vec<SubOp>) {
-        for op in sub_ops {
-            match op {
-                SubOp::Reset => self.registry.clear(),
-                SubOp::Subscribe(id, key) => self.registry.subscribe(id, key),
-                SubOp::Unsubscribe(id) => {
-                    self.registry.unsubscribe(&id);
-                }
-                SubOp::DropComposer(draft) => self.registry.drop_composer(&draft),
-                SubOp::SetListing(id, listing) => self.registry.set_listing(&id, listing),
-                SubOp::StopSearching(account) => {
-                    self.registry.stop_searching_for_account(account);
-                }
+    pub(crate) fn on_commit(&mut self, _db: Db<'_>, commit: &Commit) {
+        let drops = std::mem::take(&mut self.staged_drop_drafts);
+        if !drops.is_empty() {
+            let mut p = self.presence.lock();
+            for d in &drops {
+                p.close_draft(d);
             }
         }
-    }
-
-    pub(crate) fn on_commit(&mut self, db: Db<'_>, commit: &Commit) {
-        self.last_rev = commit.rev;
-        if let Some(ack) = self.staged_ack.take() {
-            self.ack = self.ack.max(ack);
-        }
-        let online_changed = self.staged_online.take().is_some_and(|next| {
-            let changed = self.online != next;
-            self.online = next;
-            changed
-        });
-        let sub_ops = std::mem::take(&mut self.staged_sub_ops);
-        self.apply_sub_ops(sub_ops);
-        if online_changed {
-            self.registry.force_app_and_search();
-        }
-
-        let rejected = std::mem::take(&mut self.staged_rejections);
-        let had_batch = !self.staged_batch_ns.is_empty();
-        self.staged_batch_ns.clear();
-        let updates = self
-            .registry
-            .evaluate_commit(db, &commit.changes, commit.rev, self.online, &self.clock)
-            .unwrap_or_else(|err| {
-                super::log_err::<(), _>("project subscription updates", Err(err));
-                Vec::new()
-            });
-
         let effects = std::mem::take(&mut self.staged_effects);
         self.bus.emit_all(effects);
-
-        if had_batch || !rejected.is_empty() || !updates.is_empty() {
-            self.sent_rev = self.sent_rev.max(commit.rev);
-            let msg = ChannelMessage {
-                rev: commit.rev,
-                ack: self.ack,
-                rejected,
-                updates,
-            };
-            self.send_channel(msg);
-        }
+        let dirty = changes_to_db_changed(&commit.changes);
+        let _rev = self.notifier.emit(dirty);
     }
 
     pub(crate) fn on_rollback(&mut self) {
         self.staged_effects.clear();
-        self.staged_sub_ops.clear();
-        self.staged_rejections.clear();
-        self.staged_ack = None;
-        self.staged_online = None;
-        let failed = std::mem::take(&mut self.staged_batch_ns);
-        if !failed.is_empty() {
-            let rejected = failed
-                .into_iter()
-                .map(|n| Rejection {
-                    n,
-                    message: "Something went wrong inside Supermonkey".to_owned(),
-                    reason: RejectReason::Other,
-                })
-                .collect();
-            self.send_channel(ChannelMessage {
-                rev: self.last_rev,
-                ack: self.ack,
-                rejected,
-                updates: Vec::new(),
-            });
+        self.staged_drop_drafts.clear();
+    }
+}
+
+const ACCOUNT_SUMMARY_TABLES: &[Table] = &[
+    Table::Accounts,
+    Table::Labels,
+    Table::Splits,
+    Table::Threads,
+    Table::Outbox,
+    Table::Ops,
+    Table::Undo,
+    Table::Notices,
+    Table::Settings,
+];
+
+const LIST_TABLES: &[Table] = &[
+    Table::Threads,
+    Table::Messages,
+    Table::Labels,
+    Table::Splits,
+    Table::Pins,
+    Table::Accounts,
+    Table::Drafts,
+    Table::Outbox,
+];
+
+fn changes_to_db_changed(changes: &Changes) -> DbChanged {
+    let app = changes.has_any_account_table(Table::Accounts)
+        || changes.has_any_account_table(Table::Settings)
+        || changes.has_any_account_table(Table::Threads);
+    let mut accounts = Vec::new();
+    let mut lists = Vec::new();
+    for (acct, tables) in &changes.tables {
+        let Some(acct_id) = *acct else {
+            continue;
+        };
+        if ACCOUNT_SUMMARY_TABLES.iter().any(|t| tables.contains(t)) {
+            accounts.push(acct_id);
+        }
+        if LIST_TABLES.iter().any(|t| tables.contains(t)) {
+            lists.push(acct_id);
         }
     }
-
-    fn send_channel(&self, msg: ChannelMessage) {
-        let sink = self.channel.lock().clone();
-        if let Some(sink) = sink {
-            sink.send(msg);
-        }
+    let all_threads = changes.has_any_account_table(Table::Accounts)
+        || changes.has_any_account_table(Table::Attachments);
+    let all_drafts = changes.has_any_account_table(Table::Accounts);
+    DbChanged {
+        rev: Rev(0),
+        app,
+        accounts,
+        lists,
+        threads: changes.threads.iter().copied().collect(),
+        drafts: changes.drafts.iter().cloned().collect(),
+        all_threads,
+        all_drafts,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
-    use crate::core::actions::apply_batch;
-    use crate::core::runtime::{Activity, Busy};
-    use crate::ipc::{Action, NumberedAction, SubUpdate, Submitted};
+    use crate::core::runtime::Activity;
     use crate::store::{Priority as StorePriority, StoreError, Writer};
 
-    struct TestWriter {
-        _dir: tempfile::TempDir,
-        writer: Writer<WriterState>,
-        effects_rx: tokio::sync::mpsc::UnboundedReceiver<(Effect, Busy)>,
-        msgs: Arc<Mutex<Vec<ChannelMessage>>>,
-    }
-
-    fn test_writer() -> TestWriter {
+    #[test]
+    fn failed_commit_drops_effects_and_change_sink_releases_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("mail.db");
-        let (bus, effects_rx) = EffectBus::new(Activity::new());
-        let msgs: Arc<Mutex<Vec<ChannelMessage>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink_msgs = Arc::clone(&msgs);
-        let channel = Arc::new(Mutex::new(Some(ChannelSink::new(move |msg| {
-            sink_msgs.lock().push(msg);
-        }))));
-        let state = WriterState::new(
-            ActionNo(0),
-            Rev(0),
-            true,
-            Clock::manual(Millis(1_000)),
-            bus,
-            channel,
-        );
+        let db_path = dir.path().join("writer.db");
+        let (bus, mut effects_rx) = EffectBus::new(Activity::new());
+        let presence = Arc::new(Mutex::new(Presence::default()));
+        let notifier = ChangeNotifier::new(Rev(0));
+        let notifier_c = notifier.clone();
+        let changes: Arc<Mutex<Vec<DbChanged>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes_c = Arc::clone(&changes);
+        let reentrant_ok = Arc::new(AtomicBool::new(false));
+        let reentrant_c = Arc::clone(&reentrant_ok);
+        notifier.set_sink(Some(ChangeSink::new(move |msg| {
+            let unlocked = notifier_c.sink.try_lock().is_some();
+            reentrant_c.store(unlocked, Ordering::SeqCst);
+            changes_c.lock().push(msg);
+        })));
+        let state = WriterState::new(Clock::manual(Millis(1_000)), bus, presence, notifier);
         let writer = Writer::start(
             &db_path,
             state,
@@ -389,36 +424,10 @@ mod tests {
             WriterState::on_rollback,
         )
         .unwrap();
-        TestWriter {
-            _dir: dir,
-            writer,
-            effects_rx,
-            msgs,
-        }
-    }
-
-    fn sub_app(n: i64) -> Vec<Submitted> {
-        vec![Submitted::from(NumberedAction {
-            n: ActionNo(n),
-            action: Action::Subscribe {
-                sub: SubId("s1".to_owned()),
-                key: SubKey::App,
-            },
-        })]
-    }
-
-    #[test]
-    fn failed_batch_commit_rejects_actions_drops_effects_and_keeps_first_load() {
-        let TestWriter {
-            _dir,
-            writer,
-            mut effects_rx,
-            msgs,
-        } = test_writer();
 
         let err = writer
             .call(StorePriority::Ui, |tx, st| {
-                apply_batch(tx, st, sub_app(1))?;
+                let _acct = tx.create_account("ghost@acme.test", "Ghost")?;
                 st.emit(Effect::RefreshBadge);
                 tx.fail_commit();
                 Ok::<_, StoreError>(())
@@ -429,70 +438,21 @@ mod tests {
             effects_rx.try_recv().is_err(),
             "rollback drops staged effects"
         );
-
-        let sent = msgs.lock().clone();
-        assert_eq!(sent.len(), 1, "rollback emits one channel message");
-        assert_eq!(sent[0].ack, ActionNo(0), "ack does not advance on rollback");
-        assert_eq!(sent[0].rejected.len(), 1, "failed batch action is rejected");
-        assert_eq!(
-            sent[0].rejected[0].n,
-            ActionNo(1),
-            "rejection names failed action"
-        );
+        assert!(changes.lock().is_empty(), "rollback emits no DbChanged");
 
         writer
-            .call(StorePriority::Ui, |tx, st| apply_batch(tx, st, sub_app(2)))
+            .call(StorePriority::Ui, |tx, _st| {
+                let _acct = tx.create_account("ana@acme.test", "Ana")?;
+                Ok::<_, StoreError>(())
+            })
             .wait()
             .unwrap();
-        let last = msgs.lock().last().cloned().unwrap();
-        assert_eq!(last.ack, ActionNo(2), "subsequent batch advances ack");
+        let emitted = changes.lock().clone();
+        assert_eq!(emitted.len(), 1, "commit emits one DbChanged");
+        assert!(emitted[0].app, "account creation invalidates app");
         assert!(
-            matches!(
-                last.updates.as_slice(),
-                [SubUpdate::App { first: true, .. }]
-            ),
-            "retry subscribe still delivers first snapshot"
-        );
-        writer.stop().wait().unwrap();
-    }
-
-    #[test]
-    fn send_channel_releases_lock_before_invoking_sink() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("reentrant.db");
-        drop(crate::store::open_writer(&db_path).unwrap());
-        let activity = Activity::new();
-        let (bus, _rx) = EffectBus::new(activity);
-        let channel: Arc<Mutex<Option<ChannelSink>>> = Arc::new(Mutex::new(None));
-        let sink_channel = Arc::clone(&channel);
-        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let acquired_c = Arc::clone(&acquired);
-        *channel.lock() = Some(ChannelSink::new(move |_msg| {
-            let unlocked = sink_channel.try_lock().is_some();
-            acquired_c.store(unlocked, std::sync::atomic::Ordering::SeqCst);
-        }));
-        let state = WriterState::new(
-            ActionNo(0),
-            Rev(0),
-            true,
-            Clock::manual(Millis(1_000)),
-            bus,
-            Arc::clone(&channel),
-        );
-        let writer = Writer::start(
-            &db_path,
-            state,
-            WriterState::on_commit,
-            WriterState::on_rollback,
-        )
-        .unwrap();
-        writer
-            .call(StorePriority::Ui, |tx, st| apply_batch(tx, st, sub_app(1)))
-            .wait()
-            .unwrap();
-        assert!(
-            acquired.load(std::sync::atomic::Ordering::SeqCst),
-            "channel lock must be released before invoking external ChannelSink callback"
+            reentrant_ok.load(Ordering::SeqCst),
+            "sink lock must be released before invoking ChangeSink callback"
         );
         writer.stop().wait().unwrap();
     }

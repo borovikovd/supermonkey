@@ -478,7 +478,7 @@ test.describe("conversation", () => {
     await app.press("j", "j", "j", "j");
     await expect(app.highlighted).toContainText("Person 5");
     await expect(app.row("Person 5")).toHaveAttribute("data-unread");
-    const release = await app.park("submit");
+    const release = await app.park("get_conversation");
     await app.press("Enter", "Escape");
     await expect(app.list).toBeVisible();
     await release();
@@ -611,7 +611,7 @@ test.describe("conversation", () => {
 
     await expect(app.highlighted).toContainText("Person 1");
     await app.page.clock.pauseAt(await app.now());
-    const release = await app.park("submit");
+    const release = await app.park("get_conversation");
     await app.press("Enter");
     await expect(app.conversationTitle).toHaveText("Person 1");
     await app.press("Escape", "k");
@@ -860,7 +860,7 @@ test("CONV-27 z while the conversation that opened after e still loads undoes th
   await app.press("Enter");
   await expect(app.conversationTitle).toHaveText(s.thread("p4").subject);
 
-  const release = await app.park("submit");
+  const release = await app.park(/\/invoke\/(modify_threads|undo|get_conversation)$/);
   await app.press("e");
   await expect(app.conversationTitle).toHaveText(s.thread("p5").subject);
   await expect(app.messages).toHaveCount(0);
@@ -888,7 +888,7 @@ test("CONV-28 a conversation still loading when the app quits stays unread", asy
   await app.press("j", "j", "j", "j");
   await expect(app.highlighted).toContainText("Person 5");
   await expect(app.row("Person 5")).toHaveAttribute("data-unread");
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/get_conversation$/;
   await app.page.route(submit, () => undefined);
   await app.press("Enter");
   await expect(app.list).toHaveCount(0);

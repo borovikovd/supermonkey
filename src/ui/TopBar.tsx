@@ -4,7 +4,7 @@ import { composerKind, useComposeState } from "../compose/session";
 import type { CommandId } from "../keyboard/table";
 import { editSearch, highlight as moveHighlightTo, visibleSplits } from "../navigation";
 import { dom, useChrome } from "../store/chrome";
-import { useAppState, useCurrent, useSummary } from "../store/hooks";
+import { useAppState, useCurrent, useSummary } from "../store/queries";
 import { viewTitle } from "../store/views";
 import { CommandButton } from "./CommandButton";
 import { useCurrentList, useSplitCounts } from "./current-list";

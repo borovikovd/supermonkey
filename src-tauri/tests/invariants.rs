@@ -12,7 +12,7 @@ use supermonkey_lib::domain::{
     MessageFacts, MessageId, Millis, OTHER_POSITION, Pin, Router, SendAsAddress, Split, SplitId,
     SplitKind, SystemLabel, Thread, ThreadId,
 };
-use supermonkey_lib::ipc::{Command, Submitted};
+use supermonkey_lib::ipc::Command;
 use supermonkey_lib::store::{
     Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
 };
@@ -771,39 +771,25 @@ fn snooze_parser_and_picker_hold_invariants_across_dst_and_fuzz() {
 }
 
 #[test]
-fn ipc_command_and_submitted_handle_adversarial_json_without_panicking_or_leaking() {
+fn ipc_command_parse_handles_adversarial_json_without_panicking_or_leaking() {
     let secret = "PRIVATE_USER_BODY_SECRET_999";
-    let bad_actions = [
-        json!({"n": 1, "action": {"type": "modify", "account": "wrong", "note": secret}}),
-        json!({"n": 2, "action": {"type": "unknownAction", "body": secret}}),
-        json!({"n": 3, "action": secret}),
-        json!({"n": 4, "action": null}),
-        json!({"n": 5, "action": [1, 2, 3]}),
-    ];
-    for raw in bad_actions {
-        let sub: Submitted =
-            serde_json::from_value(raw).expect("Submitted absorbs unreadable actions");
-        let err = sub
-            .action
-            .expect_err("malformed action must deserialize as Err(Unreadable)");
-        let rendered = format!("{err:?}");
-        assert!(
-            !rendered.contains(secret),
-            "Unreadable debug output must never leak user text: {rendered}"
-        );
-    }
-
     let bad_commands: &[(&str, Value)] = &[
-        ("submit", json!({"actions": "not-an-array"})),
-        ("nonexistent", json!({})),
+        (
+            "modify_threads",
+            json!({"action": {"account": "wrong", "note": secret}}),
+        ),
+        ("nonexistent", json!({"body": secret})),
         ("fetch_rows", json!(null)),
         ("open_url", json!({"url": 12345})),
-        ("snooze_options", json!({"text": ["bad"]})),
+        ("snooze_options", json!({"text": ["bad", secret]})),
     ];
     for (name, args) in bad_commands {
+        let err = Command::parse(name, args.clone())
+            .expect_err("malformed command must return CommandError");
         assert!(
-            Command::parse(name, args.clone()).is_err(),
-            "malformed command {name} must return Err"
+            !err.message.contains(secret),
+            "CommandError message must never leak user text: {}",
+            err.message
         );
     }
 }

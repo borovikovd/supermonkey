@@ -74,5 +74,5 @@ export const liveMessageHas = (state: GmailState, threadId: string, label: strin
     (m) => m.labels.includes(label) && !m.labels.includes("TRASH") && !m.labels.includes("SPAM"),
   );
 
-export const CONVERSATION_SUBS = `Object.fromEntries(Object.entries(window.__sm.useMirror.getState().subs)
-  .filter(([, s]) => s.type === "conversation").map(([id, s]) => [String(s.key.thread), id]))`;
+export const CONVERSATION_SUBS = `Object.fromEntries(Object.values(window.__sm.useQueries.getState().conversations)
+  .map((c) => [String(c.thread), String(c.thread)]))`;

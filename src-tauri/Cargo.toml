@@ -76,7 +76,6 @@ xattr = "1"
 
 [dev-dependencies]
 chrono-tz = "0.10"
-proptest = "1"
 sm-fake-gmail = { path = "crates/sm-fake-gmail" }
 tauri = { version = "2.12", features = ["macos-private-api", "test"] }
 tempfile = "3"

@@ -22,7 +22,7 @@ import {
   signInAgain,
   snoozeOptions,
   unblockSender,
-} from "../ipc/bridge";
+} from "../ipc/client";
 import type { BlockedSenders, PinKind, SnoozeChoice } from "../ipc/types";
 import { registerKeys } from "../keyboard/dispatch";
 import { measure } from "../keyboard/meter";
@@ -36,8 +36,7 @@ import {
 } from "../keyboard/table";
 import { closePalette, goTo, switchAccount } from "../navigation";
 import { useChrome, type PaletteMode } from "../store/chrome";
-import { rowOf } from "../store/current";
-import { useAppState, useCurrent, useSummary } from "../store/hooks";
+import { rowOf, useAppState, useCurrent, useSummary } from "../store/queries";
 import { reportSignIn } from "./AuthScreens";
 
 type Item = { id: string; label: string; keys?: string[]; run: () => void };

@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 
-import { addAccount, errorText, failedWith, signInAgain } from "../ipc/bridge";
+import { addAccount, errorText, failedWith, signInAgain } from "../ipc/client";
 import { useChrome } from "../store/chrome";
 
 const failure = (e: unknown): string | null =>

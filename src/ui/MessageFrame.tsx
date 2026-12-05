@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { getBodies } from "../ipc/bridge";
+import { getBodies } from "../ipc/client";
 import type { MessageBody } from "../ipc/types";
 import { dispatchKey } from "../keyboard/dispatch";
 import { UntrustedFrame } from "./UntrustedFrame";

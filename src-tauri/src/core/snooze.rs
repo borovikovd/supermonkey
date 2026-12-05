@@ -75,7 +75,6 @@ fn wake_thread_snooze(
         };
         tx.queue_op(&NewOp {
             account,
-            action: None,
             kind: OpKind::Modify,
             draft_id: None,
             gmail_draft_id: None,

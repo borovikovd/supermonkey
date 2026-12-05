@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { act, signInAgain } from "../ipc/bridge";
+import { queueRemoveAccount, queueSaveSplits, queueSetSetting, signInAgain } from "../ipc/client";
 import { keyText, sheet as shortcutSheet } from "../keyboard/table";
 import type { AccountInfo, SplitInfo } from "../ipc/types";
 import { closeSheet, openSplitSettings } from "../navigation";
 import { useChrome } from "../store/chrome";
+import { useAppState, useCurrent, useSummary } from "../store/queries";
 import { reportSignIn } from "./AuthScreens";
-import { useAppState, useCurrent, useSummary } from "../store/hooks";
 
 function Sheet({
   title,
@@ -103,7 +103,7 @@ function AccountBlock({ a }: { a: AccountInfo }) {
         <Toggle
           label="Mute notifications"
           on={a.muted}
-          onChange={(on) => act({ type: "setSetting", setting: "muted", account: a.id, on })}
+          onChange={(on) => void queueSetSetting({ setting: "muted", account: a.id, on })}
         />
       </div>
       <div className="flex flex-wrap gap-2 pt-2">
@@ -137,7 +137,7 @@ function AccountBlock({ a }: { a: AccountInfo }) {
             </span>
             <button
               className="rounded-md bg-danger px-2 py-1 text-inverse"
-              onClick={() => act({ type: "removeAccount", account: a.id })}
+              onClick={() => void queueRemoveAccount(a.id)}
             >
               Remove
             </button>
@@ -161,7 +161,7 @@ function Settings() {
         <Toggle
           label="Load remote images"
           on={app.settings.remoteImages}
-          onChange={(on) => act({ type: "setSetting", setting: "remoteImages", on })}
+          onChange={(on) => void queueSetSetting({ setting: "remoteImages", on })}
         />
       </div>
       {app.accounts.map((a) => (
@@ -205,19 +205,24 @@ function Splits() {
   const save = () => {
     if (saving) return;
     setSaving(true);
-    act({ type: "saveSplits", account, splits: rows, deleted }, ({ refusal }) => {
-      if (!alive.current) {
-        if (refusal !== null) toast.error(refusal.message);
-        return;
-      }
-      setSaving(false);
-      if (refusal === null) {
+    void queueSaveSplits(account, rows, deleted, {
+      onOk: () => {
+        if (!alive.current) return;
+        setSaving(false);
         if (useChrome.getState().sheet === "splits") closeSheet();
-      } else if (refusal.reason.kind === "splitRule") {
-        setRefused({ [refusal.reason.split]: refusal.message });
-      } else {
-        toast.error(refusal.message);
-      }
+      },
+      onErr: (err) => {
+        if (!alive.current) {
+          toast.error(err.message);
+          return;
+        }
+        setSaving(false);
+        if (err.kind === "splitRule" && err.split !== null) {
+          setRefused({ [err.split]: err.message });
+        } else {
+          toast.error(err.message);
+        }
+      },
     });
   };
   const move = (i: number, d: number) => {

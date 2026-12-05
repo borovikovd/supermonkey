@@ -51,10 +51,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![
-            commands::connect,
-            commands::dispatch,
-        ])
+        .invoke_handler(commands::handler())
         .setup(|app| {
             let app_menu = menu::build(app.handle())?;
             app.set_menu(app_menu)?;

@@ -24,7 +24,7 @@ use super::drafts::DraftFiles;
 use super::events::Effect;
 use super::network::Network;
 use super::runtime::{Activity, Clock, Tasks};
-use super::writer_state::{SubOp, WriterState};
+use super::writer_state::WriterState;
 use super::{CoreError, Platform};
 use ops::run_op_worker;
 use outbox::run_outbox;
@@ -83,7 +83,7 @@ impl AccountGmail {
             if err.is_auth_failed() {
                 self.slot.mark_auth_failed(self.grant_gen).await;
             }
-            self.slot.network.lost_if_unreachable(err).await;
+            self.slot.network.lost_if_unreachable(err);
         }
         res
     }
@@ -399,9 +399,9 @@ impl AccountManager {
                         tx.set_needs_signin(existing.id, false)?;
                         tx.set_sync_status(existing.id, SyncStatus::Syncing)?;
                         tx.clear_history(existing.id)?;
-                        state.stage_sub(SubOp::StopSearching(existing.id));
                         state.emit(Effect::CancelAccountListings(existing.id));
-                        state.emit(Effect::FetchSubscribedBodies);
+                        state.emit(Effect::CancelAccountListings(existing.id));
+                        state.emit(Effect::FetchWatchedBodies);
                         existing
                     }
                     None => tx.create_account(&email_for_db, &display_name)?,
@@ -462,7 +462,7 @@ impl AccountManager {
                 } else {
                     tx.create_account(&email_for_db, &display_name)?.id
                 };
-                state.emit(Effect::FetchSubscribedBodies);
+                state.emit(Effect::FetchWatchedBodies);
                 Ok::<_, StoreError>(id)
             })
             .await

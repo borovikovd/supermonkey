@@ -1,12 +1,11 @@
 import { useMemo } from "react";
 
 import { useChrome } from "../store/chrome";
-import { listKey } from "../store/current";
-import { useCurrent, useListView, useSummary } from "../store/hooks";
+import { listQuery, useCurrent, useListView, useSummary } from "../store/queries";
 
 export function useCurrentList() {
   const { account, cur } = useCurrent();
-  return useListView(account !== null && cur ? listKey(account, cur.where) : null);
+  return useListView(account !== null && cur ? listQuery(account, cur.where) : null);
 }
 
 export function useSplitCounts() {

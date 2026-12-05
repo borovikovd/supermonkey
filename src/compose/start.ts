@@ -1,12 +1,18 @@
 import { toast } from "sonner";
 
-import { act } from "../ipc/bridge";
+import { queueSaveDraft } from "../ipc/client";
 import type { ConversationData, DraftKind, Notice, OutboxRow } from "../ipc/types";
 import { openConversation, switchAccount } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { conversationData, openConversationData, visibleIds } from "../store/current";
-import { useMirror } from "../store/mirror";
-import { accountSummary, appState } from "../store/mirror-core";
+import {
+  convKey,
+  openConversationData,
+  runUndo,
+  trackDraftWrite,
+  useQueries,
+  viewConversation,
+  visibleIds,
+} from "../store/queries";
 import {
   closeComposerOnScreen,
   composerOnScreen,
@@ -24,10 +30,9 @@ export function startCompose() {
   if (account === null) return;
   closeComposerOnScreen();
   const draft = crypto.randomUUID();
-  act({
-    type: "saveDraft",
+  trackDraftWrite(
     draft,
-    save: {
+    queueSaveDraft(draft, {
       type: "create",
       account,
       kind: "new",
@@ -35,8 +40,8 @@ export function startCompose() {
       thread: null,
       target: null,
       startedOnLatest: false,
-    },
-  });
+    }),
+  );
   openScreen(draft);
 }
 
@@ -85,7 +90,7 @@ let stopWaiting: (() => void) | null = null;
 
 function whenLoaded(thread: number, trashMode: boolean, run: (data: ConversationData) => void) {
   stopWaiting?.();
-  const ready = () => conversationData(useMirror.getState(), thread, trashMode);
+  const ready = () => viewConversation(useQueries.getState(), convKey(thread, trashMode));
   const aim = (data: ConversationData) => {
     if (!data.gone) run(data);
     else typedAhead = null;
@@ -101,7 +106,7 @@ function whenLoaded(thread: number, trashMode: boolean, run: (data: Conversation
   };
   let frame = 0;
   const stop = () => {
-    unsubMirror();
+    unsubQueries();
     unsubChrome();
     cancelAnimationFrame(frame);
     if (stopWaiting === stop) stopWaiting = null;
@@ -111,7 +116,7 @@ function whenLoaded(thread: number, trashMode: boolean, run: (data: Conversation
     stop();
     typedAhead = null;
   });
-  const unsubMirror = useMirror.subscribe(() => {
+  const unsubQueries = useQueries.subscribe(() => {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const d = ready();
@@ -165,10 +170,9 @@ export function startReply(mode: ReplyMode, boundHighlight?: string | null) {
       return;
     }
     const draft = crypto.randomUUID();
-    act({
-      type: "saveDraft",
+    trackDraftWrite(
       draft,
-      save: {
+      queueSaveDraft(draft, {
         type: "create",
         account,
         kind,
@@ -176,8 +180,8 @@ export function startReply(mode: ReplyMode, boundHighlight?: string | null) {
         thread,
         target: selected,
         startedOnLatest: selected === latest,
-      },
-    });
+      }),
+    );
     openInline(draft, thread, selected);
   });
 }
@@ -189,11 +193,11 @@ export function resumeDraftById(draft: string) {
     resumeDraft(draft, data.thread, own.target);
     return;
   }
-  resumeDraft(draft, useMirror.getState().rows[draft]?.thread ?? null, null);
+  resumeDraft(draft, useQueries.getState().rows[draft]?.thread ?? null, null);
 }
 
 export function reopenDraft(account: number, draft: string, thread: number | null) {
-  if (!appState(useMirror.getState())?.accounts.some((a) => a.id === account)) {
+  if (!useQueries.getState().app?.accounts.some((a) => a.id === account)) {
     toast("That account was removed");
     return;
   }
@@ -206,15 +210,11 @@ export function reopenDraft(account: number, draft: string, thread: number | nul
 
 export function undoSend(row: OutboxRow) {
   if (row.undoEntry === null) return;
-  act({ type: "undo", account: row.account, entry: row.undoEntry }, ({ refusal, before }) => {
-    if (refusal) {
-      toast.error(refusal.message);
-      return;
-    }
-    const was = accountSummary(before, row.account)?.outbox.find((r) => r.id === row.id);
-    if (was?.state === "waiting" && !was.undoRequested) {
-      reopenDraft(row.account, row.draft, row.thread);
-    }
+  runUndo(row.account, row.undoEntry, {
+    onOk: (reopen) => {
+      if (reopen) reopenDraft(row.account, row.draft, row.thread);
+    },
+    onErr: (err) => toast.error(err.message),
   });
 }
 

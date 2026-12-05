@@ -29,7 +29,7 @@ async function leavesAtOnce(
   action: () => Promise<void>,
 ): Promise<void> {
   await app.highlight(row);
-  const release = await app.park("submit");
+  const release = await app.park("modify_threads");
   await action();
   await expect(app.row(row), `${row} leaves ${where} at once`).toHaveCount(0);
   await release();
@@ -470,7 +470,7 @@ test.describe("TRI-10 each action removes its row from the right lists", () => {
     await app.press("Enter");
     await expect(app.page.getByRole("heading", { name: "New Message" })).toBeVisible();
     await app.settle();
-    const releaseSend = await app.park("submit");
+    const releaseSend = await app.park("send_draft");
     await app.press("Meta+Enter");
     await expect(app.list).toBeVisible();
     await expect(app.rows).toHaveCount(drafts - 1);
@@ -482,7 +482,7 @@ test.describe("TRI-10 each action removes its row from the right lists", () => {
     await app.row("Fwd: Contract").click();
     await expect(app.editor).toBeVisible();
     await app.settle();
-    const releaseDiscard = await app.park("submit");
+    const releaseDiscard = await app.park("discard_draft");
     await app.press("Meta+Shift+Comma");
     await expect(app.editor).toHaveCount(0);
     await app.press("Escape");

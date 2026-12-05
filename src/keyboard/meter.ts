@@ -1,4 +1,4 @@
-import { launch, perfReport } from "../ipc/bridge";
+import { launch, perfReport } from "../ipc/client";
 
 const BUDGETS: Record<string, number> = {
   j: 50,
