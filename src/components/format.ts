@@ -1,3 +1,7 @@
+import type { Addr } from "../api/types";
+
+export const formatAddr = (a: Addr) => (a.name ? `${a.name} <${a.email}>` : a.email);
+
 export const countLabel = (n: number) => (n > 999 ? "999+" : String(n));
 
 export function formatTime(ms: number): string {

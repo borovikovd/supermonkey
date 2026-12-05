@@ -14,7 +14,7 @@ import {
   targets,
   unsubscribe,
 } from "../../commands/mail";
-import { formatAddr } from "../compose/RecipientField";
+import { formatAddr } from "../../components/format";
 import { setDraftFrom } from "../../commands/compose-session";
 import {
   blockedSenders,

@@ -1,6 +1,5 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { toast } from "sonner";
 
 import type {
   AppEvent,
@@ -150,6 +149,12 @@ function drain() {
   drainNext();
 }
 
+let onMutationError: ((message: string) => void) | null = null;
+
+export function setMutationErrorHandler(handler: (message: string) => void): void {
+  onMutationError = handler;
+}
+
 export type MutateCallbacks<R> = {
   onOk?: (result: R) => void;
   onErr?: (err: CommandFailed) => void;
@@ -170,7 +175,7 @@ export function mutate<K extends CommandName>(
     } catch (e: unknown) {
       if (e instanceof CommandFailed) {
         if (cb.onErr) cb.onErr(e);
-        else if (!cb.silent) toast.error(e.message);
+        else if (!cb.silent) onMutationError?.(e.message);
         return;
       }
       console.warn(`${command} failed; sending again`, e);

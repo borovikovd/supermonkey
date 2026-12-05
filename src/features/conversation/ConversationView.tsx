@@ -15,9 +15,9 @@ import {
   useQueries,
   useWatchConversation,
 } from "../../state/queries";
-import { CommandButton } from "../shell/CommandButton";
+import { CommandButton } from "../../components/CommandButton";
 import { blocks } from "../../state/folds";
-import { formatTime } from "../shell/format";
+import { formatTime } from "../../components/format";
 import { LoadingBody, MessageFrame } from "./MessageFrame";
 
 type Address = MessageSummary["from"];

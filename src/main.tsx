@@ -1,9 +1,17 @@
 import { createRoot } from "react-dom/client";
+import { toast } from "sonner";
 
 import "./theme.css";
 import { App } from "./App";
 import { closeComposers, closeGoneReplies } from "./commands/compose-session";
-import { inTauri, onEvent, pendingWork, quitNow, whenCommitted } from "./api/client";
+import {
+  inTauri,
+  onEvent,
+  pendingWork,
+  quitNow,
+  setMutationErrorHandler,
+  whenCommitted,
+} from "./api/client";
 import { installKeys } from "./commands/dispatch";
 import { openNotification, trackFocus } from "./commands/navigation";
 import { useChrome } from "./state/chrome";
@@ -12,6 +20,7 @@ import { startSession, useQueries } from "./state/queries";
 if (import.meta.env.DEV || !inTauri)
   Object.assign(window, { __sm: { useChrome, useQueries, pending: pendingWork } });
 
+setMutationErrorHandler((msg) => toast.error(msg));
 installKeys();
 trackFocus();
 closeGoneReplies();

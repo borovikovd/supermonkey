@@ -4,8 +4,8 @@ import type { AccountInfo, View } from "../../api/types";
 import type { CommandId } from "../../commands/table";
 import { openSheet, switchAccount } from "../../commands/navigation";
 import { useCurrent } from "../../state/queries";
-import { CommandButton } from "./CommandButton";
-import { countLabel } from "./format";
+import { CommandButton } from "../../components/CommandButton";
+import { countLabel } from "../../components/format";
 
 const VIEWS: { kind: View["kind"]; icon: typeof Inbox; command: CommandId }[] = [
   { kind: "inbox", icon: Inbox, command: "g-inbox" },

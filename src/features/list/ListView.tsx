@@ -7,10 +7,16 @@ import { fetchRows } from "../../api/client";
 import type { ListRow } from "../../api/types";
 import { highlight as setHighlight, openConversation } from "../../commands/navigation";
 import { listScroll, useChrome } from "../../state/chrome";
-import { putRows, requestMoreResults, useAppState, useCurrent } from "../../state/queries";
+import {
+  putRows,
+  requestMoreResults,
+  useAppState,
+  useCurrent,
+  useCurrentList,
+  useSplitCounts,
+} from "../../state/queries";
+import { countLabel, formatTime } from "../../components/format";
 import { marked } from "./highlight";
-import { useCurrentList, useSplitCounts } from "./current-list";
-import { countLabel, formatTime } from "../shell/format";
 
 const ROW = 36;
 const HEADER = 28;

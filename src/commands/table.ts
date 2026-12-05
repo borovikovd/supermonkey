@@ -63,7 +63,7 @@ import {
   toggleExpand,
   toggleExpandAll,
   toggleSelect,
-} from "./nav";
+} from "./list-nav";
 import { measure } from "./meter";
 
 export type Ctx = {

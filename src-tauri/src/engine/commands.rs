@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::db::{Priority as StorePriority, StoreError, WriteTx};
+use crate::db::{Db, Priority as StorePriority, StoreError, WriteTx};
 use crate::model::contacts::{contact_matches, is_excluded, rank};
 use crate::model::ipc::{
     AccountSummary, AppState, BlockResult, BlockedSenders, ContactSuggestion, ConversationData,
@@ -35,6 +37,17 @@ use super::{Core, CoreError};
 const MAX_AUTOCOMPLETE: usize = 6;
 
 impl Core {
+    async fn read_ui<T, F>(&self, job: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Db<'_>) -> Result<T, CoreError> + Send + 'static,
+    {
+        let pool = Arc::clone(&self.pool);
+        tokio::task::spawn_blocking(move || pool.with(job))
+            .await
+            .map_err(|err| CoreError::internal(err.to_string()))?
+    }
+
     async fn write_ui<T, F>(&self, job: F) -> Result<T, CoreError>
     where
         T: Send + 'static,
@@ -59,23 +72,25 @@ impl Core {
         })
     }
 
-    pub fn get_app_state(&self) -> Result<AppState, CoreError> {
+    pub async fn get_app_state(&self) -> Result<AppState, CoreError> {
         let online = self.network.is_online();
-        Ok(self.pool.with(|db| project_app_state(db, online))?)
+        self.read_ui(move |db| Ok(project_app_state(db, online)?))
+            .await
     }
 
-    pub fn get_account_summary(
+    pub async fn get_account_summary(
         &self,
         account: AccountId,
     ) -> Result<Option<AccountSummary>, CoreError> {
-        Ok(self.pool.with(|db| project_account_summary(db, account))?)
+        self.read_ui(move |db| Ok(project_account_summary(db, account)?))
+            .await
     }
 
-    pub fn get_list(&self, key: &ListQuery) -> Result<ListSnapshot, CoreError> {
-        let listing = self.listings.state_for(key);
-        Ok(self
-            .pool
-            .with(|db| project_list(db, key, &listing, &self.clock))?)
+    pub async fn get_list(&self, key: ListQuery) -> Result<ListSnapshot, CoreError> {
+        let listing = self.listings.state_for(&key);
+        let clock = self.clock.clone();
+        self.read_ui(move |db| Ok(project_list(db, &key, &listing, &clock)?))
+            .await
     }
 
     pub fn watch_listing(&self, key: ListQuery) {
@@ -90,7 +105,7 @@ impl Core {
         self.listings.more_results(key);
     }
 
-    pub fn get_conversation(
+    pub async fn get_conversation(
         &self,
         thread: ThreadId,
         trash_mode: bool,
@@ -98,11 +113,13 @@ impl Core {
     ) -> Result<ConversationData, CoreError> {
         self.presence.lock().watch_thread(thread, open);
         let rev = self.notifier.latest_rev();
-        let (account, data) = self.pool.with(|db| {
-            let acct = db.thread_row(thread)?.map(|r| r.account);
-            let data = project_conversation(db, thread, trash_mode, rev)?;
-            Ok::<_, StoreError>((acct, data))
-        })?;
+        let (account, data) = self
+            .read_ui(move |db| {
+                let acct = db.thread_row(thread)?.map(|r| r.account);
+                let data = project_conversation(db, thread, trash_mode, rev)?;
+                Ok((acct, data))
+            })
+            .await?;
         if let Some(acct) = account {
             self.accounts.open_conversation(acct, thread);
         }
@@ -113,22 +130,25 @@ impl Core {
         self.presence.lock().unwatch_thread(thread, open);
     }
 
-    pub fn open_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
+    pub async fn open_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
         self.presence.lock().open_draft(draft.clone());
         let rev = self.notifier.latest_rev();
-        let (rec_info, state) = self.pool.with(|db| {
-            let rec = db.draft(&draft)?;
-            let needs_thread = rec
-                .as_ref()
-                .filter(|r| !r.in_outbox && r.lifecycle.waits_for.is_some())
-                .and_then(|r| r.thread.map(|t| (r.account, t)));
-            let needs_att = rec
-                .as_ref()
-                .filter(|r| !r.in_outbox && has_carried_sources_needing_download(r))
-                .map(|r| r.account);
-            let state = project_draft(db, &draft, rev)?;
-            Ok::<_, StoreError>(((needs_thread, needs_att), state))
-        })?;
+        let lookup = draft.clone();
+        let (rec_info, state) = self
+            .read_ui(move |db| {
+                let rec = db.draft(&lookup)?;
+                let needs_thread = rec
+                    .as_ref()
+                    .filter(|r| !r.in_outbox && r.lifecycle.waits_for.is_some())
+                    .and_then(|r| r.thread.map(|t| (r.account, t)));
+                let needs_att = rec
+                    .as_ref()
+                    .filter(|r| !r.in_outbox && has_carried_sources_needing_download(r))
+                    .map(|r| r.account);
+                let state = project_draft(db, &lookup, rev)?;
+                Ok(((needs_thread, needs_att), state))
+            })
+            .await?;
         if state.gone {
             self.presence.lock().close_draft(&draft);
         } else {
@@ -145,9 +165,10 @@ impl Core {
         Ok(state)
     }
 
-    pub fn get_draft(&self, draft: &DraftId) -> Result<DraftState, CoreError> {
+    pub async fn get_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
         let rev = self.notifier.latest_rev();
-        Ok(self.pool.with(|db| project_draft(db, draft, rev))?)
+        self.read_ui(move |db| Ok(project_draft(db, &draft, rev)?))
+            .await
     }
 
     pub async fn modify_threads(
@@ -239,38 +260,43 @@ impl Core {
             .await
     }
 
-    pub fn fetch_rows(&self, drafts: bool, keys: Vec<String>) -> Result<Vec<ListRow>, CoreError> {
-        Ok(self.pool.with(|db| fetch_rows(db, drafts, keys))?)
+    pub async fn fetch_rows(
+        &self,
+        drafts: bool,
+        keys: Vec<String>,
+    ) -> Result<Vec<ListRow>, CoreError> {
+        self.read_ui(move |db| Ok(fetch_rows(db, drafts, keys)?))
+            .await
     }
 
-    pub fn get_bodies(&self, ids: &[MessageId]) -> Result<Vec<MessageBody>, CoreError> {
-        Ok(self.pool.with(|db| {
-            let rows = db.message_bodies(ids)?;
-            Ok::<_, StoreError>(
-                rows.into_iter()
-                    .map(|r| MessageBody {
-                        id: r.id,
-                        html: r.html,
-                        quote_html: r.quote_html,
-                    })
-                    .collect(),
-            )
-        })?)
+    pub async fn get_bodies(&self, ids: Vec<MessageId>) -> Result<Vec<MessageBody>, CoreError> {
+        self.read_ui(move |db| {
+            let rows = db.message_bodies(&ids)?;
+            Ok(rows
+                .into_iter()
+                .map(|r| MessageBody {
+                    id: r.id,
+                    html: r.html,
+                    quote_html: r.quote_html,
+                })
+                .collect())
+        })
+        .await
     }
 
-    pub fn autocomplete(
+    pub async fn autocomplete(
         &self,
         account: AccountId,
-        query: &str,
+        query: String,
     ) -> Result<Vec<ContactSuggestion>, CoreError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        if query.trim().is_empty() {
             return Ok(Vec::new());
         }
         let now = self.clock.now();
-        Ok(self.pool.with(|db| {
+        self.read_ui(move |db| {
+            let trimmed = query.trim();
             let Some(acct) = db.account(account)? else {
-                return Ok::<_, StoreError>(Vec::new());
+                return Ok(Vec::new());
             };
             let identity = acct.into_identity();
             let candidates = db.contact_candidates(account, trimmed)?;
@@ -297,7 +323,8 @@ impl Core {
                     match_end: span.end,
                 })
                 .collect())
-        })?)
+        })
+        .await
     }
 
     pub async fn add_account(&self) -> Result<AccountId, CoreError> {
@@ -366,12 +393,13 @@ impl Core {
         unblock_sender(account, id, &self.accounts).await
     }
 
-    pub fn sender_threads(
+    pub async fn sender_threads(
         &self,
         account: AccountId,
         thread: ThreadId,
     ) -> Result<Vec<ThreadId>, CoreError> {
-        sender_threads(account, thread, &self.pool)
+        self.read_ui(move |db| sender_threads(db, account, thread))
+            .await
     }
 
     pub async fn add_attachment(
@@ -387,7 +415,8 @@ impl Core {
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(CoreError::other("Attachment exceeds the 25 MB limit"));
         }
-        let existing = self.pool.with(|db| db.draft(&draft))?;
+        let lookup = draft.clone();
+        let existing = self.read_ui(move |db| Ok(db.draft(&lookup)?)).await?;
         let Some(rec) = existing else {
             return Err(CoreError::draft_gone());
         };

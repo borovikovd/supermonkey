@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{ChangeSink, Core, CoreError};
+use crate::engine::{ChangeSink, Core};
 use crate::model::ipc::{AppEvent, CommandError, LaunchInfo};
 use crate::model::{AccountId, ThreadId};
 
@@ -106,11 +106,7 @@ impl Session {
 
     pub async fn connect(&self) -> Result<LaunchInfo, CommandError> {
         self.mark_connected_and_show();
-        self.inner
-            .core
-            .connect()
-            .await
-            .map_err(CoreError::into_command_error)
+        Ok(self.inner.core.connect().await?)
     }
 
     fn mark_connected_and_show(&self) {

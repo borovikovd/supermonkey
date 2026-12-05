@@ -15,8 +15,6 @@ function parseAddr(text: string): Addr | null {
   return { name: null, email: t };
 }
 
-export const formatAddr = (a: Addr) => (a.name ? `${a.name} <${a.email}>` : a.email);
-
 function splitAddrs(text: string): Addr[] {
   const parts = text.split(/[\n;]+|,(?=(?:[^"]*"[^"]*")*[^"]*$)/);
   return parts.map(parseAddr).filter((a): a is Addr => a !== null);

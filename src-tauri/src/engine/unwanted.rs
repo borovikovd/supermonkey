@@ -1,4 +1,4 @@
-use crate::db::{MessageRecord, ReadPool, StoreError, ThreadRow};
+use crate::db::{Db, MessageRecord, ReadPool, StoreError, ThreadRow};
 use crate::gmail::{HttpClient, Priority as GmailPriority, one_click_unsubscribe};
 use crate::mime::{Mailto, PlainMessage, build_plain, list_unsubscribe};
 use crate::model::ipc::{BlockResult, BlockedSender, BlockedSenders, Unsubscribed};
@@ -15,41 +15,47 @@ struct ThreadTarget {
     fallback_msg: Option<MessageRecord>,
 }
 
+fn load_thread_target_db(
+    db: Db<'_>,
+    account: AccountId,
+    thread: ThreadId,
+) -> Result<ThreadTarget, StoreError> {
+    let acct = db
+        .account(account)?
+        .ok_or(StoreError::NotFound("account"))?;
+    let row = db
+        .thread_row(thread)?
+        .ok_or(StoreError::NotFound("thread"))?;
+    if row.account != account {
+        return Err(StoreError::Invalid("thread belongs to another account"));
+    }
+    let identity = acct.into_identity();
+    let mut msgs = db.thread_messages(thread)?;
+    let other_pos = msgs
+        .iter()
+        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email));
+    let other_msg = other_pos.map(|i| msgs.swap_remove(i));
+    let fallback_msg = if other_msg.is_none() {
+        msgs.iter()
+            .rposition(|m| !m.is_draft)
+            .map(|i| msgs.swap_remove(i))
+    } else {
+        None
+    };
+    Ok(ThreadTarget {
+        identity,
+        row,
+        other_msg,
+        fallback_msg,
+    })
+}
+
 fn load_thread_target(
     pool: &ReadPool,
     account: AccountId,
     thread: ThreadId,
 ) -> Result<ThreadTarget, StoreError> {
-    pool.with(|db| {
-        let acct = db
-            .account(account)?
-            .ok_or(StoreError::NotFound("account"))?;
-        let row = db
-            .thread_row(thread)?
-            .ok_or(StoreError::NotFound("thread"))?;
-        if row.account != account {
-            return Err(StoreError::Invalid("thread belongs to another account"));
-        }
-        let identity = acct.into_identity();
-        let mut msgs = db.thread_messages(thread)?;
-        let other_pos = msgs
-            .iter()
-            .rposition(|m| m.is_live && !identity.is_mine(&m.from.email));
-        let other_msg = other_pos.map(|i| msgs.swap_remove(i));
-        let fallback_msg = if other_msg.is_none() {
-            msgs.iter()
-                .rposition(|m| !m.is_draft)
-                .map(|i| msgs.swap_remove(i))
-        } else {
-            None
-        };
-        Ok(ThreadTarget {
-            identity,
-            row,
-            other_msg,
-            fallback_msg,
-        })
-    })
+    pool.with(|db| load_thread_target_db(db, account, thread))
 }
 
 async fn send_unsubscribe_mailto(
@@ -150,17 +156,17 @@ pub(crate) async fn unsubscribe_thread(
 }
 
 pub(crate) fn sender_threads(
+    db: Db<'_>,
     account: AccountId,
     thread: ThreadId,
-    pool: &ReadPool,
 ) -> Result<Vec<ThreadId>, CoreError> {
-    let Ok(target) = load_thread_target(pool, account, thread) else {
+    let Ok(target) = load_thread_target_db(db, account, thread) else {
         return Ok(Vec::new());
     };
     let Some(sender) = target.other_msg else {
         return Ok(Vec::new());
     };
-    pool.with(|db| db.sender_inbox_threads(account, &sender.from.email))
+    db.sender_inbox_threads(account, &sender.from.email)
         .map_err(|e| CoreError::internal(e.to_string()))
 }
 

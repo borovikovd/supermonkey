@@ -11,8 +11,9 @@ import { command, keyText, shortHintOf, useCommand } from "../../commands/table"
 import { openPalette } from "../../commands/navigation";
 import { useChrome } from "../../state/chrome";
 import { useAppState, useDraft } from "../../state/queries";
-import { UntrustedFrame } from "../conversation/UntrustedFrame";
-import { RecipientField, formatAddr, type RecipientHandle } from "./RecipientField";
+import { UntrustedFrame } from "../../components/UntrustedFrame";
+import { formatAddr } from "../../components/format";
+import { RecipientField, type RecipientHandle } from "./RecipientField";
 import {
   EMPTY_FIELDS,
   attachFiles,

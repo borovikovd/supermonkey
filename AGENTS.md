@@ -224,18 +224,19 @@ Assume every `.await` lets the world change.
     `db/` (schema, mail/account/draft/search/contact queries, writer actor, read pool),
     `engine/` (`Core`, commands, read projections, actions, writer state, drafts, outbox, listings,
     snooze, network, notifications, unwanted, attachments, sync workers),
-    `host/` (`Session`, `Host`, Tauri commands, standard menu with app-owned Quit, platform adapters, logging, optional `web` bridge),
+    `host/` (`Session`, `Host`, domain-grouped Tauri `commands/`, standard menu with app-owned Quit, platform adapters, logging, optional `web` bridge),
     `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture),
     `bin/` (`e2e-server`, `perf-fixture`).
   - `src-tauri/crates/sm-fake-gmail`: standalone in-process fake Gmail server.
   - `src/` (edges checked by `checks/deps.test.ts`):
-    `api/` (Tauri/web client, mutation queue, wire types),
+    `api/` (Tauri/web client, mutation queue, wire types — zero UI dependencies),
     `state/` (Zustand stores, query cache, optimistic overlay, views, folds, auth),
-    `commands/` (keyboard dispatcher, command table, actions, navigation, compose workflow),
+    `commands/` (keyboard dispatcher, command table, actions, navigation, list-nav, compose workflow),
+    `components/` (shared UI primitives & formatting; `src/components/UntrustedFrame.tsx` is the single path for mail
+    HTML — sandbox keeps `allow-scripts` only because WebKit otherwise drops
+    parent listeners; its CSP executes nothing),
     `features/` (`list/`, `conversation/`, `compose/`, `overlays/`, `shell/`); design tokens
-    in `src/theme.css`. `src/features/conversation/UntrustedFrame.tsx` is the single path for mail
-    HTML (sandbox keeps `allow-scripts` only because WebKit otherwise drops
-    parent listeners; its CSP executes nothing).
+    in `src/theme.css`.
 - **Tests:** E2E tests live in `e2e/*.spec.ts` using `e2e/app.ts`,
   `e2e/control.ts`, and `e2e/seeds.ts` (`app.advance()`, `app.settle()`).
   Rust invariant/chaos tests live in `src-tauri/tests/invariants.rs` and

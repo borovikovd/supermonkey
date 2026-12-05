@@ -218,7 +218,7 @@ async fn failed_commit_and_panicking_job_leave_core_consistent_and_idle() {
         "core returns to idle after failed and panicking commits"
     );
 
-    let app = core.get_app_state().unwrap();
+    let app = core.get_app_state().await.unwrap();
     assert!(
         app.accounts.is_empty(),
         "rolled-back account never appears in app state"
@@ -906,4 +906,105 @@ async fn reopening_mid_first_sync_downloads_remaining_bodies() {
             .is_ok(),
         "reopened core stops cleanly"
     );
+}
+
+fn invoke_mock(
+    webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<tauri::ipc::InvokeResponseBody, serde_json::Value> {
+    let url = "tauri://localhost"
+        .parse()
+        .map_err(|err| serde_json::json!(format!("{err}")))?;
+    tauri::test::get_ipc_response(
+        webview,
+        tauri::webview::InvokeRequest {
+            cmd: cmd.to_owned(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url,
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: tauri::http::HeaderMap::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_owned(),
+        },
+    )
+}
+
+fn invoke_ok<T: serde::de::DeserializeOwned>(
+    webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<T, String> {
+    let reply = invoke_mock(webview, cmd, body).map_err(|e| e.to_string())?;
+    reply.deserialize().map_err(|e| e.to_string())
+}
+
+#[test]
+fn tauri_command_handler_dispatches_ipc_and_serializes_command_errors() {
+    use supermonkey_lib::model::ipc::{
+        AppState, CommandError, ConversationData, LaunchInfo, SnoozeChoice,
+    };
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    let dir = tempfile::tempdir().unwrap();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_fake, session) = tauri::async_runtime::block_on(async {
+        let fake = sm_fake_gmail::FakeGmail::start();
+        let core = ChaosEnv::open_core(dir.path(), &fake, Millis(1_762_000_000_000))
+            .await
+            .unwrap();
+        let host = Box::new(TestHost {
+            exited: Arc::clone(&exited),
+        });
+        (fake, Session::new(core, host))
+    });
+
+    let app = mock_builder()
+        .manage(session.clone())
+        .invoke_handler(supermonkey_lib::host::commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+        .build()
+        .unwrap();
+
+    let launch: LaunchInfo = invoke_ok(&webview, "connect", serde_json::json!({})).unwrap();
+    assert!(
+        launch.max_attachment_bytes > 0,
+        "connect returns launch info"
+    );
+
+    let state: AppState = invoke_ok(&webview, "get_app_state", serde_json::json!({})).unwrap();
+    assert!(state.accounts.is_empty(), "fresh app has no accounts");
+
+    let conv: ConversationData = invoke_ok(
+        &webview,
+        "get_conversation",
+        serde_json::json!({ "thread": 999, "trashMode": false, "open": false }),
+    )
+    .unwrap();
+    assert!(conv.gone, "camelCase trashMode reaches get_conversation");
+
+    let choices: Vec<SnoozeChoice> = invoke_ok(
+        &webview,
+        "snooze_options",
+        serde_json::json!({ "text": "" }),
+    )
+    .unwrap();
+    assert!(!choices.is_empty(), "snooze_options returns picker choices");
+
+    let err_val = invoke_mock(
+        &webview,
+        "open_url",
+        serde_json::json!({ "url": "javascript:alert(1)" }),
+    )
+    .expect_err("disallowed scheme must return CommandError");
+    let err: CommandError = serde_json::from_value(err_val).unwrap();
+    assert_eq!(err.kind, ErrorKind::Other, "error kind serializes cleanly");
+    assert_eq!(
+        err.message, "Unsupported link scheme",
+        "error message matches"
+    );
+
+    tauri::async_runtime::block_on(session.terminate());
 }

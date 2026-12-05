@@ -4,11 +4,16 @@ import { composerKind, useComposeState } from "../../commands/compose-session";
 import type { CommandId } from "../../commands/table";
 import { editSearch, highlight as moveHighlightTo, visibleSplits } from "../../commands/navigation";
 import { dom, useChrome } from "../../state/chrome";
-import { useAppState, useCurrent, useSummary } from "../../state/queries";
+import {
+  useAppState,
+  useCurrent,
+  useCurrentList,
+  useSplitCounts,
+  useSummary,
+} from "../../state/queries";
 import { viewTitle } from "../../state/views";
-import { CommandButton } from "./CommandButton";
-import { useCurrentList, useSplitCounts } from "../list/current-list";
-import { countLabel } from "./format";
+import { CommandButton } from "../../components/CommandButton";
+import { countLabel } from "../../components/format";
 
 function SearchField() {
   const search = useChrome((s) => s.search);

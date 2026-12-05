@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { getBodies } from "../../api/client";
 import type { MessageBody } from "../../api/types";
 import { dispatchKey } from "../../commands/dispatch";
-import { UntrustedFrame } from "./UntrustedFrame";
+import { UntrustedFrame } from "../../components/UntrustedFrame";
 
 const MAX_CACHED_BODIES = 200;
 const bodies = new Map<number, MessageBody>();

@@ -159,7 +159,7 @@ fn encode<T: Serialize>(value: T) -> Result<Value, CommandError> {
 }
 
 fn map_core<T: Serialize>(res: Result<T, CoreError>) -> Result<Value, CommandError> {
-    res.map_err(CoreError::into_command_error).and_then(encode)
+    encode(res?)
 }
 
 #[expect(
@@ -171,10 +171,10 @@ async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Val
     let cmd = Command::parse(name, args)?;
     let core = session.core();
     match cmd {
-        Command::Connect {} => session.connect().await.and_then(encode),
-        Command::GetAppState {} => map_core(core.get_app_state()),
-        Command::GetAccountSummary { account } => map_core(core.get_account_summary(account)),
-        Command::GetList { key } => map_core(core.get_list(&key)),
+        Command::Connect {} => encode(session.connect().await?),
+        Command::GetAppState {} => map_core(core.get_app_state().await),
+        Command::GetAccountSummary { account } => map_core(core.get_account_summary(account).await),
+        Command::GetList { key } => map_core(core.get_list(key).await),
         Command::WatchListing { key } => {
             core.watch_listing(key);
             encode(())
@@ -191,16 +191,18 @@ async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Val
             thread,
             trash_mode,
             open,
-        } => map_core(core.get_conversation(thread, trash_mode, open)),
+        } => map_core(core.get_conversation(thread, trash_mode, open).await),
         Command::CloseConversation { thread, open } => {
             core.close_conversation(thread, open);
             encode(())
         }
-        Command::OpenDraft { draft } => map_core(core.open_draft(draft)),
-        Command::GetDraft { draft } => map_core(core.get_draft(&draft)),
-        Command::FetchRows { drafts, keys } => map_core(core.fetch_rows(drafts, keys)),
-        Command::GetBodies { ids } => map_core(core.get_bodies(&ids)),
-        Command::Autocomplete { account, query } => map_core(core.autocomplete(account, &query)),
+        Command::OpenDraft { draft } => map_core(core.open_draft(draft).await),
+        Command::GetDraft { draft } => map_core(core.get_draft(draft).await),
+        Command::FetchRows { drafts, keys } => map_core(core.fetch_rows(drafts, keys).await),
+        Command::GetBodies { ids } => map_core(core.get_bodies(ids).await),
+        Command::Autocomplete { account, query } => {
+            map_core(core.autocomplete(account, query).await)
+        }
         Command::SnoozeOptions { text } => encode(core.snooze_options(&text)),
         Command::ModifyThreads { action } => map_core(core.modify_threads(action).await),
         Command::CreateLabel {
@@ -250,7 +252,7 @@ async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Val
         Command::BlockedSenders { account } => map_core(core.blocked_senders(account).await),
         Command::Unblock { account, id } => map_core(core.unblock(account, &id).await),
         Command::SenderThreads { account, thread } => {
-            map_core(core.sender_threads(account, thread))
+            map_core(core.sender_threads(account, thread).await)
         }
         Command::QuitNow {} => {
             session.quit_now();

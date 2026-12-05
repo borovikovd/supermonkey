@@ -1,4 +1,4 @@
-mod commands;
+pub mod commands;
 pub mod logging;
 pub mod menu;
 mod platform;

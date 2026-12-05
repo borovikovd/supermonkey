@@ -1,18 +1,18 @@
-pub(crate) mod actions;
-pub(crate) mod attachments;
+mod actions;
+mod attachments;
 mod commands;
-pub(crate) mod drafts;
-pub(crate) mod events;
-pub(crate) mod listings;
-pub(crate) mod network;
-pub(crate) mod notify;
-pub(crate) mod outbox;
+mod drafts;
+mod events;
+mod listings;
+mod network;
+mod notify;
+mod outbox;
 mod queries;
-pub(crate) mod runtime;
-pub(crate) mod snooze;
-pub(crate) mod sync;
-pub(crate) mod unwanted;
-pub(crate) mod writer_state;
+mod runtime;
+mod snooze;
+mod sync;
+mod unwanted;
+mod writer_state;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -152,6 +152,12 @@ impl CoreError {
     }
 }
 
+impl From<CoreError> for CommandError {
+    fn from(err: CoreError) -> Self {
+        err.into_command_error()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub data_dir: PathBuf,
@@ -162,23 +168,23 @@ pub struct CoreConfig {
 }
 
 pub struct Core {
-    pub(crate) data_dir: PathBuf,
-    pub(crate) http: HttpClient,
-    pub(crate) pool: Arc<ReadPool>,
-    pub(crate) writer: Writer<WriterState>,
-    pub(crate) clock: Clock,
-    pub(crate) activity: Activity,
-    pub(crate) tasks: Tasks,
-    pub(crate) files: DraftFiles,
-    pub(crate) accounts: AccountManager,
-    pub(crate) listings: ListingManager,
-    pub(crate) network: Network,
-    pub(crate) notifications: NotificationTracker,
-    pub(crate) snooze_kick: Kick,
-    pub(crate) platform: Box<dyn Platform>,
-    pub(crate) presence: Arc<Mutex<Presence>>,
-    pub(crate) notifier: ChangeNotifier,
-    pub(crate) bus: EffectBus,
+    data_dir: PathBuf,
+    http: HttpClient,
+    pool: Arc<ReadPool>,
+    writer: Writer<WriterState>,
+    clock: Clock,
+    activity: Activity,
+    tasks: Tasks,
+    files: DraftFiles,
+    accounts: AccountManager,
+    listings: ListingManager,
+    network: Network,
+    notifications: NotificationTracker,
+    snooze_kick: Kick,
+    platform: Box<dyn Platform>,
+    presence: Arc<Mutex<Presence>>,
+    notifier: ChangeNotifier,
+    bus: EffectBus,
     effects_rx: Mutex<Option<mpsc::UnboundedReceiver<(Effect, Busy)>>>,
 }
 

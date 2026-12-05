@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { openUrlInCore } from "../../api/client";
+import { openUrlInCore } from "../api/client";
 
 const TOKENS = [
   "--color-text",
