@@ -18,7 +18,9 @@ import type {
 } from "./types";
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-const BRIDGE = import.meta.env.DEV ? "http://127.0.0.1:1430" : "";
+const BRIDGE = import.meta.env.DEV
+  ? `http://${typeof location === "undefined" ? "127.0.0.1" : location.hostname}:1430`
+  : "";
 
 const pending = { invokes: 0, signIns: 0, timers: 0, queued: 0, rev: 0 };
 const SIGN_INS = new Set<CommandName>(["add_account", "sign_in_again"]);

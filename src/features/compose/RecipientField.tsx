@@ -107,10 +107,16 @@ export function RecipientField({
   const query = (q: string) => {
     const start = performance.now();
     const n = ++seq.current;
-    if (!q.trim()) {
+    const needle = q.trim().toLowerCase();
+    if (!needle) {
       setSuggestions([]);
       return;
     }
+    setSuggestions((cur) =>
+      cur.filter(
+        (s) => s.name.toLowerCase().includes(needle) || s.email.toLowerCase().includes(needle),
+      ),
+    );
     void autocomplete(account, q).then((s) => {
       if (n !== seq.current) return;
       setSuggestions(s);
