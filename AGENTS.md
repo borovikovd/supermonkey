@@ -218,27 +218,30 @@ Assume every `.await` lets the world change.
 
 - **Layout:**
   - `src-tauri/src` (edges checked by `src-tauri/tests/architecture.rs`):
-    `domain/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language),
-    `mime/` (parsing, sanitizer, unsubscribe, outgoing MIME),
+    `model/` (newtypes, mail/draft models, views, splits, snooze, contacts, query language, and `ipc`/`wire` types generated into `src/bindings`),
+    `mime/` (parsing via `mail-parser`, sanitizer via `ammonia`, unsubscribe, outgoing MIME via `mail-builder`),
     `gmail/` (client, quota scheduler, OAuth, token file),
-    `store/` (schema, queries, search, contacts, writer actor, read pool),
-    `ipc/` (pure wire types generated into `src/bindings`),
-    `core/` (engine, writer state, actions, subscriptions, drafts, outbox, listings,
+    `db/` (schema, mail/account/draft/search/contact queries, writer actor, read pool),
+    `engine/` (`Core`, commands, read projections, actions, writer state, drafts, outbox, listings,
     snooze, network, notifications, unwanted, attachments, sync workers),
-    `session/` (`Session`, `Host`, optional `web` bridge),
-    `shell/` (Tauri commands, standard menu with app-owned Quit, platform adapters, logging),
+    `host/` (`Session`, `Host`, domain-grouped Tauri `commands/`, standard menu with app-owned Quit, platform adapters, logging, optional `web` bridge),
     `testkit/` (`feature = "fake"`: E2E server, demo seed, perf fixture),
     `bin/` (`e2e-server`, `perf-fixture`).
   - `src-tauri/crates/sm-fake-gmail`: standalone in-process fake Gmail server.
-  - `src/`: UI (`store/`, `keyboard/`, `ui/`, `compose/`, `ipc/`); design tokens
-    in `src/theme.css`. `src/ui/UntrustedFrame.tsx` is the single path for mail
-    HTML (sandbox keeps `allow-scripts` only because WebKit otherwise drops
-    parent listeners; its CSP executes nothing).
+  - `src/` (edges checked by `checks/deps.test.ts`):
+    `api/` (Tauri/web client, mutation queue, wire types — zero UI dependencies),
+    `state/` (Zustand stores, query cache, optimistic overlay, views, folds, auth),
+    `commands/` (keyboard dispatcher, command table, actions, navigation, list-nav, compose workflow),
+    `components/` (shared UI primitives & formatting; `src/components/UntrustedFrame.tsx` is the single path for mail
+    HTML — sandbox keeps `allow-scripts` only because WebKit otherwise drops
+    parent listeners; its CSP executes nothing),
+    `features/` (`list/`, `conversation/`, `compose/`, `overlays/`, `shell/`); design tokens
+    in `src/theme.css`.
 - **Tests:** E2E tests live in `e2e/*.spec.ts` using `e2e/app.ts`,
   `e2e/control.ts`, and `e2e/seeds.ts` (`app.advance()`, `app.settle()`).
   Rust invariant/chaos tests live in `src-tauri/tests/invariants.rs` and
-  `src-tauri/tests/engine.rs`; static and mirror checks (`checks/*.test.ts`,
-  `src/store/mirror-core.test.ts`) run fast via `vp run check:static`.
+  `src-tauri/tests/engine.rs`; static and optimistic-overlay checks (`checks/*.test.ts`,
+  `src/state/optimistic.test.ts`) run fast via `vp run check:static`.
 - **Releases:** `.github/workflows/release.yml` manages a "release X.Y.Z" PR on
   `main` (merged only by the user) using `GOOGLE_OAUTH_CLIENT_JSON`. Versions
   live in `package.json` and `src-tauri/Cargo.toml`.

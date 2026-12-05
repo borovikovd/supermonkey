@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use sm_fake_gmail::{FakeGmail, NewAttachment, NewMessage};
 use tempfile::TempDir;
 
-use crate::core::{Clock, CoreConfig};
+use crate::db::with_write_tx;
+use crate::engine::{Clock, CoreConfig};
 use crate::gmail::{OAuthConfig, QuotaConfig, RefreshToken, TokenFile, Units};
-use crate::store::with_write_tx;
 
 pub struct Demo {
     dir: TempDir,

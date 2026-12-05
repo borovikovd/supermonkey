@@ -441,7 +441,6 @@ fn map_oauth_error(status: u16, body: &str) -> GmailError {
             Outcome::Rejected {
                 status,
                 reason: (!code.is_empty()).then_some(code),
-                message: desc.clone(),
             },
             desc,
         ),

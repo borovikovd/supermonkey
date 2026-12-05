@@ -568,15 +568,14 @@ test("DRF-09 the app's own drafts are read back after the account is re-added", 
   expect((await gmail.gmail(A)).drafts).toHaveLength(1);
 });
 
-const MIRROR_BODY = `Object.values(window.__sm.useMirror.getState().subs)
-  .find((s) => s.type === "composer")?.draft?.bodyHtml ?? null`;
+const MIRROR_BODY = `Object.values(window.__sm.useQueries.getState().drafts)[0]?.bodyHtml ?? null`;
 
 test("DRF-10 text deleted while its save is on the way stays deleted", async ({ app, gmail }) => {
   const s = await seeds.standard(gmail, app);
   await app.openThread("Person 3");
   await app.reply();
   await app.type("Hello");
-  const release = await app.park("submit");
+  const release = await app.park("save_draft");
   await app.page.clock.runFor(500);
   await app.press("Meta+a", "Backspace");
   await expect(app.editor).toHaveText("");
@@ -599,7 +598,7 @@ test("DRF-11 typing before a reply's first load keeps its filled fields", async 
 }) => {
   const s = await seeds.standard(gmail, app);
   await app.openThread("Offsite venue");
-  const release = await app.park("submit", (body) => body.includes('"type":"composer"'));
+  const release = await app.park("open_draft");
   await app.press("r");
   await expect(app.editor).toBeFocused();
   await app.type("Early words");
@@ -618,7 +617,7 @@ test("DRF-11 typing before a reply's first load keeps its filled fields", async 
 
   await app.press("Escape", "Escape");
   await app.settle();
-  const again = await app.park("submit", (body) => body.includes('"type":"composer"'));
+  const again = await app.park("open_draft");
   await app.press("r");
   await expect(app.editor).toBeFocused();
   await app.type("More words");
@@ -826,7 +825,7 @@ test("DRF-22 a draft deleted elsewhere just before its composer loads leaves the
   const heading = app.page.getByRole("heading", { name: "New Message" });
   await goDrafts(app);
   await app.highlight("Idea");
-  const release = await app.park("submit", (body) => body.includes('"composer"'));
+  const release = await app.park("open_draft");
   await app.press("Enter");
   await expect(heading).toBeVisible();
   await gmail.deleteDraft(A, s.draft("dNew").id, { poll: true });

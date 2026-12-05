@@ -1,15 +1,13 @@
 #[cfg(all(feature = "fake", not(debug_assertions)))]
 compile_error!("feature `fake` is not allowed in release builds");
 
-pub mod core;
-pub mod domain;
+pub mod db;
+pub mod engine;
 pub mod gmail;
-pub mod ipc;
+pub mod host;
 pub mod mime;
-pub mod session;
-pub mod shell;
-pub mod store;
+pub mod model;
 #[cfg(feature = "fake")]
 pub mod testkit;
 
-pub use shell::run;
+pub use host::run;

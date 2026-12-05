@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, de};
 
-use crate::domain::{
+use crate::mime::WirePart;
+use crate::model::{
     FilterId, GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId, Millis, PageToken,
     SystemLabel,
 };
-use crate::mime::WirePart;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -53,10 +53,11 @@ pub struct SendAs {
     pub is_primary: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LabelType {
     System,
+    #[default]
     User,
 }
 
@@ -64,12 +65,8 @@ pub enum LabelType {
 pub struct Label {
     pub id: LabelId,
     pub name: String,
-    #[serde(rename = "type", default = "default_label_type")]
+    #[serde(rename = "type", default)]
     pub kind: LabelType,
-}
-
-const fn default_label_type() -> LabelType {
-    LabelType::User
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -230,12 +227,6 @@ pub(super) struct LabelList {
 pub(super) struct FilterList {
     #[serde(default)]
     pub(super) filter: Vec<Filter>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct PartBody {
-    #[serde(default)]
-    pub(super) data: Option<String>,
 }
 
 fn opt_millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Millis>, D::Error> {

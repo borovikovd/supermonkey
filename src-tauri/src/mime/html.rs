@@ -4,10 +4,6 @@ use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use html5ever::tendril::StrTendril;
-use html5ever::tokenizer::{
-    BufferQueue, Token as HtmlToken, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-};
 use regex::Regex;
 
 use super::collapse_whitespace;
@@ -58,12 +54,6 @@ impl CidImages {
         STANDARD.encode_string(bytes, dst);
         true
     }
-
-    #[must_use]
-    pub fn data_uri(&self, cid_ref: &str) -> Option<String> {
-        let mut out = String::new();
-        self.write_data_uri(cid_ref, &mut out).then_some(out)
-    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -86,30 +76,30 @@ pub struct DraftBody {
 }
 
 impl RawBody {
-    #[must_use]
-    pub fn render(self, cids: &CidImages, is_forward: bool) -> Body {
-        let source_html = match (&self.html, &self.text) {
+    fn source_html(&self) -> Cow<'_, str> {
+        match (&self.html, &self.text) {
             (Some(html), _) if !html.trim().is_empty() => Cow::Borrowed(html.as_str()),
             (_, Some(text)) => Cow::Owned(text_to_html(text)),
             _ => Cow::Borrowed(""),
-        };
+        }
+    }
 
+    #[must_use]
+    pub fn render(self, cids: &CidImages, is_forward: bool) -> Body {
+        let source_html = self.source_html();
         let (visible_raw, quote_raw) = if is_forward {
             (source_html.as_ref(), None)
         } else {
             split_quoted_history(&source_html)
         };
-
         let html = sanitize_html(visible_raw, cids);
         let quote_html = quote_raw
             .map(|q| sanitize_html(q, cids))
             .filter(|q| !q.trim().is_empty());
-
         let text = match self.text {
             Some(t) if !t.trim().is_empty() => t,
             _ => html_to_text(&source_html),
         };
-
         Body {
             html,
             quote_html,
@@ -119,11 +109,7 @@ impl RawBody {
 
     #[must_use]
     pub fn to_draft(&self, cids: &CidImages) -> DraftBody {
-        let source_html = match (&self.html, &self.text) {
-            (Some(html), _) if !html.trim().is_empty() => Cow::Borrowed(html.as_str()),
-            (_, Some(text)) => Cow::Owned(text_to_html(text)),
-            _ => Cow::Borrowed(""),
-        };
+        let source_html = self.source_html();
         let (body_raw, quote_raw) = split_gmail_quote(&source_html);
         let html = sanitize_html(body_raw, cids);
         let quote_html = quote_raw
@@ -156,18 +142,17 @@ pub fn sanitize_html(html: &str, cids: &CidImages) -> String {
     let cleaned = POLICY.clean(html).to_string();
     let styled = sanitize_style_blocks(&cleaned);
     if cids.is_empty() {
-        match styled {
+        return match styled {
             Cow::Borrowed(_) => cleaned,
             Cow::Owned(s) => s,
-        }
-    } else {
-        match replace_cid_attrs(&styled, cids) {
-            Cow::Borrowed(_) => match styled {
-                Cow::Borrowed(_) => cleaned,
-                Cow::Owned(s) => s,
-            },
+        };
+    }
+    match replace_cid_attrs(&styled, cids) {
+        Cow::Borrowed(_) => match styled {
+            Cow::Borrowed(_) => cleaned,
             Cow::Owned(s) => s,
-        }
+        },
+        Cow::Owned(s) => s,
     }
 }
 
@@ -189,10 +174,9 @@ impl regex::Replacer for CidAttrReplacer<'_> {
 fn replace_cid_attrs<'a>(html: &'a str, cids: &CidImages) -> Cow<'a, str> {
     static CID_ATTR: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r#"(?i)(\b(?:src|background)=")(cid:[^"]+)(")"#).ok());
-    let Some(re) = CID_ATTR.as_ref() else {
-        return Cow::Borrowed(html);
-    };
-    re.replace_all(html, CidAttrReplacer(cids))
+    CID_ATTR.as_ref().map_or(Cow::Borrowed(html), |re| {
+        re.replace_all(html, CidAttrReplacer(cids))
+    })
 }
 
 fn ammonia_builder() -> ammonia::Builder<'static> {
@@ -244,7 +228,7 @@ fn filter_attribute<'a>(tag: &str, attr: &str, value: &'a str) -> Option<Cow<'a,
             {
                 return is_safe_image_data_uri(trimmed).then_some(Cow::Borrowed(trimmed));
             }
-            is_safe_url(trimmed).then_some(Cow::Borrowed(trimmed))
+            url_scheme_allowed(trimmed, false).then_some(Cow::Borrowed(trimmed))
         }
         "href" => {
             let trimmed = value.trim();
@@ -254,7 +238,7 @@ fn filter_attribute<'a>(tag: &str, attr: &str, value: &'a str) -> Option<Cow<'a,
             {
                 return None;
             }
-            (tag == "a" && is_safe_link_url(trimmed)).then_some(Cow::Borrowed(trimmed))
+            (tag == "a" && url_scheme_allowed(trimmed, true)).then_some(Cow::Borrowed(trimmed))
         }
         _ => Some(Cow::Borrowed(value)),
     }
@@ -307,34 +291,22 @@ fn url_scheme_allowed(url: &str, allow_ftp: bool) -> bool {
         || (allow_ftp && head.starts_with(b"ftp://"))
 }
 
-fn is_safe_url(url: &str) -> bool {
-    url_scheme_allowed(url, false)
-}
-
-fn is_safe_link_url(url: &str) -> bool {
-    url_scheme_allowed(url, true)
-}
-
 struct StyleBlockReplacer;
 
 impl regex::Replacer for StyleBlockReplacer {
     fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
-        let open = caps.get(1).map_or("", |m| m.as_str());
-        let css = caps.get(2).map_or("", |m| m.as_str());
-        let close = caps.get(3).map_or("", |m| m.as_str());
-        dst.push_str(open);
-        dst.push_str(&sanitize_css(css));
-        dst.push_str(close);
+        dst.push_str(caps.get(1).map_or("", |m| m.as_str()));
+        dst.push_str(&sanitize_css(caps.get(2).map_or("", |m| m.as_str())));
+        dst.push_str(caps.get(3).map_or("", |m| m.as_str()));
     }
 }
 
 fn sanitize_style_blocks(html: &str) -> Cow<'_, str> {
     static STYLE_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?is)(<style\b[^>]*>)(.*?)(</style>)").ok());
-    let Some(re) = STYLE_RE.as_ref() else {
-        return Cow::Borrowed(html);
-    };
-    re.replace_all(html, StyleBlockReplacer)
+    STYLE_RE.as_ref().map_or(Cow::Borrowed(html), |re| {
+        re.replace_all(html, StyleBlockReplacer)
+    })
 }
 
 struct CssUrlReplacer;
@@ -346,7 +318,7 @@ impl regex::Replacer for CssUrlReplacer {
             .map_or("", |m| m.as_str())
             .trim()
             .trim_matches(['\'', '"']);
-        if is_safe_url(inner) || is_safe_image_data_uri(inner) {
+        if url_scheme_allowed(inner, false) || is_safe_image_data_uri(inner) {
             dst.push_str(caps.get(0).map_or("", |m| m.as_str()));
         } else {
             dst.push_str("none");
@@ -418,185 +390,28 @@ fn decode_css_escapes(input: &str) -> Cow<'_, str> {
 
 #[must_use]
 pub fn html_to_text(html: &str) -> String {
-    collapse_whitespace(&extract_plain_text(html, false))
+    collapse_whitespace(&mail_parser::html_to_text(html))
 }
 
 #[must_use]
 pub fn html_to_plain(html: &str) -> String {
-    extract_plain_text(html, true)
+    mail_parser::html_to_text(html)
+        .trim()
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[must_use]
 pub fn snippet_text(html: &str) -> String {
-    let text = html_to_text(html);
-    let mut out = String::new();
-    for ch in text.chars().take(200) {
-        out.push(ch);
-    }
-    out
-}
-
-struct ExtractState {
-    out: String,
-    skip_depth: usize,
-    quote_depth: usize,
-    at_line_start: bool,
-}
-
-struct TextExtractor {
-    preserve_lines: bool,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "html5ever::TokenSink::process_token takes &self on a stack-local single-threaded tokenizer"
-    )]
-    state: std::cell::RefCell<ExtractState>,
-}
-
-impl TextExtractor {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "html5ever::TokenSink::process_token takes &self on a stack-local single-threaded tokenizer"
-    )]
-    const fn new(preserve_lines: bool) -> Self {
-        Self {
-            preserve_lines,
-            state: std::cell::RefCell::new(ExtractState {
-                out: String::new(),
-                skip_depth: 0,
-                quote_depth: 0,
-                at_line_start: true,
-            }),
-        }
-    }
-
-    fn push_newline(&self) {
-        let mut st = self.state.borrow_mut();
-        if !st.out.is_empty() && !st.out.ends_with('\n') {
-            st.out.push('\n');
-        }
-        st.at_line_start = true;
-    }
-
-    fn push_text(&self, s: &str) {
-        let mut st = self.state.borrow_mut();
-        if st.skip_depth > 0 {
-            return;
-        }
-        let depth = st.quote_depth;
-        for ch in s.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                st.out.push(' ');
-                continue;
-            }
-            if st.at_line_start && self.preserve_lines && depth > 0 {
-                for _ in 0..depth {
-                    st.out.push_str("> ");
-                }
-            }
-            st.out.push(ch);
-            st.at_line_start = false;
-        }
-    }
-}
-
-impl TokenSink for TextExtractor {
-    type Handle = ();
-
-    fn process_token(&self, token: HtmlToken, _line: u64) -> TokenSinkResult<()> {
-        match token {
-            HtmlToken::TagToken(tag) => {
-                let name = tag.name.as_ref();
-                let is_end = matches!(tag.kind, html5ever::tokenizer::TagKind::EndTag);
-                if matches!(
-                    name,
-                    "script" | "style" | "head" | "title" | "noscript" | "template"
-                ) {
-                    let mut st = self.state.borrow_mut();
-                    if is_end {
-                        st.skip_depth = st.skip_depth.saturating_sub(1);
-                    } else {
-                        st.skip_depth += 1;
-                    }
-                    return TokenSinkResult::Continue;
-                }
-                if self.state.borrow().skip_depth > 0 {
-                    return TokenSinkResult::Continue;
-                }
-                if name == "blockquote" {
-                    {
-                        let mut st = self.state.borrow_mut();
-                        if is_end {
-                            st.quote_depth = st.quote_depth.saturating_sub(1);
-                        } else {
-                            st.quote_depth += 1;
-                        }
-                    }
-                    self.push_newline();
-                } else if matches!(
-                    name,
-                    "br" | "p"
-                        | "div"
-                        | "li"
-                        | "tr"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "hr"
-                        | "pre"
-                ) {
-                    self.push_newline();
-                    if name == "li" && !is_end && self.preserve_lines {
-                        self.push_text("- ");
-                    }
-                } else if matches!(name, "td" | "th") && is_end {
-                    self.push_text(" ");
-                }
-            }
-            HtmlToken::CharacterTokens(s) => self.push_text(&s),
-            HtmlToken::NullCharacterToken
-            | HtmlToken::DoctypeToken(_)
-            | HtmlToken::CommentToken(_)
-            | HtmlToken::ParseError(_)
-            | HtmlToken::EOFToken => {}
-        }
-        TokenSinkResult::Continue
-    }
-}
-
-fn extract_plain_text(html: &str, preserve_lines: bool) -> String {
-    let sink = TextExtractor::new(preserve_lines);
-    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
-    let buffer = BufferQueue::default();
-    buffer.push_back(StrTendril::from(html));
-    drop(tokenizer.feed(&buffer));
-    tokenizer.end();
-    let raw = tokenizer.sink.state.into_inner().out;
-    if preserve_lines {
-        let trimmed = raw.trim();
-        let mut out = String::with_capacity(trimmed.len());
-        for (idx, line) in trimmed.lines().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(line.trim_end());
-        }
-        out
-    } else {
-        raw
-    }
+    html_to_text(html).chars().take(200).collect()
 }
 
 #[must_use]
 pub fn text_to_html(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let quote_start = find_plain_quote_start(&lines);
-    let (body_lines, quote_lines) = match quote_start {
+    let (body_lines, quote_lines) = match find_plain_quote_start(&lines) {
         Some(idx) => (&lines[..idx], Some(&lines[idx..])),
         None => (lines.as_slice(), None),
     };
@@ -661,12 +476,10 @@ fn linkify_escaped(line: &str) -> String {
     for m in re.find_iter(line) {
         out.push_str(&html_escape::encode_text(&line[last..m.start()]));
         let url = m.as_str().trim_end_matches(['.', ',', ';', ')', '!', '?']);
-        let escaped_url = html_escape::encode_double_quoted_attribute(url);
-        let escaped_text = html_escape::encode_text(url);
         out.push_str("<a href=\"");
-        out.push_str(&escaped_url);
+        out.push_str(&html_escape::encode_double_quoted_attribute(url));
         out.push_str("\">");
-        out.push_str(&escaped_text);
+        out.push_str(&html_escape::encode_text(url));
         out.push_str("</a>");
         out.push_str(&html_escape::encode_text(&m.as_str()[url.len()..]));
         last = m.end();
@@ -675,32 +488,28 @@ fn linkify_escaped(line: &str) -> String {
     out
 }
 
+const GMAIL_QUOTE_PATTERN: &str =
+    r#"(?i)<div\b[^>]*class\s*=\s*["'][^"']*\bgmail_quote\b[^"']*["'][^>]*>"#;
+
 #[must_use]
 pub fn split_gmail_quote(html: &str) -> (&str, Option<&str>) {
-    static GMAIL_QUOTE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r#"(?i)<div\b[^>]*class\s*=\s*["'][^"']*\bgmail_quote\b[^"']*["'][^>]*>"#).ok()
-    });
-    let Some(re) = GMAIL_QUOTE.as_ref() else {
-        return (html, None);
-    };
-    let Some(m) = re.find(html) else {
-        return (html, None);
-    };
-    (&html[..m.start()], Some(&html[m.start()..]))
+    static GMAIL_QUOTE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(GMAIL_QUOTE_PATTERN).ok());
+    match GMAIL_QUOTE.as_ref().and_then(|re| re.find(html)) {
+        Some(m) => (&html[..m.start()], Some(&html[m.start()..])),
+        None => (html, None),
+    }
 }
 
 #[must_use]
 pub fn split_quoted_history(html: &str) -> (&str, Option<&str>) {
     static QUOTE_MARKERS: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i)<div\b[^>]*class\s*=\s*["'][^"']*\bgmail_quote\b[^"']*["'][^>]*>|<blockquote\b[^>]*type\s*=\s*["']cite["'][^>]*>|<div\b[^>]*id\s*=\s*["']appendonsend["'][^>]*>"#,
-        )
+        Regex::new(&format!(
+            r#"{GMAIL_QUOTE_PATTERN}|(?i)<blockquote\b[^>]*type\s*=\s*["']cite["'][^>]*>|<div\b[^>]*id\s*=\s*["']appendonsend["'][^>]*>"#
+        ))
         .ok()
     });
-    let Some(re) = QUOTE_MARKERS.as_ref() else {
-        return (html, None);
-    };
-    let Some(m) = re.find(html) else {
+    let Some(m) = QUOTE_MARKERS.as_ref().and_then(|re| re.find(html)) else {
         return (html, None);
     };
     let before = &html[..m.start()];
@@ -760,8 +569,7 @@ pub fn data_images_to_cid<'a>(
             .get(1)
             .map_or("image/png", |m| m.as_str())
             .to_ascii_lowercase();
-        let raw_b64 = caps.get(2).map_or("", |m| m.as_str());
-        let bytes = decode_base64_lenient(raw_b64);
+        let bytes = decode_base64_lenient(caps.get(2).map_or("", |m| m.as_str()));
         if let Some(same) = known
             .iter()
             .chain(&added)

@@ -6,8 +6,8 @@ import { A } from "./seeds.ts";
 
 const two = (i: number) => String(i).padStart(2, "0");
 
-const pageAck = (app: App): Promise<number> =>
-  app.page.evaluate<number>("window.__sm.pending().ack");
+const pageRev = (app: App): Promise<number> =>
+  app.page.evaluate<number>("window.__sm.pending().rev");
 
 test("UIC-01 rows you just acted on never flash back during fast triage or a poll", async ({
   app,
@@ -87,7 +87,7 @@ test("UIC-08 an action stays applied when the one before it is acked", async ({ 
   await expect(app.highlighted).toContainText("Person 1");
   const p2 = await app.rowKey("Person 2");
   const parked: Route[] = [];
-  await app.page.route(/\/invoke\/submit$/, (route) => {
+  await app.page.route(/\/invoke\/modify_threads$/, (route) => {
     parked.push(route);
   });
   await app.press("e");
@@ -96,15 +96,15 @@ test("UIC-08 an action stays applied when the one before it is acked", async ({ 
   await expect(app.row("Person 1")).toHaveCount(0);
   await expect(app.row("Person 2")).toHaveCount(0);
   const probe = await app.watchRows();
-  const before = await pageAck(app);
+  const before = await pageRev(app);
 
   await parked[0]?.continue();
   await expect.poll(() => parked.length).toBe(2);
-  await expect.poll(() => pageAck(app)).toBeGreaterThan(before);
+  await expect.poll(() => pageRev(app)).toBeGreaterThan(before);
   await expect(app.row("Person 2"), "still archived while the core lacks it").toHaveCount(0);
 
   await parked[1]?.continue();
-  await app.page.unroute(/\/invoke\/submit$/);
+  await app.page.unroute(/\/invoke\/modify_threads$/);
   await app.settle();
   await expect(app.row("Person 2")).toHaveCount(0);
   expect(await probe.added(), "Person 2 never came back").not.toContain(p2);
@@ -156,7 +156,7 @@ test("UIC-03 an action whose submit fails is sent again", async ({ app, gmail })
       .some((m) => m.labels.includes("INBOX"));
   await expect(app.highlighted).toContainText("Person 1");
   let failed = 0;
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/modify_threads$/;
   await app.page.route(submit, async (route) => {
     if (failed > 0) return route.continue();
     failed++;
@@ -224,9 +224,11 @@ test("UIC-05 Cmd+Q quits only once the composer's close has committed", async ({
   await app.reply();
   await app.type("Written just before the quit");
   const parked: Route[] = [];
-  const submit = /\/invoke\/submit$/;
-  await app.page.route(submit, (route) => {
-    parked.push(route);
+  const submit = /\/invoke\/(save_draft|close_composer)$/;
+  let open = false;
+  await app.page.route(submit, async (route) => {
+    if (open) await route.continue();
+    else parked.push(route);
   });
   await app.page.clock.pauseAt(await app.now());
 
@@ -236,6 +238,7 @@ test("UIC-05 Cmd+Q quits only once the composer's close has committed", async ({
   const owed = await app.page.evaluate<number>("window.__sm.pending().invokes");
   expect(owed, "only the close is in flight: the page has not asked to quit").toBe(1);
 
+  open = true;
   await Promise.all(parked.map((r) => r.continue()));
   await app.page.unroute(submit);
   await app.page.clock.resume();
@@ -248,7 +251,7 @@ test("UIC-05 Cmd+Q quits only once the composer's close has committed", async ({
 
 test("UIC-06 an action the core rejects tells the user why", async ({ app, gmail }) => {
   await seeds.standard(gmail, app);
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/set_setting$/;
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
@@ -282,7 +285,7 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
       .flatMap((m) => m.labels);
   const bug = app.errorToasts.filter({ hasText: "because of a bug in Supermonkey" });
   await expect(app.highlighted).toContainText("Person 1");
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/modify_threads$/;
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
@@ -303,8 +306,8 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
-        /"n":\d+(,"action":\{"type":"modify","account":\d+,"kind":"(?:un)?read")/,
-        '"n":null$1',
+        /"account":\d+(,"kind":"(?:un)?read")/,
+        '"account":null$1',
       ),
     }),
   );

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sm_fake_gmail::{Answer, FakeMessage, Fault, Matcher, NewAttachment, NewMessage};
 
+use crate::db::{Priority as StorePriority, StoreError, with_write_tx};
 use crate::gmail::RefreshToken;
-use crate::store::{Priority as StorePriority, StoreError, with_write_tx};
 
 use super::server::{ServerState, SignInDirective};
 
@@ -73,47 +72,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
             get(list_draft_folders).post(create_draft_folder),
         )
         .route("/__test/draft-folders/block", post(block_draft_folders))
-        .route("/__test/earlier-data", post(plant_earlier_data))
         .with_state(state)
-}
-
-#[derive(Deserialize)]
-struct EarlierDataBody {
-    dir: PathBuf,
-}
-
-async fn plant_earlier_data(
-    State(state): State<Arc<ServerState>>,
-    Json(body): Json<EarlierDataBody>,
-) -> Response {
-    if state.bridge.session().is_some() {
-        return err_resp(StatusCode::BAD_REQUEST, "stop the app before planting data");
-    }
-    let planted = (|| {
-        std::fs::create_dir_all(&state.data_dir)?;
-        for entry in std::fs::read_dir(&body.dir)? {
-            let from = entry?.path();
-            if let Some(name) = from.file_name().filter(|_| from.is_file()) {
-                std::fs::copy(&from, state.data_dir.join(name))?;
-            }
-        }
-        Ok::<_, std::io::Error>(())
-    })();
-    if let Err(err) = planted {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
-    let users: Vec<(String, String)> = state
-        .users
-        .lock()
-        .iter()
-        .map(|(email, user)| (email.clone(), user.refresh_token().to_owned()))
-        .collect();
-    for (email, token) in users {
-        if let Err(err) = state.tokens().store(&email, RefreshToken::new(token)) {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, err);
-        }
-    }
-    Json(Value::Null).into_response()
 }
 
 fn err_resp(status: StatusCode, msg: impl std::fmt::Display) -> Response {
@@ -232,10 +191,9 @@ struct IdleQuery {
 
 async fn wait_idle(State(state): State<Arc<ServerState>>, Query(q): Query<IdleQuery>) -> Response {
     let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(10_000));
-    let (rev, ack, sign_ins, held) = state.wait_idle(timeout).await;
+    let (rev, sign_ins, held) = state.wait_idle(timeout).await;
     Json(json!({
         "rev": rev,
-        "ack": ack,
         "signIns": sign_ins,
         "held": held,
     }))
@@ -825,7 +783,7 @@ async fn forget_token(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<EmailBody>,
 ) -> Response {
-    crate::core::log_err("delete test token", state.tokens().delete(&body.email));
+    crate::engine::log_err("delete test token", state.tokens().delete(&body.email));
     Json(Value::Null).into_response()
 }
 
@@ -1184,7 +1142,7 @@ async fn create_draft_folder(
 async fn block_draft_folders(State(state): State<Arc<ServerState>>) -> Response {
     let root = state.data_dir.join("drafts");
     if root.is_dir() {
-        crate::core::log_err(
+        crate::engine::log_err(
             "remove draft folder before blocking",
             std::fs::remove_dir_all(&root),
         );

@@ -88,8 +88,8 @@ fn module_and_external_crate_boundaries_hold() {
 
         if mentions_crate(prod, "rusqlite") {
             assert_eq!(
-                top, "store",
-                "rusqlite may only be used in store/ (found in {rel})"
+                top, "db",
+                "rusqlite may only be used in db/ (found in {rel})"
             );
         }
         if mentions_crate(prod, "reqwest") {
@@ -99,36 +99,32 @@ fn module_and_external_crate_boundaries_hold() {
             );
         }
         if mentions_crate(prod, "tauri") {
-            assert_eq!(
-                top, "shell",
-                "tauri may only be used in shell/ (found in {rel})"
+            assert!(
+                top == "host" && rel != "host/session.rs" && rel != "host/web.rs",
+                "tauri may only be used in native host/ files (found in {rel})"
             );
         }
         if mentions_crate(prod, "axum") {
             assert!(
-                rel == "session/web.rs"
+                rel == "host/web.rs"
                     || top == "testkit"
                     || rel == "bin/e2e_server.rs"
-                    || rel == "shell/mod.rs",
-                "axum may only be used in session/web.rs, shell/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
+                    || rel == "host/mod.rs",
+                "axum may only be used in host/web.rs, host/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
             );
         }
 
         match top {
-            "domain" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
+            "model" => {
+                for forbidden in ["mime", "gmail", "db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "domain/ must not depend on {forbidden} (found in {rel})"
+                        "model/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
             "mime" => {
-                for forbidden in [
-                    "gmail", "store", "ipc", "core", "session", "shell", "testkit",
-                ] {
+                for forbidden in ["gmail", "db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
                         "mime/ must not depend on {forbidden} (found in {rel})"
@@ -136,50 +132,120 @@ fn module_and_external_crate_boundaries_hold() {
                 }
             }
             "gmail" => {
-                for forbidden in ["store", "ipc", "core", "session", "shell", "testkit"] {
+                for forbidden in ["db", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
                         "gmail/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "store" => {
-                for forbidden in [
-                    "mime", "gmail", "ipc", "core", "session", "shell", "testkit",
-                ] {
+            "db" => {
+                for forbidden in ["mime", "gmail", "engine", "host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "store/ must not depend on {forbidden} (found in {rel})"
+                        "db/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "ipc" => {
-                for forbidden in [
-                    "mime", "gmail", "store", "core", "session", "shell", "testkit",
-                ] {
+            "engine" => {
+                for forbidden in ["host", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "ipc/ must not depend on {forbidden} (found in {rel})"
+                        "engine/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
             }
-            "core" => {
-                for forbidden in ["session", "shell", "testkit"] {
+            "host" if rel != "host/mod.rs" => {
+                for forbidden in ["mime", "gmail", "db", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
-                        "core/ must not depend on {forbidden} (found in {rel})"
-                    );
-                }
-            }
-            "session" => {
-                for forbidden in ["mime", "gmail", "store", "shell", "testkit"] {
-                    assert!(
-                        !mentions_module(prod, forbidden),
-                        "session/ must not depend on {forbidden} (found in {rel})"
+                        "{rel} must not depend on {forbidden}"
                     );
                 }
             }
             _ => {}
         }
     }
+}
+
+fn pascal_to_snake(name: &str) -> String {
+    let mut out = String::new();
+    for (idx, ch) in name.chars().enumerate() {
+        if ch.is_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
+fn tauri_commands_match_ipc_command_table() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let ipc_src = fs::read_to_string(src_root.join("model/ipc.rs")).expect("read model/ipc.rs");
+    let block = ipc_src
+        .split("commands! {")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .expect("commands! block in model/ipc.rs");
+    let mut ipc_names = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if let Some((variant, _)) = trimmed.split_once(" {")
+            && variant.chars().next().is_some_and(char::is_uppercase)
+        {
+            ipc_names.push(pascal_to_snake(variant));
+        }
+    }
+    ipc_names.sort();
+    assert!(!ipc_names.is_empty(), "model/ipc.rs must declare commands");
+
+    let mod_src = fs::read_to_string(src_root.join("host/commands/mod.rs"))
+        .expect("read host/commands/mod.rs");
+    let handler_block = mod_src
+        .split("tauri::generate_handler![")
+        .nth(1)
+        .and_then(|s| s.split(']').next())
+        .expect("tauri::generate_handler! in host/commands/mod.rs");
+    let mut handler_names: Vec<String> = handler_block
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let clean = l.trim_end_matches(',');
+            clean.rsplit("::").next().unwrap_or(clean).to_owned()
+        })
+        .collect();
+    handler_names.sort();
+
+    assert_eq!(
+        handler_names, ipc_names,
+        "tauri::generate_handler! must match model/ipc.rs Command variants 1-to-1"
+    );
+
+    let mut cmd_files = Vec::new();
+    collect_rs_files(&src_root.join("host/commands"), &mut cmd_files);
+    let mut defined_names = Vec::new();
+    for file in cmd_files {
+        let text = fs::read_to_string(&file).expect("read command file");
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().starts_with("#[tauri::command")
+                && let Some(fn_line) = lines.get(i + 1)
+                && let Some(after_fn) = fn_line.split("fn ").nth(1)
+                && let Some((name, _)) = after_fn.split_once('(')
+            {
+                defined_names.push(name.trim().to_owned());
+            }
+        }
+    }
+    defined_names.sort();
+    assert_eq!(
+        defined_names, ipc_names,
+        "#[tauri::command] functions in host/commands/ must match model/ipc.rs Command variants 1-to-1"
+    );
 }

@@ -1,23 +1,18 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use proptest::prelude::*;
-use supermonkey_lib::core::{
-    ChannelSink, Clock, Core, CoreConfig, CoreError, Notification, Platform, diff_list,
-};
-use supermonkey_lib::domain::{
-    AccountId, ActionNo, Addr, Millis, ModifyKind, SplitId, SubId, SystemLabel,
+use supermonkey_lib::db::{NewMessage, Priority as StorePriority, StoreError};
+use supermonkey_lib::engine::{
+    ChangeSink, Clock, Core, CoreConfig, CoreError, Notification, Platform,
 };
 use supermonkey_lib::gmail::{OAuthConfig, QuotaConfig};
-use supermonkey_lib::ipc::{
-    Action, AppEvent, ChannelMessage, ListEntry, ListMove, ModifyAction, NumberedAction,
-    RejectReason, SnoozeChange, SplitInfo, SubKey, SubUpdate, Submitted,
+use supermonkey_lib::host::session::{Host, Session};
+use supermonkey_lib::model::ipc::{
+    AppEvent, DbChanged, ErrorKind, ModifyAction, SnoozeChange, SplitInfo,
 };
-use supermonkey_lib::session::{Host, Session};
-use supermonkey_lib::store::{NewMessage, Priority as StorePriority, StoreError};
+use supermonkey_lib::model::{AccountId, Addr, Millis, ModifyKind, SplitId, SystemLabel};
 
 #[derive(Default)]
 struct TestPlatform {
@@ -45,71 +40,11 @@ impl Platform for TestPlatform {
     }
 }
 
-fn apply_list_patch(old: &[ListEntry], removed: &[String], moved: &[ListMove]) -> Vec<ListEntry> {
-    let mut drop_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
-    for m in moved {
-        drop_set.insert(m.key.as_str());
-    }
-    let mut out: Vec<ListEntry> = old
-        .iter()
-        .filter(|e| !drop_set.contains(e.key.as_str()))
-        .cloned()
-        .collect();
-    for m in moved {
-        let at = match &m.after {
-            None => 0,
-            Some(after) => out
-                .iter()
-                .position(|e| e.key == *after)
-                .map_or(out.len(), |p| p + 1),
-        };
-        out.insert(
-            at,
-            ListEntry {
-                key: m.key.clone(),
-                split: m.split,
-            },
-        );
-    }
-    out
-}
-
-fn entry_vec_strategy() -> impl Strategy<Value = Vec<ListEntry>> {
-    prop::collection::vec((0_u8..20, prop::option::of(1_i64..4)), 0..18).prop_map(|pairs| {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for (k, s) in pairs {
-            if seen.insert(k) {
-                out.push(ListEntry {
-                    key: format!("k{k}"),
-                    split: s.map(SplitId),
-                });
-            }
-        }
-        out
-    })
-}
-
-proptest! {
-    #[test]
-    fn list_patches_always_reconstruct_target_list(
-        old in entry_vec_strategy(),
-        new in entry_vec_strategy(),
-    ) {
-        let (removed, moved) = diff_list(&old, &new);
-        let patched = apply_list_patch(&old, &removed, &moved);
-        prop_assert_eq!(patched, new);
-    }
-}
-
 #[expect(
     clippy::unwrap_used,
     reason = "integration test harness fails via unwrap on setup errors"
 )]
-async fn open_core_in(
-    data_dir: &Path,
-    start: Millis,
-) -> (Arc<Core>, Arc<Mutex<Vec<ChannelMessage>>>) {
+async fn open_core_in(data_dir: &Path, start: Millis) -> (Arc<Core>, Arc<Mutex<Vec<DbChanged>>>) {
     let cfg = CoreConfig {
         data_dir: data_dir.to_path_buf(),
         gmail_base_url: "http://127.0.0.1:9".to_owned(),
@@ -119,13 +54,13 @@ async fn open_core_in(
     };
     let platform = Box::new(TestPlatform::default());
     let core = Core::open(cfg, platform).unwrap();
-    let msgs: Arc<Mutex<Vec<ChannelMessage>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink_msgs = Arc::clone(&msgs);
-    core.set_channel(Some(ChannelSink::new(move |msg| {
-        sink_msgs.lock().push(msg);
+    let changes: Arc<Mutex<Vec<DbChanged>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_changes = Arc::clone(&changes);
+    core.set_change_sink(Some(ChangeSink::new(move |msg| {
+        sink_changes.lock().push(msg);
     })));
     core.start().await.unwrap();
-    (core, msgs)
+    (core, changes)
 }
 
 #[expect(
@@ -134,23 +69,19 @@ async fn open_core_in(
 )]
 async fn open_test_core(
     start: Millis,
-) -> (
-    tempfile::TempDir,
-    Arc<Core>,
-    Arc<Mutex<Vec<ChannelMessage>>>,
-) {
+) -> (tempfile::TempDir, Arc<Core>, Arc<Mutex<Vec<DbChanged>>>) {
     let dir = tempfile::tempdir().unwrap();
-    let (core, msgs) = open_core_in(dir.path(), start).await;
-    (dir, core, msgs)
+    let (core, changes) = open_core_in(dir.path(), start).await;
+    (dir, core, changes)
 }
 
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies channel ack ordering, rejection reporting, and snooze wake end-to-end"
+    reason = "verifies split rule validation error, DbChanged events, and snooze wake end-to-end"
 )]
-async fn channel_ack_rejections_and_snooze_wake_work() {
-    let (_dir, core, msgs) = open_test_core(Millis(1_000_000)).await;
+async fn invalid_split_error_and_snooze_wake_work() {
+    let (_dir, core, changes) = open_test_core(Millis(1_000_000)).await;
 
     let (acct_id, tid) = core
         .writer()
@@ -158,14 +89,14 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
             let acct = tx.create_account("ana@acme.test", "Ana")?;
             let tid = tx.place_thread(
                 acct.id,
-                &supermonkey_lib::domain::GmailThreadId("gt1".to_owned()),
+                &supermonkey_lib::model::GmailThreadId("gt1".to_owned()),
                 None,
             )?;
             tx.upsert_message(
                 acct.id,
                 tid,
                 &NewMessage {
-                    gmail_id: supermonkey_lib::domain::GmailMessageId("gm1".to_owned()),
+                    gmail_id: supermonkey_lib::model::GmailMessageId("gm1".to_owned()),
                     date: Millis(900_000),
                     from: Addr::named("Bob", "bob@x.test"),
                     to: vec![Addr::new("ana@acme.test")],
@@ -195,66 +126,45 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
         .await
         .unwrap();
 
-    let bad_split = Action::SaveSplits {
-        account: acct_id,
-        splits: vec![SplitInfo {
-            id: SplitId(99),
-            name: "Bad".to_owned(),
-            kind: supermonkey_lib::domain::SplitKind::Custom,
-            query: "from:bob -venue".to_owned(),
-            enabled: true,
-            hide_when_empty: false,
-        }],
-        deleted: vec![],
-    };
-    let snooze = Action::Modify(ModifyAction {
-        account: acct_id,
-        kind: ModifyKind::Snooze,
-        threads: vec![tid],
-        add: vec![],
-        remove: vec![SystemLabel::Inbox.label_id()],
-        snooze: Some(SnoozeChange::Set(Millis(1_060_000))),
-        undoable: true,
-    });
+    let err = core
+        .save_splits(
+            acct_id,
+            vec![SplitInfo {
+                id: SplitId(99),
+                name: "Bad".to_owned(),
+                kind: supermonkey_lib::model::SplitKind::Custom,
+                query: "from:bob -venue".to_owned(),
+                enabled: true,
+                hide_when_empty: false,
+            }],
+            vec![],
+        )
+        .await
+        .expect_err("invalid split rule returns error")
+        .into_command_error();
+    assert_eq!(err.kind, ErrorKind::SplitRule);
+    assert_eq!(err.split, Some(SplitId(99)));
+    assert_eq!(err.message, "-venue isn't supported in split rules");
 
-    core.submit(vec![
-        Submitted::from(NumberedAction {
-            n: ActionNo(1),
-            action: Action::Subscribe {
-                sub: SubId("app".to_owned()),
-                key: SubKey::App,
-            },
-        }),
-        Submitted::from(NumberedAction {
-            n: ActionNo(2),
-            action: bad_split,
-        }),
-        Submitted::from(NumberedAction {
-            n: ActionNo(3),
-            action: snooze,
-        }),
-    ])
-    .await
-    .unwrap();
-
-    let last = msgs.lock().last().cloned().unwrap();
-    assert_eq!(
-        last.ack,
-        ActionNo(3),
-        "batch advances ack through last action"
-    );
-    assert_eq!(
-        last.rejected.len(),
-        1,
-        "invalid split rule produces one rejection"
-    );
-    assert_eq!(
-        last.rejected[0].reason,
-        RejectReason::SplitRule { split: SplitId(99) }
-    );
-    assert_eq!(
-        last.rejected[0].message,
-        "-venue isn't supported in split rules"
+    let undo_id = core
+        .modify_threads(ModifyAction {
+            account: acct_id,
+            kind: ModifyKind::Snooze,
+            threads: vec![tid],
+            add: vec![],
+            remove: vec![SystemLabel::Inbox.label_id()],
+            snooze: Some(SnoozeChange::Set(Millis(1_060_000))),
+            undoable: true,
+        })
+        .await
+        .unwrap();
+    assert!(undo_id.is_some(), "undoable snooze records an undo entry");
+    assert!(
+        changes
+            .lock()
+            .last()
+            .is_some_and(|c| c.threads.contains(&tid)),
+        "modify emits DbChanged referencing snoozed thread"
     );
 
     let row = core
@@ -281,67 +191,9 @@ async fn channel_ack_rejections_and_snooze_wake_work() {
     core.stop().await;
 }
 
-fn sub_app(n: i64, sub: &str) -> Submitted {
-    Submitted::from(NumberedAction {
-        n: ActionNo(n),
-        action: Action::Subscribe {
-            sub: SubId(sub.to_owned()),
-            key: SubKey::App,
-        },
-    })
-}
-
-#[tokio::test]
-async fn action_numbers_persist_across_reload_and_ack_never_moves_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let (core, _msgs) = open_core_in(dir.path(), Millis(2_000_000)).await;
-    core.submit(vec![
-        sub_app(1, "app"),
-        Submitted::from(NumberedAction {
-            n: ActionNo(2),
-            action: Action::Unsubscribe {
-                sub: SubId("app".to_owned()),
-            },
-        }),
-    ])
-    .await
-    .unwrap();
-    core.stop().await;
-
-    let (reloaded, msgs) = open_core_in(dir.path(), Millis(2_001_000)).await;
-    let info = reloaded.connect().unwrap();
-    assert_eq!(
-        info.last_action,
-        ActionNo(2),
-        "reloaded core reports prior last_action"
-    );
-
-    reloaded.submit(vec![sub_app(1, "stale")]).await.unwrap();
-    assert!(
-        msgs.lock().is_empty(),
-        "stale action number is deduplicated without moving ack backward"
-    );
-
-    reloaded.submit(vec![sub_app(3, "fresh")]).await.unwrap();
-    let last = msgs.lock().last().cloned().unwrap();
-    assert_eq!(
-        last.ack,
-        ActionNo(3),
-        "next action advances ack monotonically"
-    );
-    assert!(
-        matches!(
-            last.updates.as_slice(),
-            [SubUpdate::App { first: true, .. }]
-        ),
-        "new subscription emits first load"
-    );
-    reloaded.stop().await;
-}
-
 #[tokio::test]
 async fn failed_commit_and_panicking_job_leave_core_consistent_and_idle() {
-    let (_dir, core, msgs) = open_test_core(Millis(2_500_000)).await;
+    let (_dir, core, _changes) = open_test_core(Millis(2_500_000)).await;
 
     let failed = core
         .writer()
@@ -366,26 +218,11 @@ async fn failed_commit_and_panicking_job_leave_core_consistent_and_idle() {
         "core returns to idle after failed and panicking commits"
     );
 
-    core.submit(vec![sub_app(1, "app")]).await.unwrap();
-    let last = msgs.lock().last().cloned().unwrap();
-    assert_eq!(
-        last.ack,
-        ActionNo(1),
-        "writer keeps serving after rollback/panic"
+    let app = core.get_app_state().await.unwrap();
+    assert!(
+        app.accounts.is_empty(),
+        "rolled-back account never appears in app state"
     );
-    match last.updates.as_slice() {
-        [
-            SubUpdate::App {
-                first: true, state, ..
-            },
-        ] => {
-            assert!(
-                state.accounts.is_empty(),
-                "rolled-back account never appears in snapshot"
-            );
-        }
-        other => panic!("expected first App snapshot, got {other:?}"),
-    }
     core.stop().await;
 }
 
@@ -450,7 +287,6 @@ struct ChaosEnv {
     user: sm_fake_gmail::FakeUser,
     account: AccountId,
     core: Arc<Core>,
-    next_n: i64,
 }
 
 impl ChaosEnv {
@@ -484,8 +320,8 @@ impl ChaosEnv {
     }
 
     async fn seed() -> Result<(Self, sm_fake_gmail::AddedMessage), Box<dyn std::error::Error>> {
+        use supermonkey_lib::db::with_write_tx;
         use supermonkey_lib::gmail::{RefreshToken, TokenFile};
-        use supermonkey_lib::store::with_write_tx;
 
         let dir = tempfile::tempdir()?;
         let fake = sm_fake_gmail::FakeGmail::start();
@@ -535,21 +371,9 @@ impl ChaosEnv {
                 user,
                 account,
                 core,
-                next_n: 0,
             },
             att_added,
         ))
-    }
-
-    async fn submit(&mut self, action: Action) -> Result<(), CoreError> {
-        self.next_n += 1;
-        self.core
-            .submit(vec![Submitted::from(NumberedAction {
-                n: ActionNo(self.next_n),
-                action,
-            })])
-            .await?;
-        Ok(())
     }
 
     async fn settle(&self) {
@@ -581,7 +405,7 @@ impl ChaosEnv {
             0 | 1 if !threads.is_empty() => {
                 let tid = threads[rng.pick(threads.len())].id;
                 let action = random_modify_action(rng, self.account, tid, self.core.clock().now());
-                self.submit(action).await?;
+                let _ = self.core.modify_threads(action).await?;
             }
             2 => {
                 let top_undo = self
@@ -591,11 +415,7 @@ impl ChaosEnv {
                     .into_iter()
                     .next();
                 if let Some(entry) = top_undo {
-                    self.submit(Action::Undo {
-                        account: self.account,
-                        entry: entry.id,
-                    })
-                    .await?;
+                    let _reopen = self.core.undo(self.account, Some(entry.id)).await?;
                 }
             }
             3 => self.deliver_remote(step),
@@ -677,18 +497,13 @@ impl ChaosEnv {
                 "mid-run Core::stop finishes within deadline"
             );
             self.core = Self::open_core(self.dir.path(), &self.fake, now).await?;
-            let info = self.core.connect()?;
-            assert_eq!(
-                info.last_action,
-                ActionNo(self.next_n),
-                "reopened core preserves last_action"
-            );
+            let _info = self.core.connect().await?;
         }
         Ok(())
     }
 
     fn assert_converged(&self) -> Result<(), StoreError> {
-        use supermonkey_lib::domain::OpQueue;
+        use supermonkey_lib::model::OpQueue;
 
         let (mail_op, draft_op, outbox) = self.core.read_pool().with(|db| {
             Ok::<_, StoreError>((
@@ -722,7 +537,7 @@ impl ChaosEnv {
         gtid: &str,
         msgs: &[sm_fake_gmail::FakeMessage],
     ) -> Result<(), StoreError> {
-        use supermonkey_lib::domain::GmailThreadId;
+        use supermonkey_lib::model::GmailThreadId;
 
         let live: Vec<&sm_fake_gmail::FakeMessage> = msgs
             .iter()
@@ -785,28 +600,28 @@ impl ChaosEnv {
     }
 
     async fn exercise_draft_and_metadata(
-        &mut self,
+        &self,
         seed: u64,
         att_added: &sm_fake_gmail::AddedMessage,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use supermonkey_lib::domain::{DraftId, DraftKind, GmailThreadId};
-        use supermonkey_lib::ipc::DraftSave;
+        use supermonkey_lib::model::ipc::DraftSave;
+        use supermonkey_lib::model::{DraftId, DraftKind, GmailThreadId};
 
         let draft_id = DraftId(format!("chaos-draft-{seed}"));
-        self.submit(Action::SaveDraft {
-            draft: draft_id.clone(),
-            save: DraftSave::Create {
-                account: self.account,
-                kind: DraftKind::New,
-                reply_all: false,
-                thread: None,
-                target: None,
-                started_on_latest: false,
-            },
-        })
-        .await?;
-        self.submit(Action::DiscardDraft { draft: draft_id })
+        self.core
+            .save_draft(
+                draft_id.clone(),
+                DraftSave::Create {
+                    account: self.account,
+                    kind: DraftKind::New,
+                    reply_all: false,
+                    thread: None,
+                    target: None,
+                    started_on_latest: false,
+                },
+            )
             .await?;
+        self.core.discard_draft(draft_id).await?;
 
         self.settle().await;
         self.assert_converged()?;
@@ -831,11 +646,8 @@ impl ChaosEnv {
         Ok(())
     }
 
-    async fn remove_account_and_verify_clean(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.submit(Action::RemoveAccount {
-            account: self.account,
-        })
-        .await?;
+    async fn remove_account_and_verify_clean(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.core.remove_account(self.account).await?;
         assert!(
             self.core.wait_idle(Duration::from_secs(5)).await,
             "account removal settles"
@@ -863,9 +675,9 @@ impl ChaosEnv {
 fn random_modify_action(
     rng: &mut ChaosRng,
     account: AccountId,
-    tid: supermonkey_lib::domain::ThreadId,
+    tid: supermonkey_lib::model::ThreadId,
     now: Millis,
-) -> Action {
+) -> ModifyAction {
     let inbox = SystemLabel::Inbox.label_id();
     let star = SystemLabel::Starred.label_id();
     let unread = SystemLabel::Unread.label_id();
@@ -885,7 +697,7 @@ fn random_modify_action(
             Some(SnoozeChange::Set(Millis(now.0 + 3_600_000))),
         ),
     };
-    Action::Modify(ModifyAction {
+    ModifyAction {
         account,
         kind,
         threads: vec![tid],
@@ -893,7 +705,7 @@ fn random_modify_action(
         remove,
         snooze,
         undoable: true,
-    })
+    }
 }
 
 fn dir_has_files(path: &Path) -> bool {
@@ -927,10 +739,10 @@ async fn stateful_chaos_converges_local_state_to_gmail_and_cleans_up() {
 fn missing_body_threads(
     core: &Core,
     account: AccountId,
-) -> Result<Vec<supermonkey_lib::domain::GmailThreadId>, StoreError> {
+) -> Result<Vec<supermonkey_lib::model::GmailThreadId>, StoreError> {
     core.read_pool().with(|db| {
         let states = db.thread_sync_states(account)?;
-        let tids: Vec<supermonkey_lib::domain::ThreadId> = states.iter().map(|s| s.id).collect();
+        let tids: Vec<supermonkey_lib::model::ThreadId> = states.iter().map(|s| s.id).collect();
         let needing = db.threads_needing_bodies(&tids)?;
         Ok(states
             .into_iter()
@@ -959,8 +771,8 @@ fn seed_body_recovery_fixture(
     fake: &sm_fake_gmail::FakeGmail,
     base_ms: i64,
 ) -> Result<(sm_fake_gmail::FakeUser, AccountId), Box<dyn std::error::Error>> {
+    use supermonkey_lib::db::with_write_tx;
     use supermonkey_lib::gmail::{RefreshToken, TokenFile};
-    use supermonkey_lib::store::with_write_tx;
 
     let user = fake.add_user("ana@acme.test");
     user.set_display_name("Ana");
@@ -1021,7 +833,7 @@ async fn sync_fetches_missing_bodies_after_transient_thread_failure_resync_and_r
     settle_with_retries(&core).await;
     assert_eq!(
         missing_body_threads(&core, account).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::model::GmailThreadId>::new(),
         "every inbox and starred thread gets a body after a transient first-sync failure"
     );
 
@@ -1044,7 +856,7 @@ async fn sync_fetches_missing_bodies_after_transient_thread_failure_resync_and_r
     settle_with_retries(&core).await;
     assert_eq!(
         missing_body_threads(&core, account).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::model::GmailThreadId>::new(),
         "every new thread gets a body after a transient full-resync failure"
     );
     assert!(
@@ -1085,7 +897,7 @@ async fn reopening_mid_first_sync_downloads_remaining_bodies() {
     );
     assert_eq!(
         missing_body_threads(&reopened, account2).unwrap(),
-        Vec::<supermonkey_lib::domain::GmailThreadId>::new(),
+        Vec::<supermonkey_lib::model::GmailThreadId>::new(),
         "reopening after mid-first-sync quit still downloads bodies for all inbox and starred threads"
     );
     assert!(
@@ -1094,4 +906,105 @@ async fn reopening_mid_first_sync_downloads_remaining_bodies() {
             .is_ok(),
         "reopened core stops cleanly"
     );
+}
+
+fn invoke_mock(
+    webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<tauri::ipc::InvokeResponseBody, serde_json::Value> {
+    let url = "tauri://localhost"
+        .parse()
+        .map_err(|err| serde_json::json!(format!("{err}")))?;
+    tauri::test::get_ipc_response(
+        webview,
+        tauri::webview::InvokeRequest {
+            cmd: cmd.to_owned(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url,
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: tauri::http::HeaderMap::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_owned(),
+        },
+    )
+}
+
+fn invoke_ok<T: serde::de::DeserializeOwned>(
+    webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: serde_json::Value,
+) -> Result<T, String> {
+    let reply = invoke_mock(webview, cmd, body).map_err(|e| e.to_string())?;
+    reply.deserialize().map_err(|e| e.to_string())
+}
+
+#[test]
+fn tauri_command_handler_dispatches_ipc_and_serializes_command_errors() {
+    use supermonkey_lib::model::ipc::{
+        AppState, CommandError, ConversationData, LaunchInfo, SnoozeChoice,
+    };
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    let dir = tempfile::tempdir().unwrap();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_fake, session) = tauri::async_runtime::block_on(async {
+        let fake = sm_fake_gmail::FakeGmail::start();
+        let core = ChaosEnv::open_core(dir.path(), &fake, Millis(1_762_000_000_000))
+            .await
+            .unwrap();
+        let host = Box::new(TestHost {
+            exited: Arc::clone(&exited),
+        });
+        (fake, Session::new(core, host))
+    });
+
+    let app = mock_builder()
+        .manage(session.clone())
+        .invoke_handler(supermonkey_lib::host::commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+        .build()
+        .unwrap();
+
+    let launch: LaunchInfo = invoke_ok(&webview, "connect", serde_json::json!({})).unwrap();
+    assert!(
+        launch.max_attachment_bytes > 0,
+        "connect returns launch info"
+    );
+
+    let state: AppState = invoke_ok(&webview, "get_app_state", serde_json::json!({})).unwrap();
+    assert!(state.accounts.is_empty(), "fresh app has no accounts");
+
+    let conv: ConversationData = invoke_ok(
+        &webview,
+        "get_conversation",
+        serde_json::json!({ "thread": 999, "trashMode": false, "open": false }),
+    )
+    .unwrap();
+    assert!(conv.gone, "camelCase trashMode reaches get_conversation");
+
+    let choices: Vec<SnoozeChoice> = invoke_ok(
+        &webview,
+        "snooze_options",
+        serde_json::json!({ "text": "" }),
+    )
+    .unwrap();
+    assert!(!choices.is_empty(), "snooze_options returns picker choices");
+
+    let err_val = invoke_mock(
+        &webview,
+        "open_url",
+        serde_json::json!({ "url": "javascript:alert(1)" }),
+    )
+    .expect_err("disallowed scheme must return CommandError");
+    let err: CommandError = serde_json::from_value(err_val).unwrap();
+    assert_eq!(err.kind, ErrorKind::Other, "error kind serializes cleanly");
+    assert_eq!(
+        err.message, "Unsupported link scheme",
+        "error message matches"
+    );
+
+    tauri::async_runtime::block_on(session.terminate());
 }

@@ -12,28 +12,11 @@ pub use outgoing::{
     build_plain, forward_quote_html, forward_subject, reply_quote_html, reply_subject,
 };
 pub use parse::{
-    DRAFT_HEADER, InlineFetch, MessageHeaders, ParsedMessage, Part, PayloadError, WireBody,
-    WireHeader, WirePart, decode_base64_lenient, decode_encoded_words, is_valid_email,
-    parse_address_list, parse_message,
+    DRAFT_HEADER, InlineFetch, MessageHeaders, ParsedMessage, Part, WireBody, WireHeader, WirePart,
+    decode_base64_lenient, decode_encoded_words, is_valid_email, parse_address_list, parse_message,
 };
 pub use unsubscribe::{ListUnsubscribe, Mailto, list_unsubscribe};
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(512));
-    let mut in_ws = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() && !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(ch);
-            in_ws = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

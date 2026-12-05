@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use chrono::{TimeZone as _, Utc};
-use supermonkey_lib::domain::contacts::{contact_matches, is_excluded, rank};
-use supermonkey_lib::domain::query::Query;
-use supermonkey_lib::domain::{AccountId, Millis};
-use supermonkey_lib::store::ReadPool;
+use supermonkey_lib::db::ReadPool;
+use supermonkey_lib::model::contacts::{contact_matches, is_excluded, rank};
+use supermonkey_lib::model::query::Query;
+use supermonkey_lib::model::{AccountId, Millis};
 
 const SEARCH_BUDGET_MS: u128 = 100;
 const AUTOCOMPLETE_BUDGET_MS: u128 = 50;
@@ -67,7 +67,7 @@ fn search_and_autocomplete_meet_latency_budgets() {
                 }
                 scored.sort_by(|a, b| a.0.cmp_desc(b.0));
                 scored.truncate(8);
-                Ok::<_, supermonkey_lib::store::StoreError>(scored.len())
+                Ok::<_, supermonkey_lib::db::StoreError>(scored.len())
             })
             .unwrap();
         let elapsed = t0.elapsed().as_millis();

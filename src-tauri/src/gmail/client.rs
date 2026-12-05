@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::domain::{
+use crate::mime::{WireBody, decode_base64_lenient};
+use crate::model::{
     FilterId, GmailAttachmentId, GmailDraftId, GmailMessageId, GmailThreadId, HistoryId, LabelId,
     PageToken, SystemLabel,
 };
-use crate::mime::decode_base64_lenient;
 
 use super::http::{GmailError, HttpClient, Outcome, ReadResponse};
 use super::oauth::Tokens;
@@ -25,8 +25,8 @@ use super::quota::{
     COST_TRASH, Priority, Units, cost_message_get, cost_thread_get,
 };
 use super::wire::{
-    Draft, DraftPage, Filter, FilterList, Format, HistoryPage, Label, LabelList, Message, PartBody,
-    Profile, SendAs, SendAsList, Thread, ThreadPage, ThreadQuery,
+    Draft, DraftPage, Filter, FilterList, Format, HistoryPage, Label, LabelList, Message, Profile,
+    SendAs, SendAsList, Thread, ThreadPage, ThreadQuery,
 };
 
 pub const GMAIL_BASE_URL: &str = "https://gmail.googleapis.com";
@@ -45,11 +45,10 @@ pub struct Gmail {
     scheduler: Arc<AccountScheduler>,
 }
 
-struct Call<'a, B> {
+struct Req<'a> {
     method: Method,
     segments: &'a [&'a str],
     query: &'a [(&'a str, &'a str)],
-    body: Option<&'a B>,
     priority: Priority,
     cost: Units,
 }
@@ -79,82 +78,40 @@ impl Gmail {
         })
     }
 
-    pub async fn get_profile(&self, priority: Priority) -> Result<Profile, GmailError> {
-        self.json(Call {
-            method: Method::GET,
-            segments: &["profile"],
-            query: &[],
-            body: None::<&()>,
-            priority,
-            cost: COST_PROFILE,
-        })
-        .await
+    pub async fn get_profile(&self, p: Priority) -> Result<Profile, GmailError> {
+        self.get(&["profile"], &[], p, COST_PROFILE).await
     }
 
-    pub async fn list_send_as(&self, priority: Priority) -> Result<Vec<SendAs>, GmailError> {
+    pub async fn list_send_as(&self, p: Priority) -> Result<Vec<SendAs>, GmailError> {
         let list: SendAsList = self
-            .json(Call {
-                method: Method::GET,
-                segments: &["settings", "sendAs"],
-                query: &[],
-                body: None::<&()>,
-                priority,
-                cost: COST_SEND_AS,
-            })
+            .get(&["settings", "sendAs"], &[], p, COST_SEND_AS)
             .await?;
         Ok(list.send_as)
     }
 
-    pub async fn list_labels(&self, priority: Priority) -> Result<Vec<Label>, GmailError> {
-        let list: LabelList = self
-            .json(Call {
-                method: Method::GET,
-                segments: &["labels"],
-                query: &[],
-                body: None::<&()>,
-                priority,
-                cost: COST_LABELS_LIST,
-            })
-            .await?;
+    pub async fn list_labels(&self, p: Priority) -> Result<Vec<Label>, GmailError> {
+        let list: LabelList = self.get(&["labels"], &[], p, COST_LABELS_LIST).await?;
         Ok(list.labels)
     }
 
-    pub async fn create_label(&self, name: &str, priority: Priority) -> Result<Label, GmailError> {
+    pub async fn create_label(&self, name: &str, p: Priority) -> Result<Label, GmailError> {
         let body = json!({
             "name": name,
             "labelListVisibility": "labelShow",
             "messageListVisibility": "show",
         });
-        self.json(Call {
-            method: Method::POST,
-            segments: &["labels"],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_LABEL_CREATE,
-        })
-        .await
+        self.post_json(&["labels"], &body, p, COST_LABEL_CREATE)
+            .await
     }
 
-    pub async fn list_filters(&self, priority: Priority) -> Result<Vec<Filter>, GmailError> {
+    pub async fn list_filters(&self, p: Priority) -> Result<Vec<Filter>, GmailError> {
         let list: FilterList = self
-            .json(Call {
-                method: Method::GET,
-                segments: &["settings", "filters"],
-                query: &[],
-                body: None::<&()>,
-                priority,
-                cost: COST_FILTERS_LIST,
-            })
+            .get(&["settings", "filters"], &[], p, COST_FILTERS_LIST)
             .await?;
         Ok(list.filter)
     }
 
-    pub async fn create_trash_filter(
-        &self,
-        from: &str,
-        priority: Priority,
-    ) -> Result<Filter, GmailError> {
+    pub async fn create_trash_filter(&self, from: &str, p: Priority) -> Result<Filter, GmailError> {
         let body = json!({
             "criteria": { "from": from },
             "action": {
@@ -162,55 +119,33 @@ impl Gmail {
                 "removeLabelIds": [SystemLabel::Inbox.id()],
             },
         });
-        self.json(Call {
-            method: Method::POST,
-            segments: &["settings", "filters"],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_FILTER_WRITE,
-        })
-        .await
+        self.post_json(&["settings", "filters"], &body, p, COST_FILTER_WRITE)
+            .await
     }
 
-    pub async fn delete_filter(&self, id: &FilterId, priority: Priority) -> Result<(), GmailError> {
-        self.empty(Call {
-            method: Method::DELETE,
-            segments: &["settings", "filters", id.as_str()],
-            query: &[],
-            body: None::<&()>,
-            priority,
-            cost: COST_FILTER_WRITE,
-        })
-        .await
+    pub async fn delete_filter(&self, id: &FilterId, p: Priority) -> Result<(), GmailError> {
+        self.delete(&["settings", "filters", id.as_str()], p, COST_FILTER_WRITE)
+            .await
     }
 
     pub async fn list_history(
         &self,
         start_history_id: HistoryId,
         page_token: Option<&PageToken>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<HistoryPage, GmailError> {
         let start = start_history_id.to_string();
         let mut query = vec![("startHistoryId", start.as_str()), ("maxResults", "500")];
         if let Some(tok) = page_token {
             query.push(("pageToken", tok.as_str()));
         }
-        self.json(Call {
-            method: Method::GET,
-            segments: &["history"],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: COST_HISTORY,
-        })
-        .await
+        self.get(&["history"], &query, p, COST_HISTORY).await
     }
 
     pub async fn list_threads(
         &self,
         q: ThreadQuery<'_>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<ThreadPage, GmailError> {
         let max_str = q.max_results.map(|m| m.to_string());
         let mut query: Vec<(&str, &str)> = Vec::with_capacity(5);
@@ -231,32 +166,21 @@ impl Gmail {
         if let Some(tok) = q.page_token {
             query.push(("pageToken", tok.as_str()));
         }
-        self.json(Call {
-            method: Method::GET,
-            segments: &["threads"],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: COST_THREADS_LIST,
-        })
-        .await
+        self.get(&["threads"], &query, p, COST_THREADS_LIST).await
     }
 
     pub async fn get_thread(
         &self,
         id: &GmailThreadId,
         format: Format,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Thread, GmailError> {
-        let query = [("format", format.as_str())];
-        self.json(Call {
-            method: Method::GET,
-            segments: &["threads", id.as_str()],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: cost_thread_get(format),
-        })
+        self.get(
+            &["threads", id.as_str()],
+            &[("format", format.as_str())],
+            p,
+            cost_thread_get(format),
+        )
         .await
     }
 
@@ -264,17 +188,14 @@ impl Gmail {
         &self,
         id: &GmailMessageId,
         format: Format,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Message, GmailError> {
-        let query = [("format", format.as_str())];
-        self.json(Call {
-            method: Method::GET,
-            segments: &["messages", id.as_str()],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: cost_message_get(format),
-        })
+        self.get(
+            &["messages", id.as_str()],
+            &[("format", format.as_str())],
+            p,
+            cost_message_get(format),
+        )
         .await
     }
 
@@ -282,20 +203,16 @@ impl Gmail {
         &self,
         id: &GmailMessageId,
         headers: &[&str],
-        priority: Priority,
+        p: Priority,
     ) -> Result<Message, GmailError> {
         let mut query = vec![("format", "metadata")];
-        for h in headers {
-            query.push(("metadataHeaders", *h));
-        }
-        self.json(Call {
-            method: Method::GET,
-            segments: &["messages", id.as_str()],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: cost_message_get(Format::Metadata),
-        })
+        query.extend(headers.iter().map(|h| ("metadataHeaders", *h)));
+        self.get(
+            &["messages", id.as_str()],
+            &query,
+            p,
+            cost_message_get(Format::Metadata),
+        )
         .await
     }
 
@@ -304,37 +221,37 @@ impl Gmail {
         ids: &[GmailMessageId],
         add: &[LabelId],
         remove: &[LabelId],
-        priority: Priority,
+        p: Priority,
     ) -> Result<(), GmailError> {
-        let payload = json!({
-            "ids": ids,
-            "addLabelIds": add,
-            "removeLabelIds": remove,
-        });
-        self.empty(Call {
-            method: Method::POST,
-            segments: &["messages", "batchModify"],
-            query: &[],
-            body: Some(&payload),
-            priority,
-            cost: COST_BATCH_MODIFY,
-        })
+        let payload = json!({ "ids": ids, "addLabelIds": add, "removeLabelIds": remove });
+        self.send_empty(
+            &Req {
+                method: Method::POST,
+                segments: &["messages", "batchModify"],
+                query: &[],
+                priority: p,
+                cost: COST_BATCH_MODIFY,
+            },
+            Some(&payload),
+        )
         .await
     }
 
     pub async fn trash_message(
         &self,
         id: &GmailMessageId,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Message, GmailError> {
-        self.json(Call {
-            method: Method::POST,
-            segments: &["messages", id.as_str(), "trash"],
-            query: &[],
-            body: None::<&()>,
-            priority,
-            cost: COST_TRASH,
-        })
+        self.json(
+            &Req {
+                method: Method::POST,
+                segments: &["messages", id.as_str(), "trash"],
+                query: &[],
+                priority: p,
+                cost: COST_TRASH,
+            },
+            None::<&()>,
+        )
         .await
     }
 
@@ -342,40 +259,31 @@ impl Gmail {
         &self,
         raw: &[u8],
         thread_id: Option<&GmailThreadId>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Message, GmailError> {
         let body = raw_message_json(raw, thread_id);
-        self.json(Call {
-            method: Method::POST,
-            segments: &["messages", "send"],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_SEND,
-        })
-        .await
+        self.post_json(&["messages", "send"], &body, p, COST_SEND)
+            .await
     }
 
     pub async fn get_attachment(
         &self,
         message_id: &GmailMessageId,
         attachment_id: &GmailAttachmentId,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Vec<u8>, GmailError> {
-        let part: PartBody = self
-            .json(Call {
-                method: Method::GET,
-                segments: &[
+        let part: WireBody = self
+            .get(
+                &[
                     "messages",
                     message_id.as_str(),
                     "attachments",
                     attachment_id.as_str(),
                 ],
-                query: &[],
-                body: None::<&()>,
-                priority,
-                cost: COST_ATTACHMENT,
-            })
+                &[],
+                p,
+                COST_ATTACHMENT,
+            )
             .await?;
         Ok(part
             .data
@@ -387,38 +295,27 @@ impl Gmail {
     pub async fn list_drafts(
         &self,
         page_token: Option<&PageToken>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<DraftPage, GmailError> {
         let mut query = vec![("maxResults", "500")];
         if let Some(tok) = page_token {
             query.push(("pageToken", tok.as_str()));
         }
-        self.json(Call {
-            method: Method::GET,
-            segments: &["drafts"],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: COST_DRAFTS_LIST,
-        })
-        .await
+        self.get(&["drafts"], &query, p, COST_DRAFTS_LIST).await
     }
 
     pub async fn get_draft(
         &self,
         id: &GmailDraftId,
         format: Format,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Draft, GmailError> {
-        let query = [("format", format.as_str())];
-        self.json(Call {
-            method: Method::GET,
-            segments: &["drafts", id.as_str()],
-            query: &query,
-            body: None::<&()>,
-            priority,
-            cost: cost_message_get(format),
-        })
+        self.get(
+            &["drafts", id.as_str()],
+            &[("format", format.as_str())],
+            p,
+            cost_message_get(format),
+        )
         .await
     }
 
@@ -426,18 +323,11 @@ impl Gmail {
         &self,
         raw: &[u8],
         thread_id: Option<&GmailThreadId>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Draft, GmailError> {
         let body = json!({ "message": raw_message_json(raw, thread_id) });
-        self.json(Call {
-            method: Method::POST,
-            segments: &["drafts"],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_DRAFT_CREATE,
-        })
-        .await
+        self.post_json(&["drafts"], &body, p, COST_DRAFT_CREATE)
+            .await
     }
 
     pub async fn update_draft(
@@ -445,51 +335,109 @@ impl Gmail {
         id: &GmailDraftId,
         raw: &[u8],
         thread_id: Option<&GmailThreadId>,
-        priority: Priority,
+        p: Priority,
     ) -> Result<Draft, GmailError> {
         let body = json!({ "id": id, "message": raw_message_json(raw, thread_id) });
-        self.json(Call {
-            method: Method::PUT,
-            segments: &["drafts", id.as_str()],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_DRAFT_UPDATE,
-        })
+        self.json(
+            &Req {
+                method: Method::PUT,
+                segments: &["drafts", id.as_str()],
+                query: &[],
+                priority: p,
+                cost: COST_DRAFT_UPDATE,
+            },
+            Some(&body),
+        )
         .await
     }
 
-    pub async fn send_draft(
-        &self,
-        id: &GmailDraftId,
-        priority: Priority,
-    ) -> Result<Message, GmailError> {
+    pub async fn send_draft(&self, id: &GmailDraftId, p: Priority) -> Result<Message, GmailError> {
         let body = json!({ "id": id });
-        self.json(Call {
-            method: Method::POST,
-            segments: &["drafts", "send"],
-            query: &[],
-            body: Some(&body),
-            priority,
-            cost: COST_SEND,
-        })
+        self.post_json(&["drafts", "send"], &body, p, COST_SEND)
+            .await
+    }
+
+    pub async fn delete_draft(&self, id: &GmailDraftId, p: Priority) -> Result<(), GmailError> {
+        self.delete(&["drafts", id.as_str()], p, COST_DRAFT_DELETE)
+            .await
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        priority: Priority,
+        cost: Units,
+    ) -> Result<T, GmailError> {
+        self.json(
+            &Req {
+                method: Method::GET,
+                segments,
+                query,
+                priority,
+                cost,
+            },
+            None::<&()>,
+        )
         .await
     }
 
-    pub async fn delete_draft(
+    async fn post_json<T: DeserializeOwned, B: Serialize + Sync>(
         &self,
-        id: &GmailDraftId,
+        segments: &[&str],
+        body: &B,
         priority: Priority,
-    ) -> Result<(), GmailError> {
-        self.empty(Call {
-            method: Method::DELETE,
-            segments: &["drafts", id.as_str()],
-            query: &[],
-            body: None::<&()>,
-            priority,
-            cost: COST_DRAFT_DELETE,
-        })
+        cost: Units,
+    ) -> Result<T, GmailError> {
+        self.json(
+            &Req {
+                method: Method::POST,
+                segments,
+                query: &[],
+                priority,
+                cost,
+            },
+            Some(body),
+        )
         .await
+    }
+
+    async fn delete(
+        &self,
+        segments: &[&str],
+        priority: Priority,
+        cost: Units,
+    ) -> Result<(), GmailError> {
+        self.send_empty(
+            &Req {
+                method: Method::DELETE,
+                segments,
+                query: &[],
+                priority,
+                cost,
+            },
+            None::<&()>,
+        )
+        .await
+    }
+
+    async fn json<T: DeserializeOwned, B: Serialize + Sync>(
+        &self,
+        req: &Req<'_>,
+        body: Option<&B>,
+    ) -> Result<T, GmailError> {
+        let resp = self.send(req, body).await?;
+        serde_json::from_str(&resp.body)
+            .map_err(|e| GmailError::new(Outcome::NoResponse, format!("bad Gmail JSON: {e}")))
+    }
+
+    async fn send_empty<B: Serialize + Sync>(
+        &self,
+        req: &Req<'_>,
+        body: Option<&B>,
+    ) -> Result<(), GmailError> {
+        let _ = self.send(req, body).await?;
+        Ok(())
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url, GmailError> {
@@ -512,38 +460,33 @@ impl Gmail {
         Ok(url)
     }
 
-    async fn json<T: DeserializeOwned, B: Serialize + Sync>(
-        &self,
-        call: Call<'_, B>,
-    ) -> Result<T, GmailError> {
-        let resp = self.send(&call).await?;
-        serde_json::from_str(&resp.body)
-            .map_err(|e| GmailError::new(Outcome::NoResponse, format!("bad Gmail JSON: {e}")))
-    }
-
-    async fn empty<B: Serialize + Sync>(&self, call: Call<'_, B>) -> Result<(), GmailError> {
-        let _ = self.send(&call).await?;
-        Ok(())
-    }
-
     async fn send<B: Serialize + Sync>(
         &self,
-        call: &Call<'_, B>,
+        req: &Req<'_>,
+        body: Option<&B>,
     ) -> Result<ReadResponse, GmailError> {
-        let url = self.endpoint(call.segments)?;
+        let url = self.endpoint(req.segments)?;
         let token = self.tokens.access_token().await.map_err(not_sent)?;
-        let _permit = self.scheduler.acquire(call.priority, call.cost).await;
+        let encoded = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string()))?;
 
-        let first = self.dispatch_once(call, url, token.expose()).await?;
+        let permit = self.scheduler.acquire(req.priority, req.cost).await;
+        let first = self
+            .dispatch_once(req, url.clone(), encoded.clone(), token.expose())
+            .await?;
+        drop(permit);
+
         if first.status.as_u16() == 401 {
             let refreshed = self
                 .tokens
                 .refresh_after_401(token.expose())
                 .await
                 .map_err(not_sent)?;
-            let retry_url = self.endpoint(call.segments)?;
+            let _retry_permit = self.scheduler.acquire(req.priority, req.cost).await;
             let second = self
-                .dispatch_once(call, retry_url, refreshed.expose())
+                .dispatch_once(req, url, encoded, refreshed.expose())
                 .await?;
             return if second.status.is_success() {
                 Ok(second)
@@ -558,24 +501,21 @@ impl Gmail {
         }
     }
 
-    async fn dispatch_once<B: Serialize + Sync>(
+    async fn dispatch_once(
         &self,
-        call: &Call<'_, B>,
+        req: &Req<'_>,
         url: Url,
+        body: Option<Vec<u8>>,
         token: &str,
     ) -> Result<ReadResponse, GmailError> {
-        let body =
-            call.body.map(serde_json::to_vec).transpose().map_err(|e| {
-                GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string())
-            })?;
-        let mut req = self
+        let mut builder = self
             .http
-            .google_json(call.method.clone(), url, body)
+            .google_json(req.method.clone(), url, body)
             .bearer_auth(token);
-        if !call.query.is_empty() {
-            req = req.query(call.query);
+        if !req.query.is_empty() {
+            builder = builder.query(req.query);
         }
-        let response = req
+        let response = builder
             .send()
             .await
             .map_err(|e| GmailError::from_transport(&e))?;
@@ -631,7 +571,6 @@ pub async fn one_click_unsubscribe(http: &HttpClient, raw_url: &str) -> Result<(
             Outcome::Rejected {
                 status: status.as_u16(),
                 reason: None,
-                message: format!("unsubscribe endpoint returned HTTP {}", status.as_u16()),
             },
             format!("unsubscribe endpoint returned HTTP {}", status.as_u16()),
         ))
@@ -661,20 +600,47 @@ fn is_loopback_or_private(url: &Url) -> bool {
     }
 }
 
+const fn is_private_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+}
+
 const fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
+        IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_v4(v4);
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv6Addr;
+
+    use super::*;
+
+    #[test]
+    fn private_ip_blocks_ipv4_mapped_ipv6_and_cgnat() {
+        let mapped_loopback: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_private: Ipv6Addr = "::ffff:10.0.0.1".parse().unwrap();
+        let mapped_public: Ipv6Addr = "::ffff:93.184.216.34".parse().unwrap();
+        assert!(is_private_ip(IpAddr::V6(mapped_loopback)));
+        assert!(is_private_ip(IpAddr::V6(mapped_private)));
+        assert!(!is_private_ip(IpAddr::V6(mapped_public)));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+        assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
     }
 }

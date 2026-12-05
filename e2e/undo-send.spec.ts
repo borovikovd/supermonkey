@@ -638,7 +638,7 @@ test("SND-17 an Undo that reaches the core only after the send went out opens no
   await expect(toast).toContainText("Sending…");
 
   const parked: Route[] = [];
-  await app.page.route("**/invoke/submit", async (route) => {
+  await app.page.route("**/invoke/undo", async (route) => {
     if (parked.length === 0) parked.push(route);
     else await route.continue();
   });
@@ -652,7 +652,7 @@ test("SND-17 an Undo that reaches the core only after the send went out opens no
 
   await parked[0]?.continue();
   await app.settle();
-  await app.page.unroute("**/invoke/submit");
+  await app.page.unroute("**/invoke/undo");
   const [sent] = await sentIn(gmail, s.thread("p3").threadId);
   expect(sent?.labels).toContain("TRASH");
   await expect(app.editor).toHaveCount(0);
@@ -693,7 +693,7 @@ test("SND-19 a send the core refuses says it was not sent and brings the draft b
   gmail,
 }) => {
   await seeds.standard(gmail, app);
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/save_draft$/;
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replaceAll("kim@kite.test", "kim@kite.c"),
@@ -727,12 +727,12 @@ test("SND-20 an Undo the core refuses says why and opens no composer", async ({ 
   await sendReply(app, "Person 3", "kept sending");
   await app.press("Escape");
   await app.settle();
-  const submit = /\/invoke\/submit$/;
+  const submit = /\/invoke\/undo$/;
   await app.page.route(submit, (route) =>
     route.continue({
       postData: (route.request().postData() ?? "").replace(
-        /"type":"undo","account":(\d+),"entry":\d+/,
-        '"type":"undo","account":$1,"entry":999999',
+        /"account":(\d+),"entry":\d+/,
+        '"account":$1,"entry":999999',
       ),
     }),
   );
@@ -1032,7 +1032,7 @@ test("SND-28 undoing a waiting send while another composer's first load is on it
   await sendReply(app, "Person 3", "send S");
   await app.press("Escape");
   await expect(app.list).toBeVisible();
-  const release = await app.park("submit");
+  const release = await app.park("open_draft");
   await app.press("c");
   await expect(newMessage(app)).toBeVisible();
   await app.subject.fill("Typed while loading");

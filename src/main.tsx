@@ -1,30 +1,29 @@
 import { createRoot } from "react-dom/client";
+import { toast } from "sonner";
 
 import "./theme.css";
 import { App } from "./App";
-import { closeComposers, closeGoneReplies } from "./compose/session";
+import { closeComposers, closeGoneReplies } from "./commands/compose-session";
 import {
-  connect,
   inTauri,
   onEvent,
   pendingWork,
   quitNow,
-  subscribe,
+  setMutationErrorHandler,
   whenCommitted,
-} from "./ipc/bridge";
-import { installKeys } from "./keyboard/dispatch";
-import { openNotification, trackFocus } from "./navigation";
-import { useChrome } from "./store/chrome";
-import { useMirror } from "./store/mirror";
+} from "./api/client";
+import { installKeys } from "./commands/dispatch";
+import { openNotification, trackFocus } from "./commands/navigation";
+import { useChrome } from "./state/chrome";
+import { startSession, useQueries } from "./state/queries";
 
 if (import.meta.env.DEV || !inTauri)
-  Object.assign(window, { __sm: { useChrome, useMirror, pending: pendingWork } });
+  Object.assign(window, { __sm: { useChrome, useQueries, pending: pendingWork } });
 
+setMutationErrorHandler((msg) => toast.error(msg));
 installKeys();
 trackFocus();
 closeGoneReplies();
-
-void connect().then(() => subscribe({ type: "app" }));
 
 onEvent("notification-open", ({ account, thread }) => openNotification(account, thread));
 
@@ -34,9 +33,15 @@ onEvent("quit-requested", () => {
   const start = Date.now();
   const bound = new Promise<void>((resolve) => setTimeout(resolve, QUIT_WAIT_MS));
   void Promise.race([closeComposers(), bound])
+    .catch(() => {})
     .then(() => whenCommitted(Math.max(0, QUIT_WAIT_MS - (Date.now() - start))))
-    .then(quitNow);
+    .catch(() => {})
+    .finally(() => {
+      void quitNow().catch(() => {});
+    });
 });
+
+void startSession();
 
 const root = document.querySelector("#root");
 if (!root) throw new Error("index.html has no #root element");

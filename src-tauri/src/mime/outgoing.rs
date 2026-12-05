@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use chrono::{DateTime, Datelike as _, FixedOffset, Timelike as _, Utc, Weekday};
+use chrono::{DateTime, FixedOffset, Utc};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
@@ -8,7 +8,7 @@ use mail_builder::headers::raw::Raw;
 use mail_builder::mime::MimePart;
 use thiserror::Error;
 
-use crate::domain::{Addr, DraftId, Millis, is_forward_subject};
+use crate::model::{Addr, DraftId, Millis, is_forward_subject};
 
 use super::html::html_to_plain;
 use super::parse::{DRAFT_HEADER, is_draft_token, is_message_id};
@@ -338,41 +338,11 @@ fn format_quote_list(addrs: &[Addr]) -> String {
 }
 
 fn format_quote_date(ms: Millis, offset: FixedOffset) -> String {
-    let dt = DateTime::<Utc>::from_timestamp_millis(ms.0)
+    DateTime::<Utc>::from_timestamp_millis(ms.0)
         .unwrap_or(DateTime::UNIX_EPOCH)
-        .with_timezone(&offset);
-    let (pm, hour12) = dt.hour12();
-    let ampm = if pm { "PM" } else { "AM" };
-    let wd = match dt.weekday() {
-        Weekday::Mon => "Mon",
-        Weekday::Tue => "Tue",
-        Weekday::Wed => "Wed",
-        Weekday::Thu => "Thu",
-        Weekday::Fri => "Fri",
-        Weekday::Sat => "Sat",
-        Weekday::Sun => "Sun",
-    };
-    let mo = match dt.month() {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    format!(
-        "{wd}, {mo} {}, {} at {}:{:02} {ampm}",
-        dt.day(),
-        dt.year(),
-        hour12,
-        dt.minute()
-    )
+        .with_timezone(&offset)
+        .format("%a, %b %-d, %Y at %-I:%M %p")
+        .to_string()
 }
 
 #[cfg(test)]

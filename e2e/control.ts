@@ -151,7 +151,7 @@ type Recorded = {
 
 type TokenItem = { account: string; token: string };
 
-type CoreIdle = { rev: number; ack: number; signIns: number; held: number };
+type CoreIdle = { rev: number; signIns: number; held: number };
 
 export class Control {
   readonly url: string;
@@ -411,9 +411,5 @@ export class Control {
 
   async blockDraftFolders(): Promise<void> {
     await this.call("POST", "/__test/draft-folders/block");
-  }
-
-  earlierData(dir: string): Promise<null> {
-    return this.call("POST", "/__test/earlier-data", { dir });
   }
 }

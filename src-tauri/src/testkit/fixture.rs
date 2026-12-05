@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use crate::domain::{
-    Addr, GmailAttachmentId, GmailMessageId, GmailThreadId, HistoryId, LabelId, LabelSet, Millis,
-};
-use crate::store::{
+use crate::db::{
     ContactSighting, MessageBodyWrite, NewAttachment, NewMessage, StoreError, with_write_tx,
+};
+use crate::model::{
+    Addr, GmailAttachmentId, GmailMessageId, GmailThreadId, HistoryId, LabelId, LabelSet, Millis,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
