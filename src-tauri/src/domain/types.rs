@@ -91,6 +91,15 @@ impl Identity {
                 .any(|s| s.email.trim().eq_ignore_ascii_case(trimmed))
     }
 
+    fn resolve_addr(&self, email: &str, name: &str) -> Addr {
+        let display = if name.is_empty() {
+            self.display_name.as_str()
+        } else {
+            name
+        };
+        Addr::named(display, email)
+    }
+
     #[must_use]
     pub fn send_as_for(&self, email: &str) -> Option<Addr> {
         let trimmed = email.trim();
@@ -99,105 +108,76 @@ impl Identity {
             .iter()
             .find(|s| s.email.trim().eq_ignore_ascii_case(trimmed))
         {
-            let name = if found.display_name.is_empty() {
-                self.display_name.as_str()
-            } else {
-                found.display_name.as_str()
-            };
-            return Some(Addr::named(name, found.email.clone()));
+            return Some(self.resolve_addr(&found.email, &found.display_name));
         }
-        if self.primary.eq_ignore_ascii_case(trimmed) {
-            return Some(Addr::named(self.display_name.clone(), self.primary.clone()));
-        }
-        None
+        self.primary
+            .eq_ignore_ascii_case(trimmed)
+            .then(|| self.resolve_addr(&self.primary, &self.display_name))
     }
 
     #[must_use]
     pub fn default_from(&self) -> Addr {
-        if let Some(primary) = self.send_as.iter().find(|s| s.primary) {
-            let name = if primary.display_name.is_empty() {
-                self.display_name.as_str()
-            } else {
-                primary.display_name.as_str()
-            };
-            return Addr::named(name, primary.email.clone());
-        }
-        Addr::named(self.display_name.clone(), self.primary.clone())
+        self.send_as.iter().find(|s| s.primary).map_or_else(
+            || self.resolve_addr(&self.primary, &self.display_name),
+            |primary| self.resolve_addr(&primary.email, &primary.display_name),
+        )
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SystemLabel {
-    Inbox,
-    Unread,
-    Starred,
-    Sent,
-    Draft,
-    Trash,
-    Spam,
-    Important,
-    Chat,
-    CategoryPersonal,
-    CategorySocial,
-    CategoryPromotions,
-    CategoryUpdates,
-    CategoryForums,
+macro_rules! system_labels {
+    ($($variant:ident => $id:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SystemLabel {
+            $($variant,)+
+        }
+
+        impl SystemLabel {
+            pub const ALL: [Self; 14] = [$(Self::$variant,)+];
+
+            pub const SEEDED: [Self; 13] = [
+                Self::Inbox,
+                Self::Unread,
+                Self::Starred,
+                Self::Sent,
+                Self::Draft,
+                Self::Trash,
+                Self::Spam,
+                Self::Important,
+                Self::CategoryPersonal,
+                Self::CategorySocial,
+                Self::CategoryPromotions,
+                Self::CategoryUpdates,
+                Self::CategoryForums,
+            ];
+
+            #[must_use]
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $id,)+
+                }
+            }
+        }
+    };
+}
+
+system_labels! {
+    Inbox => "INBOX",
+    Unread => "UNREAD",
+    Starred => "STARRED",
+    Sent => "SENT",
+    Draft => "DRAFT",
+    Trash => "TRASH",
+    Spam => "SPAM",
+    Important => "IMPORTANT",
+    Chat => "CHAT",
+    CategoryPersonal => "CATEGORY_PERSONAL",
+    CategorySocial => "CATEGORY_SOCIAL",
+    CategoryPromotions => "CATEGORY_PROMOTIONS",
+    CategoryUpdates => "CATEGORY_UPDATES",
+    CategoryForums => "CATEGORY_FORUMS",
 }
 
 impl SystemLabel {
-    pub const ALL: [Self; 14] = [
-        Self::Inbox,
-        Self::Unread,
-        Self::Starred,
-        Self::Sent,
-        Self::Draft,
-        Self::Trash,
-        Self::Spam,
-        Self::Important,
-        Self::Chat,
-        Self::CategoryPersonal,
-        Self::CategorySocial,
-        Self::CategoryPromotions,
-        Self::CategoryUpdates,
-        Self::CategoryForums,
-    ];
-
-    pub const SEEDED: [Self; 13] = [
-        Self::Inbox,
-        Self::Unread,
-        Self::Starred,
-        Self::Sent,
-        Self::Draft,
-        Self::Trash,
-        Self::Spam,
-        Self::Important,
-        Self::CategoryPersonal,
-        Self::CategorySocial,
-        Self::CategoryPromotions,
-        Self::CategoryUpdates,
-        Self::CategoryForums,
-    ];
-
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Inbox => "INBOX",
-            Self::Unread => "UNREAD",
-            Self::Starred => "STARRED",
-            Self::Sent => "SENT",
-            Self::Draft => "DRAFT",
-            Self::Trash => "TRASH",
-            Self::Spam => "SPAM",
-            Self::Important => "IMPORTANT",
-            Self::Chat => "CHAT",
-            Self::CategoryPersonal => "CATEGORY_PERSONAL",
-            Self::CategorySocial => "CATEGORY_SOCIAL",
-            Self::CategoryPromotions => "CATEGORY_PROMOTIONS",
-            Self::CategoryUpdates => "CATEGORY_UPDATES",
-            Self::CategoryForums => "CATEGORY_FORUMS",
-        }
-    }
-
     #[must_use]
     pub fn label_id(self) -> LabelId {
         LabelId(self.id().to_owned())
@@ -229,7 +209,7 @@ impl LabelSet {
 
     #[must_use]
     pub fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|l| l.0 == id)
+        self.0.contains(id)
     }
 
     #[must_use]
@@ -247,9 +227,7 @@ impl LabelSet {
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
-        let len_before = self.0.len();
-        self.0.retain(|l| l.0 != id);
-        self.0.len() != len_before
+        self.0.remove(id)
     }
 
     #[must_use]

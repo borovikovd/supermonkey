@@ -92,19 +92,11 @@ pub enum Outcome {
     NoResponse,
     Unauthorized,
     InvalidGrant,
-    RateLimited {
-        retry_after: Option<Duration>,
-    },
-    ServerError {
-        status: u16,
-    },
+    RateLimited { retry_after: Option<Duration> },
+    ServerError { status: u16 },
     NotFound,
     Conflict,
-    Rejected {
-        status: u16,
-        reason: Option<String>,
-        message: String,
-    },
+    Rejected { status: u16, reason: Option<String> },
     InvalidRequest(String),
 }
 
@@ -118,13 +110,17 @@ impl Outcome {
     }
 
     #[must_use]
+    pub const fn is_auth_failed(&self) -> bool {
+        matches!(self, Self::Unauthorized | Self::InvalidGrant)
+    }
+
+    #[must_use]
     pub fn is_missing_scope(&self) -> bool {
         matches!(
             self,
             Self::Rejected {
                 status: 403,
                 reason: Some(r),
-                ..
             } if matches!(
                 r.as_str(),
                 "insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
@@ -133,30 +129,11 @@ impl Outcome {
     }
 
     #[must_use]
-    pub fn is_duplicate_filter(&self) -> bool {
-        matches!(
-            self,
-            Self::Rejected {
-                status: 400,
-                message,
-                ..
-            } if message.eq_ignore_ascii_case("Filter already exists")
-        )
-    }
-
-    #[must_use]
     pub const fn retry_after(&self) -> Option<Duration> {
-        match self {
-            Self::RateLimited { retry_after } => *retry_after,
-            Self::Offline
-            | Self::NoResponse
-            | Self::Unauthorized
-            | Self::InvalidGrant
-            | Self::ServerError { .. }
-            | Self::NotFound
-            | Self::Conflict
-            | Self::Rejected { .. }
-            | Self::InvalidRequest(_) => None,
+        if let Self::RateLimited { retry_after } = self {
+            *retry_after
+        } else {
+            None
         }
     }
 }
@@ -183,13 +160,19 @@ impl GmailError {
     }
 
     #[must_use]
+    pub const fn is_auth_failed(&self) -> bool {
+        self.outcome.is_auth_failed()
+    }
+
+    #[must_use]
     pub fn is_missing_scope(&self) -> bool {
         self.outcome.is_missing_scope()
     }
 
     #[must_use]
     pub fn is_duplicate_filter(&self) -> bool {
-        self.outcome.is_duplicate_filter()
+        matches!(self.outcome, Outcome::Rejected { status: 400, .. })
+            && self.detail.eq_ignore_ascii_case("Filter already exists")
     }
 
     #[must_use]
@@ -242,34 +225,31 @@ impl ReadResponse {
         } else {
             message
         };
+        let rate_limited = || {
+            GmailError::new(
+                Outcome::RateLimited {
+                    retry_after: self.retry_after,
+                },
+                msg.clone(),
+            )
+        };
         match self.status.as_u16() {
             401 => GmailError::new(Outcome::Unauthorized, msg),
             404 => GmailError::new(Outcome::NotFound, msg),
             409 => GmailError::new(Outcome::Conflict, msg),
-            429 => GmailError::new(
-                Outcome::RateLimited {
-                    retry_after: self.retry_after,
-                },
-                msg,
-            ),
+            429 => rate_limited(),
             403 if matches!(
                 reason.as_deref(),
                 Some("rateLimitExceeded" | "userRateLimitExceeded" | "backendError")
             ) =>
             {
-                GmailError::new(
-                    Outcome::RateLimited {
-                        retry_after: self.retry_after,
-                    },
-                    msg,
-                )
+                rate_limited()
             }
             code @ 500..=599 => GmailError::new(Outcome::ServerError { status: code }, msg),
             code => GmailError::new(
                 Outcome::Rejected {
                     status: code,
                     reason,
-                    message: msg.clone(),
                 },
                 msg,
             ),
@@ -296,10 +276,7 @@ struct GoogleErrorItem {
 }
 
 fn parse_google_error(body: &str) -> (Option<String>, String) {
-    let Ok(env) = serde_json::from_str::<GoogleErrorEnvelope>(body) else {
-        return (None, String::new());
-    };
-    let Some(err) = env.error else {
+    let Ok(Some(err)) = serde_json::from_str::<GoogleErrorEnvelope>(body).map(|e| e.error) else {
         return (None, String::new());
     };
     let reason = err.errors.into_iter().find_map(|i| i.reason);

@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use chrono::{DateTime, Days, Months, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, Days, Months, NaiveTime, TimeZone};
 
-use super::{Expr, Field, Query, RuleError, Term};
+use super::{Expr, Field, Flag, Query, RuleError, Term};
 use crate::domain::Millis;
-use crate::domain::snooze::resolve_local;
+use crate::domain::snooze::{parse_ymd, resolve_local};
 
 const GMAIL_ONLY_OPS: &[&str] = &[
     "filename",
@@ -375,11 +375,11 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
                     Cow::Owned(s) if trimmed.len() == s.len() => s,
                     Cow::Borrowed(_) | Cow::Owned(_) => trimmed.to_owned(),
                 };
-                Some(Expr::Term(Term::Text {
-                    field: Field::Any,
+                Some(Expr::Term(Term::text(
+                    Field::Any,
                     value,
-                    prefix: !self.rule_mode && tok.unclosed && is_last,
-                }))
+                    !self.rule_mode && tok.unclosed && is_last,
+                )))
             }
             TokenKind::Word(word) => self.parse_word(word, tok.start, is_last),
             TokenKind::LParen | TokenKind::RParen | TokenKind::Minus => None,
@@ -390,11 +390,20 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
         if let Some((op, val)) = word.split_once(':') {
             return self.parse_operator(op, val, start, is_last);
         }
-        Some(Expr::Term(Term::Text {
-            field: Field::Any,
-            value: word.to_owned(),
-            prefix: !self.rule_mode && is_last,
-        }))
+        Some(Expr::Term(Term::text(
+            Field::Any,
+            word.to_owned(),
+            !self.rule_mode && is_last,
+        )))
+    }
+
+    fn reject_rule(&mut self, start: usize, msg: impl FnOnce() -> String) -> bool {
+        if self.rule_mode {
+            self.push_error(start, msg);
+            true
+        } else {
+            false
+        }
     }
 
     fn parse_operator(
@@ -418,28 +427,17 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
             self.push_error(start, || format!("{op}: needs a value"));
             return None;
         }
+        let prefix = !self.rule_mode && !quoted && is_last;
         let op_lower = op.to_ascii_lowercase();
         match op_lower.as_str() {
-            "from" => Some(field_or_me(
-                Field::From,
-                val,
-                !self.rule_mode && !quoted && is_last,
-            )),
-            "to" => Some(field_or_me(
-                Field::To,
-                val,
-                !self.rule_mode && !quoted && is_last,
-            )),
-            "cc" => Some(field_or_me(
-                Field::Cc,
-                val,
-                !self.rule_mode && !quoted && is_last,
-            )),
-            "subject" => Some(Expr::Term(Term::Text {
-                field: Field::Subject,
-                value: val.into_owned(),
-                prefix: !self.rule_mode && !quoted && is_last,
-            })),
+            "from" => Some(field_or_me(Field::From, val, prefix)),
+            "to" => Some(field_or_me(Field::To, val, prefix)),
+            "cc" => Some(field_or_me(Field::Cc, val, prefix)),
+            "subject" => Some(Expr::Term(Term::text(
+                Field::Subject,
+                val.into_owned(),
+                prefix,
+            ))),
             "label" => Some(Expr::Term(Term::Label(val.into_owned()))),
             "is" => Some(self.parse_is(&val, start)),
             "in" => Some(self.parse_in(val, start)),
@@ -452,75 +450,70 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
                 self.push_error(start, || format!("{other}: isn't supported in split rules"));
                 Some(Expr::Unsupported)
             }
-            _ => Some(Expr::Term(Term::Text {
-                field: Field::Any,
-                value: format!("{op}:{val}"),
-                prefix: !self.rule_mode && !quoted && is_last,
-            })),
+            _ => Some(Expr::Term(Term::text(
+                Field::Any,
+                format!("{op}:{val}"),
+                prefix,
+            ))),
         }
     }
 
     fn parse_is(&mut self, val: &str, start: usize) -> Expr {
         if val.eq_ignore_ascii_case("list") {
-            return Expr::Term(Term::IsList);
+            return Expr::Term(Term::Flag(Flag::IsList));
         }
-        if self.rule_mode {
-            self.push_error(start, || format!("is:{val} isn't supported in split rules"));
+        if self.reject_rule(start, || format!("is:{val} isn't supported in split rules")) {
             return Expr::Unsupported;
         }
         match val.to_ascii_lowercase().as_str() {
-            "unread" => Expr::Term(Term::IsUnread),
-            "read" => Expr::Term(Term::IsRead),
-            "starred" => Expr::Term(Term::IsStarred),
-            "snoozed" => Expr::Term(Term::IsSnoozed),
+            "unread" => Expr::Term(Term::Flag(Flag::IsUnread)),
+            "read" => Expr::Term(Term::Flag(Flag::IsRead)),
+            "starred" => Expr::Term(Term::Flag(Flag::IsStarred)),
+            "snoozed" => Expr::Term(Term::Flag(Flag::IsSnoozed)),
             _ => Expr::Unsupported,
         }
     }
 
     fn parse_in(&mut self, val: Cow<'_, str>, start: usize) -> Expr {
-        if self.rule_mode {
-            self.push_error(start, || format!("in:{val} isn't supported in split rules"));
+        if self.reject_rule(start, || format!("in:{val} isn't supported in split rules")) {
             return Expr::Unsupported;
         }
         match val.to_ascii_lowercase().as_str() {
-            "inbox" => Expr::Term(Term::InInbox),
-            "sent" => Expr::Term(Term::InSent),
-            "trash" => Expr::Term(Term::InTrash),
-            "spam" => Expr::Term(Term::InSpam),
-            "draft" | "drafts" => Expr::Term(Term::InDrafts),
-            "anywhere" => Expr::Term(Term::InAnywhere),
-            "snoozed" => Expr::Term(Term::IsSnoozed),
+            "inbox" => Expr::Term(Term::Flag(Flag::InInbox)),
+            "sent" => Expr::Term(Term::Flag(Flag::InSent)),
+            "trash" => Expr::Term(Term::Flag(Flag::InTrash)),
+            "spam" => Expr::Term(Term::Flag(Flag::InSpam)),
+            "draft" | "drafts" => Expr::Term(Term::Flag(Flag::InDrafts)),
+            "anywhere" => Expr::Term(Term::Flag(Flag::InAnywhere)),
+            "snoozed" => Expr::Term(Term::Flag(Flag::IsSnoozed)),
             _ => Expr::Term(Term::Label(val.into_owned())),
         }
     }
 
     fn parse_has(&mut self, val: &str, start: usize) -> Expr {
-        if self.rule_mode {
-            self.push_error(start, || {
-                format!("has:{val} isn't supported in split rules")
-            });
+        if self.reject_rule(start, || {
+            format!("has:{val} isn't supported in split rules")
+        }) {
             return Expr::Unsupported;
         }
         if val.eq_ignore_ascii_case("attachment") {
-            Expr::Term(Term::HasAttachment)
+            Expr::Term(Term::Flag(Flag::HasAttachment))
         } else {
             Expr::Unsupported
         }
     }
 
     fn parse_category(&mut self, val: &str, start: usize) -> Expr {
-        if self.rule_mode {
-            self.push_error(start, || {
-                format!("category:{val} isn't supported in split rules")
-            });
+        if self.reject_rule(start, || {
+            format!("category:{val} isn't supported in split rules")
+        }) {
             return Expr::Unsupported;
         }
         Expr::Term(Term::Category(val.to_ascii_uppercase()))
     }
 
     fn parse_date_op(&mut self, op: &str, val: &str, start: usize) -> Expr {
-        if self.rule_mode {
-            self.push_error(start, || format!("{op}: isn't supported in split rules"));
+        if self.reject_rule(start, || format!("{op}: isn't supported in split rules")) {
             return Expr::Unsupported;
         }
         let Some(now) = self.now else {
@@ -547,11 +540,7 @@ fn field_or_me(field: Field, val: Cow<'_, str>, prefix: bool) -> Expr {
     if val.eq_ignore_ascii_case("me") {
         Expr::Term(Term::Me(field))
     } else {
-        Expr::Term(Term::Text {
-            field,
-            value: val.into_owned(),
-            prefix,
-        })
+        Expr::Term(Term::text(field, val.into_owned(), prefix))
     }
 }
 
@@ -569,16 +558,8 @@ fn unquote_value(raw: &str) -> (Cow<'_, str>, bool) {
 }
 
 fn parse_date<Tz: TimeZone>(val: &str, now: &DateTime<Tz>) -> Option<Millis> {
-    let mut parts = val.split(['/', '-']);
-    let year: i32 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let naive = date.and_time(NaiveTime::MIN);
-    let dt = resolve_local(&now.timezone(), naive)?;
+    let date = parse_ymd(val)?;
+    let dt = resolve_local(&now.timezone(), date.and_time(NaiveTime::MIN))?;
     Some(Millis(dt.timestamp_millis()))
 }
 

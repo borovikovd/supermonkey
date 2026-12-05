@@ -145,30 +145,32 @@ impl Thread {
     #[must_use]
     pub fn digest(&self) -> Option<ThreadDigest<'_>> {
         let latest = self.latest()?;
-        let live: Vec<&MessageFacts> = self.0.iter().filter(|m| m.is_live()).collect();
-        let has_live = !live.is_empty();
-        let non_drafts: Vec<&MessageFacts> = self.0.iter().filter(|m| !m.is_draft).collect();
-        let counted = if has_live { &live } else { &non_drafts };
-        let message_count = u32::try_from(counted.len()).unwrap_or(u32::MAX);
-        let unread = counted.iter().any(|m| m.has(SystemLabel::Unread));
-        let has_attachments = counted.iter().any(|m| m.has_attachments);
-        let labels = self.labels();
-        let subject = counted
-            .iter()
-            .find(|m| !m.subject.is_empty())
-            .map_or(latest.subject.as_str(), |m| m.subject.as_str());
+        let has_live = self.0.iter().any(MessageFacts::is_live);
+        let in_scope = |m: &&MessageFacts| if has_live { m.is_live() } else { !m.is_draft };
+        let mut count = 0u32;
+        let mut unread = false;
+        let mut has_attachments = false;
+        let mut subject: Option<&str> = None;
+        for m in self.0.iter().filter(in_scope) {
+            count = count.saturating_add(1);
+            unread |= m.has(SystemLabel::Unread);
+            has_attachments |= m.has_attachments;
+            if subject.is_none() && !m.subject.is_empty() {
+                subject = Some(m.subject.as_str());
+            }
+        }
         Some(ThreadDigest {
             latest,
-            subject,
+            subject: subject.unwrap_or(latest.subject.as_str()),
             snippet: &latest.snippet,
             sender: latest.sender_display(),
             sender_email: &latest.from.email,
             sort_time: latest.date,
-            message_count,
+            message_count: count,
             unread,
             has_attachments,
             has_live,
-            labels,
+            labels: self.labels(),
         })
     }
 

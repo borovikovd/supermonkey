@@ -407,7 +407,7 @@ fn apply_remote_draft_update(
         };
         (aim.kind, aim.target, on_latest)
     } else if remote.gmail_thread_id.is_some() {
-        let k = gmail_draft_kind(true, &remote.subject, remote.in_reply_to.as_deref());
+        let k = gmail_draft_kind(true, &remote.subject);
         (k, None, false)
     } else {
         (DraftKind::New, None, false)

@@ -40,26 +40,16 @@ pub struct SnoozePick {
 
 #[must_use]
 pub fn resolve_local<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> Option<DateTime<Tz>> {
-    match tz.from_local_datetime(&naive) {
+    let pick = |ndt: NaiveDateTime| match tz.from_local_datetime(&ndt) {
         LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Some(dt),
-        LocalResult::None => {
-            for mins in [30_i64, 60, 90, 120] {
-                let shifted = naive + ChronoDuration::minutes(mins);
-                match tz.from_local_datetime(&shifted) {
-                    LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => return Some(dt),
-                    LocalResult::None => {}
-                }
-            }
-            for mins in 1_i64..=1440 {
-                let shifted = naive + ChronoDuration::minutes(mins);
-                match tz.from_local_datetime(&shifted) {
-                    LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => return Some(dt),
-                    LocalResult::None => {}
-                }
-            }
-            None
-        }
-    }
+        LocalResult::None => None,
+    };
+    pick(naive).or_else(|| {
+        [30_i64, 60, 90, 120]
+            .into_iter()
+            .chain(1_i64..=1440)
+            .find_map(|mins| pick(naive + ChronoDuration::minutes(mins)))
+    })
 }
 
 #[must_use]
@@ -113,16 +103,7 @@ pub fn snooze_options<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozeOption<Tz>>
 
 #[must_use]
 pub fn format_datetime<Tz: TimeZone>(dt: &DateTime<Tz>) -> String {
-    let (pm, hour12) = dt.hour12();
-    let ampm = if pm { "PM" } else { "AM" };
-    format!(
-        "{} {} {}, {}:{:02} {ampm}",
-        weekday_short(dt.weekday()),
-        month_short(dt.month()),
-        dt.day(),
-        hour12,
-        dt.minute(),
-    )
+    dt.naive_local().format("%a %b %-d, %-I:%M %p").to_string()
 }
 
 #[must_use]
@@ -298,15 +279,20 @@ fn parse_day_word(tok: &str, today: NaiveDate, parsed: &mut Parsed) -> Option<us
     Some(1)
 }
 
-fn parse_iso_date(tok: &str, parsed: &mut Parsed) -> Option<usize> {
+pub(crate) fn parse_ymd(tok: &str) -> Option<NaiveDate> {
     let mut parts = tok.split(['-', '/']);
     let year: i32 = parts.next()?.parse().ok()?;
     let month: u32 = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || year < 1970 {
-        return None;
-    }
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    parts
+        .next()
+        .is_none()
+        .then(|| NaiveDate::from_ymd_opt(year, month, day))
+        .flatten()
+}
+
+fn parse_iso_date(tok: &str, parsed: &mut Parsed) -> Option<usize> {
+    let date = parse_ymd(tok).filter(|d| d.year() >= 1970)?;
     set_date(parsed, date, Roll::Never)?;
     Some(1)
 }
@@ -515,35 +501,6 @@ fn parse_ordinal_day(tok: &str) -> Option<u32> {
         .unwrap_or(tok);
     let day: u32 = digits.parse().ok()?;
     (1..=31).contains(&day).then_some(day)
-}
-
-const fn weekday_short(w: Weekday) -> &'static str {
-    match w {
-        Weekday::Mon => "Mon",
-        Weekday::Tue => "Tue",
-        Weekday::Wed => "Wed",
-        Weekday::Thu => "Thu",
-        Weekday::Fri => "Fri",
-        Weekday::Sat => "Sat",
-        Weekday::Sun => "Sun",
-    }
-}
-
-const fn month_short(m: u32) -> &'static str {
-    match m {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    }
 }
 
 #[cfg(test)]

@@ -239,17 +239,14 @@ pub struct DraftAim {
 }
 
 #[must_use]
-pub fn gmail_draft_kind(has_thread: bool, subject: &str, in_reply_to: Option<&str>) -> DraftKind {
+pub fn gmail_draft_kind(has_thread: bool, subject: &str) -> DraftKind {
     if !has_thread {
-        return DraftKind::New;
+        DraftKind::New
+    } else if is_forward_subject(subject) {
+        DraftKind::Forward
+    } else {
+        DraftKind::Reply
     }
-    if is_forward_subject(subject) && in_reply_to.is_none() {
-        return DraftKind::Forward;
-    }
-    if is_forward_subject(subject) {
-        return DraftKind::Forward;
-    }
-    DraftKind::Reply
 }
 
 #[must_use]
@@ -265,7 +262,7 @@ pub fn gmail_draft_aim(
             target: None,
         };
     };
-    let kind = gmail_draft_kind(true, subject, in_reply_to);
+    let kind = gmail_draft_kind(true, subject);
     let target = in_reply_to
         .and_then(|id| find_by_header(thread, id))
         .or_else(|| {

@@ -46,8 +46,8 @@ encoding_rs = "0.8"
 futures-core = { version = "0.3", optional = true }
 futures-util = { version = "0.3", optional = true }
 html-escape = "0.3"
-html5ever = "0.40"
 mail-builder = "2"
+mail-parser = { version = "1", features = ["full_encoding"] }
 parking_lot = "0.12"
 percent-encoding = "2"
 rand = "0.9"

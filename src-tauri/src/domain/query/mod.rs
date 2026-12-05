@@ -22,7 +22,6 @@ pub enum Field {
     To,
     Cc,
     Subject,
-    Label,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,15 +33,8 @@ pub enum Scope {
     Drafts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Term {
-    Text {
-        field: Field,
-        value: String,
-        prefix: bool,
-    },
-    Me(Field),
-    Label(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
     IsList,
     IsUnread,
     IsRead,
@@ -55,9 +47,34 @@ pub enum Term {
     InDrafts,
     InAnywhere,
     HasAttachment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Term {
+    Text {
+        field: Field,
+        value: String,
+        lower: String,
+        prefix: bool,
+    },
+    Me(Field),
+    Label(String),
+    Flag(Flag),
     Category(String),
     After(Millis),
     Before(Millis),
+}
+
+impl Term {
+    pub(super) fn text(field: Field, value: String, prefix: bool) -> Self {
+        let lower = value.to_lowercase();
+        Self::Text {
+            field,
+            value,
+            lower,
+            prefix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

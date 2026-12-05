@@ -73,17 +73,26 @@ impl TokenFile {
             .collect())
     }
 
+    async fn run_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        action: &'static str,
+        f: impl FnOnce(&Self) -> Result<T, TokenStoreError> + Send + 'static,
+    ) -> Result<T, TokenStoreError> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .map_err(|_join| TokenStoreError::Io {
+                action,
+                source: std::io::Error::other("blocking task panicked"),
+            })?
+    }
+
     pub async fn load_async(
         self: &Arc<Self>,
         email: String,
     ) -> Result<Option<RefreshToken>, TokenStoreError> {
-        let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || store.load(&email))
+        self.run_blocking("join token read for", move |s| s.load(&email))
             .await
-            .map_err(|_join| TokenStoreError::Io {
-                action: "join token read for",
-                source: std::io::Error::other("blocking task panicked"),
-            })?
     }
 
     pub async fn store_async(
@@ -91,23 +100,13 @@ impl TokenFile {
         email: String,
         token: RefreshToken,
     ) -> Result<(), TokenStoreError> {
-        let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || store.store(&email, token))
+        self.run_blocking("join token write for", move |s| s.store(&email, token))
             .await
-            .map_err(|_join| TokenStoreError::Io {
-                action: "join token write for",
-                source: std::io::Error::other("blocking task panicked"),
-            })?
     }
 
     pub async fn delete_async(self: &Arc<Self>, email: String) -> Result<bool, TokenStoreError> {
-        let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || store.delete(&email))
+        self.run_blocking("join token delete for", move |s| s.delete(&email))
             .await
-            .map_err(|_join| TokenStoreError::Io {
-                action: "join token delete for",
-                source: std::io::Error::other("blocking task panicked"),
-            })?
     }
 
     fn read_map(&self) -> Result<BTreeMap<String, String>, TokenStoreError> {

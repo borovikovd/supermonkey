@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +9,6 @@ use tokio::time::Instant;
 
 use super::wire::Format;
 
-const WINDOW_SECS: Duration = Duration::from_secs(60);
 const EPSILON: f64 = 1e-6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,12 +59,11 @@ impl QuotaConfig {
         let bg = refill.saturating_mul(5) / 6;
         let cap = if refill / 4 > 1000 { 1000 } else { refill / 4 };
         let cap = if cap < 200 { 200 } else { cap };
-        let reserve = cap / 2;
         Self {
             capacity: Units(cap),
             refill_per_minute: Units(refill),
             background_per_minute: Units(bg),
-            background_reserve: Units(reserve),
+            background_reserve: Units(cap / 2),
             max_in_flight: 8,
         }
     }
@@ -142,12 +140,12 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn new(config: QuotaConfig, now: Instant) -> Self {
-        let capacity = f64::from(config.capacity.0);
+    fn new(capacity: Units, per_minute: Units, now: Instant) -> Self {
+        let cap = f64::from(capacity.0);
         Self {
-            level: capacity,
-            capacity,
-            rate_per_sec: f64::from(config.refill_per_minute.0) / 60.0,
+            level: cap,
+            capacity: cap,
+            rate_per_sec: f64::from(per_minute.0) / 60.0,
             updated: now,
         }
     }
@@ -176,87 +174,22 @@ impl Bucket {
     }
 }
 
-struct Spend {
-    ticket: u64,
-    at: Instant,
-    cost: u32,
+enum Admit {
+    Now,
+    WhenSlotFrees,
+    At(Instant),
 }
 
-struct BackgroundWindow {
-    limit: u32,
-    entries: VecDeque<Spend>,
-    used: u32,
-}
-
-impl BackgroundWindow {
-    const fn new(limit: u32) -> Self {
-        Self {
-            limit,
-            entries: VecDeque::new(),
-            used: 0,
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(front) = self.entries.front() {
-            if now.saturating_duration_since(front.at) >= WINDOW_SECS {
-                self.used = self.used.saturating_sub(front.cost);
-                self.entries.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn wait_until(&mut self, cost: u32, now: Instant) -> Option<Instant> {
-        self.prune(now);
-        if self.used.saturating_add(cost) <= self.limit || self.entries.is_empty() {
-            return None;
-        }
-        let mut remaining = self.used;
-        for entry in &self.entries {
-            remaining = remaining.saturating_sub(entry.cost);
-            if remaining.saturating_add(cost) <= self.limit {
-                return Some(entry.at + WINDOW_SECS);
-            }
-        }
-        self.entries.back().map(|e| e.at + WINDOW_SECS)
-    }
-
-    fn record(&mut self, ticket: u64, cost: u32, now: Instant) {
-        self.entries.push_back(Spend {
-            ticket,
-            at: now,
-            cost,
-        });
-        self.used = self.used.saturating_add(cost);
-    }
-
-    fn cancel(&mut self, ticket: u64) {
-        if let Some(pos) = self.entries.iter().position(|e| e.ticket == ticket)
-            && let Some(removed) = self.entries.remove(pos)
-        {
-            self.used = self.used.saturating_sub(removed.cost);
-        }
-    }
-}
-
-struct Waiter {
-    cost: Units,
-    background: bool,
-    granted: bool,
-    wake_at: Option<Instant>,
-    notify: Arc<Notify>,
-}
-
-struct Budget {
+struct State {
     config: QuotaConfig,
     bucket: Bucket,
-    bg_window: BackgroundWindow,
+    bg_bucket: Bucket,
     in_flight: usize,
+    next_seq: u64,
+    queue: BTreeSet<(Priority, u64)>,
 }
 
-impl Budget {
+impl State {
     fn can_admit(&mut self, cost: Units, background: bool, now: Instant) -> Admit {
         if self.in_flight >= self.config.max_in_flight {
             return Admit::WhenSlotFrees;
@@ -273,70 +206,22 @@ impl Budget {
         if let Some(at) = self.bucket.time_until(needed, now) {
             return Admit::At(at);
         }
-        if background && let Some(at) = self.bg_window.wait_until(cost.0, now) {
-            return Admit::At(at);
+        if background {
+            self.bg_bucket.refill(now);
+            if let Some(at) = self
+                .bg_bucket
+                .time_until(cost_f.min(self.bg_bucket.capacity), now)
+            {
+                return Admit::At(at);
+            }
         }
         Admit::Now
     }
 }
 
-struct State {
-    budget: Budget,
-    next_seq: u64,
-    queue: BTreeMap<(Priority, u64), Waiter>,
-}
-
-enum Admit {
-    Now,
-    WhenSlotFrees,
-    At(Instant),
-}
-
-impl State {
-    fn pump(&mut self, now: Instant) {
-        let mut blocked = false;
-        for (&(_, seq), w) in &mut self.queue {
-            if w.granted {
-                continue;
-            }
-            if blocked {
-                w.wake_at = None;
-                continue;
-            }
-            let (cost, bg) = (w.cost, w.background);
-            match self.budget.can_admit(cost, bg, now) {
-                Admit::Now => {
-                    self.budget.in_flight += 1;
-                    self.budget.bucket.level -= f64::from(cost.0);
-                    if bg {
-                        self.budget.bg_window.record(seq, cost.0, now);
-                    }
-                    w.granted = true;
-                    w.wake_at = None;
-                    w.notify.notify_one();
-                }
-                Admit::WhenSlotFrees => {
-                    w.wake_at = None;
-                    blocked = true;
-                }
-                Admit::At(at) => {
-                    let changed = w.wake_at.is_none_or(|prev| {
-                        let diff = if prev > at { prev - at } else { at - prev };
-                        diff > Duration::from_millis(1)
-                    });
-                    w.wake_at = Some(at);
-                    if changed {
-                        w.notify.notify_one();
-                    }
-                    blocked = true;
-                }
-            }
-        }
-    }
-}
-
 pub struct AccountScheduler {
     state: Mutex<State>,
+    notify: Notify,
 }
 
 impl fmt::Debug for AccountScheduler {
@@ -351,62 +236,68 @@ impl AccountScheduler {
         let now = Instant::now();
         Self {
             state: Mutex::new(State {
-                budget: Budget {
-                    config,
-                    bucket: Bucket::new(config, now),
-                    bg_window: BackgroundWindow::new(config.background_per_minute.0),
-                    in_flight: 0,
-                },
+                config,
+                bucket: Bucket::new(config.capacity, config.refill_per_minute, now),
+                bg_bucket: Bucket::new(
+                    config.background_per_minute,
+                    config.background_per_minute,
+                    now,
+                ),
+                in_flight: 0,
                 next_seq: 0,
-                queue: BTreeMap::new(),
+                queue: BTreeSet::new(),
             }),
+            notify: Notify::new(),
         }
     }
 
     pub async fn acquire(self: &Arc<Self>, priority: Priority, cost: Units) -> Permit {
-        let notify = Arc::new(Notify::new());
         let key = {
             let mut st = self.state.lock();
             st.next_seq = st.next_seq.saturating_add(1);
             let key = (priority, st.next_seq);
-            st.queue.insert(
-                key,
-                Waiter {
-                    cost,
-                    background: priority.is_background(),
-                    granted: false,
-                    wake_at: None,
-                    notify: Arc::clone(&notify),
-                },
-            );
-            st.pump(Instant::now());
+            st.queue.insert(key);
             key
         };
-
-        let mut in_line = InLine {
+        let mut guard = QueueGuard {
             scheduler: Some(Arc::clone(self)),
             key,
-            cost,
-            background: priority.is_background(),
         };
-
+        let bg = priority.is_background();
         loop {
-            let wake_at = {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let wait = {
                 let mut st = self.state.lock();
-                st.pump(Instant::now());
-                if st.queue.get(&key).is_some_and(|w| w.granted) {
-                    st.queue.remove(&key);
-                    let scheduler = in_line.scheduler.take().unwrap_or_else(|| Arc::clone(self));
-                    return Permit { scheduler };
+                if st.queue.first() == Some(&key) {
+                    match st.can_admit(cost, bg, Instant::now()) {
+                        Admit::Now => {
+                            st.in_flight += 1;
+                            st.bucket.level -= f64::from(cost.0);
+                            if bg {
+                                st.bg_bucket.level -= f64::from(cost.0);
+                            }
+                            st.queue.remove(&key);
+                            let scheduler =
+                                guard.scheduler.take().unwrap_or_else(|| Arc::clone(self));
+                            drop(st);
+                            self.notify.notify_waiters();
+                            return Permit { scheduler };
+                        }
+                        Admit::At(deadline) => Some(deadline),
+                        Admit::WhenSlotFrees => None,
+                    }
+                } else {
+                    None
                 }
-                st.queue.get(&key).and_then(|w| w.wake_at)
             };
 
-            let notified = notify.notified();
-            match wake_at {
+            match wait {
                 Some(deadline) => {
                     tokio::select! {
-                        () = notified => {}
+                        () = &mut notified => {}
                         () = tokio::time::sleep_until(deadline) => {}
                     }
                 }
@@ -417,46 +308,28 @@ impl AccountScheduler {
 
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.state.lock().budget.in_flight
-    }
-
-    #[must_use]
-    pub fn queued(&self) -> usize {
-        self.state.lock().queue.len()
+        self.state.lock().in_flight
     }
 
     #[must_use]
     pub fn bucket_level(&self) -> f64 {
         let mut st = self.state.lock();
-        st.budget.bucket.refill(Instant::now());
-        st.budget.bucket.level
+        st.bucket.refill(Instant::now());
+        st.bucket.level
     }
 }
 
-struct InLine {
+struct QueueGuard {
     scheduler: Option<Arc<AccountScheduler>>,
     key: (Priority, u64),
-    cost: Units,
-    background: bool,
 }
 
-impl Drop for InLine {
+impl Drop for QueueGuard {
     fn drop(&mut self) {
-        let Some(scheduler) = self.scheduler.take() else {
-            return;
-        };
-        let mut st = scheduler.state.lock();
-        if let Some(waiter) = st.queue.remove(&self.key)
-            && waiter.granted
-        {
-            st.budget.in_flight = st.budget.in_flight.saturating_sub(1);
-            st.budget.bucket.level =
-                (st.budget.bucket.level + f64::from(self.cost.0)).min(st.budget.bucket.capacity);
-            if self.background {
-                st.budget.bg_window.cancel(self.key.1);
-            }
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.state.lock().queue.remove(&self.key);
+            scheduler.notify.notify_waiters();
         }
-        st.pump(Instant::now());
     }
 }
 
@@ -472,8 +345,10 @@ impl fmt::Debug for Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut st = self.scheduler.state.lock();
-        st.budget.in_flight = st.budget.in_flight.saturating_sub(1);
-        st.pump(Instant::now());
+        {
+            let mut st = self.scheduler.state.lock();
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+        self.scheduler.notify.notify_waiters();
     }
 }
