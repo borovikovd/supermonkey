@@ -45,8 +45,12 @@ export function listShowsTrash(): boolean {
   return sub?.type === "list" && sub.looksInTrash;
 }
 
+export function currentRows() {
+  return currentListView()?.rows ?? useMirror.getState().rows;
+}
+
 export function rowOf(key: string) {
-  return (currentListView()?.rows ?? useMirror.getState().rows)[key];
+  return currentRows()[key];
 }
 
 export function conversationData(

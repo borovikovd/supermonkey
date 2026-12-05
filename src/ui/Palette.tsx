@@ -2,12 +2,21 @@ import { Command } from "cmdk";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
-import { stillShown, withFixedTargets } from "../acting";
-import { allLabeled, applyLabel, block, snooze, spam, targets, unsubscribe } from "../commands";
-import { formatAddr } from "../compose/RecipientField";
-import { mountedComposer } from "../compose/session";
 import {
-  act,
+  allLabeled,
+  applyLabel,
+  block,
+  createAndApplyLabel,
+  pinSplit,
+  snooze,
+  spam,
+  stillShown,
+  targets,
+  unsubscribe,
+} from "../commands";
+import { formatAddr } from "../compose/RecipientField";
+import { setDraftFrom } from "../compose/session";
+import {
   blockedSenders,
   errorText,
   signInAgain,
@@ -29,7 +38,7 @@ import { closePalette, goTo, switchAccount } from "../navigation";
 import { useChrome, type PaletteMode } from "../store/chrome";
 import { rowOf } from "../store/current";
 import { useAppState, useCurrent, useSummary } from "../store/hooks";
-import { reportSignIn } from "./signIn";
+import { reportSignIn } from "./AuthScreens";
 
 type Item = { id: string; label: string; keys?: string[]; run: () => void };
 
@@ -105,7 +114,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
   }, [mode.kind, account]);
 
   const userLabels = (summary?.labels ?? []).filter((l) => !l.system);
-  const bound = (run: () => void) => () => withFixedTargets(opened.threads, opened.highlight, run);
+  const target = { threads: opened.threads, highlight: opened.highlight };
   switch (mode.kind) {
     case "commands": {
       const composing = opened.ctx.composer !== null;
@@ -114,7 +123,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
           id: cmd.id,
           label: labelOf(cmd, opened.ctx),
           keys: keyChips(cmd),
-          run: bound(() => runFromPalette(cmd)),
+          run: () => runFromPalette(cmd, target),
         })),
         placeholder: composing ? "Draft actions" : "Type a command",
       };
@@ -125,7 +134,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
         return {
           id: l.id,
           label: `${all ? "✓ " : ""}${l.name}`,
-          run: bound(() => applyLabel(l.id)),
+          run: () => applyLabel(l.id, opened.threads),
         };
       });
       const q = query.trim();
@@ -137,28 +146,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
         items.push({
           id: "create",
           label: `Create label "${q}"`,
-          run: () => {
-            const id = `local-${crypto.randomUUID()}`;
-            const threads = stillShown(opened.threads);
-            act({
-              type: "createLabel",
-              account,
-              id,
-              name: q,
-              apply:
-                threads.length === 0
-                  ? null
-                  : {
-                      account,
-                      kind: "label",
-                      threads,
-                      add: [id],
-                      remove: [],
-                      snooze: null,
-                      undoable: true,
-                    },
-            });
-          },
+          run: () => createAndApplyLabel(account, q, opened.threads),
         });
       }
       return { items, placeholder: "Label as…" };
@@ -177,25 +165,25 @@ function useCommands(mode: PaletteMode, query: string): Commands {
         items: (snoozes?.options ?? []).map((o) => ({
           id: `${o.at}`,
           label: o.label,
-          run: bound(() => snooze(o.at)),
+          run: () => snooze(o.at, opened.threads),
         })),
         placeholder: "Snooze until… (try “fri 9am”)",
         stale: snoozes?.query !== query,
-        snoozeAt: (at) => bound(() => snooze(at))(),
+        snoozeAt: (at) => snooze(at, opened.threads),
       };
     case "unsubscribe":
       return {
         items: [
-          { id: "keep", label: "Unsubscribe", run: bound(() => void unsubscribe("keep")) },
+          { id: "keep", label: "Unsubscribe", run: () => void unsubscribe("keep", opened.threads) },
           {
             id: "done",
             label: "Unsubscribe, and mark done all",
-            run: bound(() => void unsubscribe("done")),
+            run: () => void unsubscribe("done", opened.threads),
           },
           {
             id: "trash",
             label: "Unsubscribe, and trash all",
-            run: bound(() => void unsubscribe("trash")),
+            run: () => void unsubscribe("trash", opened.threads),
           },
         ],
         placeholder: "Unsubscribe from this sender",
@@ -210,7 +198,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
       const then = asSpam ? "Mark spam, and block" : "Block";
       return {
         items: [
-          ...(asSpam ? [{ id: "spam", label: "Mark spam", run: bound(spam) }] : []),
+          ...(asSpam ? [{ id: "spam", label: "Mark spam", run: () => spam(opened.threads) }] : []),
           {
             id: "address",
             label: email ? `${then} ${email}` : `${then} the sender`,
@@ -290,7 +278,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
           items.push({
             id: `${c.kind}:${c.value}:${s.id}`,
             label: mode.preset ? c.label : `${c.label} → ${s.name}`,
-            run: () => act({ type: "pin", account, kind: c.kind, value: c.value, split: s.id }),
+            run: () => pinSplit(account, c.kind, c.value, s.id),
           });
         }
       }
@@ -310,7 +298,7 @@ function useCommands(mode: PaletteMode, query: string): Commands {
         items: sendAs.map((s) => ({
           id: s.email,
           label: formatAddr(s),
-          run: () => mountedComposer()?.setFrom({ name: s.name || null, email: s.email }),
+          run: () => setDraftFrom({ name: s.name || null, email: s.email }),
         })),
         placeholder: "Send from",
       };

@@ -1,8 +1,11 @@
+import { useSyncExternalStore } from "react";
+
 import {
   markDone,
   removeViewLabel,
   returnToInbox,
   spam,
+  targetsOf,
   toggleRead,
   toggleStar,
   trash,
@@ -16,12 +19,11 @@ import {
   discardOnScreen,
   mountedComposer,
   sendOnScreen,
+  subscribeCompose,
   useComposeState,
   type ComposeState,
 } from "../compose/session";
-import { targetsOf } from "../acting";
-import { notSent } from "../compose/sends";
-import { resumeDraftById, startCompose, startReply } from "../compose/start";
+import { notSent, resumeDraftById, startCompose, startReply } from "../compose/start";
 import { addAccount, act, subIdFor } from "../ipc/bridge";
 import type { View } from "../ipc/types";
 import {
@@ -48,7 +50,8 @@ import {
   viewList,
   type MirrorState,
 } from "../store/mirror-core";
-import { reportSignIn, signInAgainOnScreen } from "../ui/signIn";
+import { STATIC_VIEWS, type StaticViewCommand } from "../store/views";
+import { reportSignIn, signInAgainOnScreen } from "../ui/AuthScreens";
 import { bindingChips, bindingText, chordMatches, parseBinding, type Binding } from "./keymap";
 import { clearLink, cycleLink, openLink } from "./links";
 import {
@@ -173,6 +176,8 @@ type Scope = "global" | "sheet" | "compose" | "search" | "mail";
 
 const GROUPS = ["Navigate", "Act", "Write", "Go to"] as const;
 
+export type PaletteTarget = { threads: number[]; highlight: string | null };
+
 type Def = {
   label: string;
   dynamicLabel?: (c: Ctx) => string;
@@ -180,14 +185,45 @@ type Def = {
   keys?: string | readonly string[];
   scope?: Scope;
   group?: (typeof GROUPS)[number];
-  palette?: true | (() => void);
+  palette?: true | ((target: PaletteTarget) => void);
   hint?: string;
   when: (c: Ctx) => boolean;
-  run: (c: Ctx, e?: KeyboardEvent) => void;
+  run: (c: Ctx, e?: KeyboardEvent, target?: PaletteTarget) => void;
   meter?: string | ((c: Ctx) => string);
 };
 
-const view = (kind: Exclude<View["kind"], "label">) => () => goTo({ kind });
+const STATIC_VIEW_COMMANDS: readonly Command[] = STATIC_VIEWS.map((v) =>
+  toCommand(v.command, {
+    label: `Go to ${v.title}`,
+    ...("button" in v ? { button: v.button } : {}),
+    ...("key" in v ? { keys: v.key, group: "Go to" as const } : {}),
+    palette: true,
+    when: accountScreen,
+    run: () => goTo({ kind: v.kind }),
+    meter: "view",
+  }),
+);
+
+const COMPOSE_FOCUS = [
+  ["focus-to", "To", "Meta+Shift+O", "to"],
+  ["focus-cc", "Cc", "Meta+Shift+C", "cc"],
+  ["focus-bcc", "Bcc", "Meta+Shift+B", "bcc"],
+  ["focus-subject", "Subject", "Meta+Shift+S", "subject"],
+  ["focus-body", "Message", "Meta+Shift+M", "body"],
+] as const;
+
+type ComposeFocusCommand = (typeof COMPOSE_FOCUS)[number][0];
+
+const COMPOSE_FOCUS_COMMANDS: readonly Command[] = COMPOSE_FOCUS.map(([id, label, keys, field]) =>
+  toCommand(id, {
+    label,
+    keys,
+    scope: "compose",
+    group: "Write",
+    when: composing,
+    run: () => mountedComposer()?.focus(field),
+  }),
+);
 
 function escape(c: Ctx) {
   if (c.link) clearLink();
@@ -223,7 +259,7 @@ const DEFS = {
     palette: true,
     hint: "to Mark Done",
     when: (c) => acts(c) && !isView(c, "done"),
-    run: markDone,
+    run: (_c, _e, t) => markDone(t?.threads),
     meter: "e",
   },
   inbox: {
@@ -232,7 +268,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: (c) => acts(c) && !isView(c, "inbox"),
-    run: returnToInbox,
+    run: (_c, _e, t) => returnToInbox(t?.threads),
     meter: "e",
   },
   snooze: {
@@ -242,7 +278,7 @@ const DEFS = {
     palette: true,
     hint: "to snooze",
     when: acts,
-    run: () => openPalette({ kind: "snooze" }),
+    run: (_c, _e, t) => openPalette({ kind: "snooze" }, t?.threads),
   },
   trash: {
     label: "Trash",
@@ -250,23 +286,23 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: (c) => acts(c) && !isView(c, "trash"),
-    run: trash,
+    run: (_c, _e, t) => trash(t?.threads),
     meter: "#",
   },
   spam: {
     label: "Mark as spam",
     keys: "!",
     group: "Act",
-    palette: () => openPalette({ kind: "spam" }),
+    palette: (t) => openPalette({ kind: "spam" }, t.threads),
     when: (c) => acts(c) && !isView(c, "spam"),
-    run: () => spam(),
+    run: (_c, _e, t) => spam(t?.threads),
     meter: "!",
   },
   block: {
     label: "Block",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "block" }),
+    run: (_c, _e, t) => openPalette({ kind: "block" }, t?.threads),
   },
   blocked: {
     label: "Blocked senders",
@@ -280,7 +316,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: acts,
-    run: toggleStar,
+    run: (_c, _e, t) => toggleStar(t?.threads),
     meter: "s",
   },
   unsubscribe: {
@@ -289,7 +325,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "unsubscribe" }),
+    run: (_c, _e, t) => openPalette({ kind: "unsubscribe" }, t?.threads),
   },
   read: {
     label: "Mark read or unread",
@@ -297,7 +333,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: acts,
-    run: toggleRead,
+    run: (_c, _e, t) => toggleRead(t?.threads),
     meter: "u",
   },
   "select-all": {
@@ -324,7 +360,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "labels" }),
+    run: (_c, _e, t) => openPalette({ kind: "labels" }, t?.threads),
   },
   unlabel: {
     label: "Remove current label",
@@ -332,7 +368,7 @@ const DEFS = {
     group: "Act",
     palette: true,
     when: (c) => acts(c) && c.view !== null && c.view.kind !== "sent" && viewLabel(c.view) !== null,
-    run: removeViewLabel,
+    run: (_c, _e, t) => removeViewLabel(t?.threads),
     meter: "e",
   },
   undo: {
@@ -352,7 +388,7 @@ const DEFS = {
     palette: true,
     hint: "to Reply",
     when: (c) => replies(c) || (onList(c) && c.highlight && !isView(c, "drafts")),
-    run: () => startReply("reply"),
+    run: (_c, _e, t) => startReply("reply", t?.highlight),
     meter: (c) => (c.screen === "conversation" ? "replyInline" : "replyFromList"),
   },
   replyall: {
@@ -362,7 +398,7 @@ const DEFS = {
     palette: true,
     hint: "to Reply all",
     when: (c) => replies(c) && !c.link,
-    run: () => startReply("replyAll"),
+    run: (_c, _e, t) => startReply("replyAll", t?.highlight),
     meter: "replyInline",
   },
   forward: {
@@ -371,7 +407,7 @@ const DEFS = {
     group: "Write",
     palette: true,
     when: (c) => replies(c) || (onList(c) && c.highlight && !isView(c, "drafts")),
-    run: () => startReply("forward"),
+    run: (_c, _e, t) => startReply("forward", t?.highlight),
     meter: (c) => (c.screen === "conversation" ? "replyInline" : "replyFromList"),
   },
   compose: {
@@ -393,14 +429,6 @@ const DEFS = {
     meter: "search",
   },
 
-  "g-inbox": {
-    label: "Go to Inbox",
-    button: "Inbox",
-    palette: true,
-    when: accountScreen,
-    run: view("inbox"),
-    meter: "view",
-  },
   "g-imp": {
     label: "Go to Important",
     keys: "g i",
@@ -419,83 +447,6 @@ const DEFS = {
     run: () => goToSplit("other"),
     meter: "view",
   },
-  "g-done": {
-    label: "Go to Done",
-    button: "Done",
-    keys: "g e",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("done"),
-    meter: "view",
-  },
-  "g-all": {
-    label: "Go to All Mail",
-    keys: "g a",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("allMail"),
-    meter: "view",
-  },
-  "g-snoozed": {
-    label: "Go to Snoozed",
-    button: "Snoozed",
-    keys: "g h",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("snoozed"),
-    meter: "view",
-  },
-  "g-starred": {
-    label: "Go to Starred",
-    button: "Starred",
-    keys: "g s",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("starred"),
-    meter: "view",
-  },
-  "g-sent": {
-    label: "Go to Sent",
-    button: "Sent",
-    keys: "g t",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("sent"),
-    meter: "view",
-  },
-  "g-drafts": {
-    label: "Go to Drafts",
-    button: "Drafts",
-    keys: "g d",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("drafts"),
-    meter: "view",
-  },
-  "g-trash": {
-    label: "Go to Trash",
-    keys: "g #",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("trash"),
-    meter: "view",
-  },
-  "g-spam": {
-    label: "Go to Spam",
-    keys: "g !",
-    group: "Go to",
-    palette: true,
-    when: accountScreen,
-    run: view("spam"),
-    meter: "view",
-  },
   "g-label": {
     label: "Go to label",
     keys: "g l",
@@ -509,19 +460,19 @@ const DEFS = {
     label: "Add to split",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "addToSplit" }),
+    run: (_c, _e, t) => openPalette({ kind: "addToSplit" }, t?.threads),
   },
   "split-imp": {
     label: "Move to Important",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "addToSplit", preset: "important" }),
+    run: (_c, _e, t) => openPalette({ kind: "addToSplit", preset: "important" }, t?.threads),
   },
   "split-other": {
     label: "Move to Other",
     palette: true,
     when: acts,
-    run: () => openPalette({ kind: "addToSplit", preset: "other" }),
+    run: (_c, _e, t) => openPalette({ kind: "addToSplit", preset: "other" }, t?.threads),
   },
   "split-settings": {
     label: "Split Inbox settings",
@@ -777,30 +728,6 @@ const DEFS = {
     when: composing,
     run: discardOnScreen,
   },
-  "focus-to": {
-    label: "To",
-    keys: "Meta+Shift+O",
-    scope: "compose",
-    group: "Write",
-    when: composing,
-    run: () => mountedComposer()?.focus("to"),
-  },
-  "focus-cc": {
-    label: "Cc",
-    keys: "Meta+Shift+C",
-    scope: "compose",
-    group: "Write",
-    when: composing,
-    run: () => mountedComposer()?.focus("cc"),
-  },
-  "focus-bcc": {
-    label: "Bcc",
-    keys: "Meta+Shift+B",
-    scope: "compose",
-    group: "Write",
-    when: composing,
-    run: () => mountedComposer()?.focus("bcc"),
-  },
   from: {
     label: "From",
     keys: "Meta+Shift+F",
@@ -808,22 +735,6 @@ const DEFS = {
     group: "Write",
     when: composing,
     run: () => openPalette({ kind: "from" }),
-  },
-  "focus-subject": {
-    label: "Subject",
-    keys: "Meta+Shift+S",
-    scope: "compose",
-    group: "Write",
-    when: composing,
-    run: () => mountedComposer()?.focus("subject"),
-  },
-  "focus-body": {
-    label: "Message",
-    keys: "Meta+Shift+M",
-    scope: "compose",
-    group: "Write",
-    when: composing,
-    run: () => mountedComposer()?.focus("body"),
   },
   "compose-k": {
     label: "Insert a link, or draft actions",
@@ -862,7 +773,7 @@ const DEFS = {
   },
 } satisfies Record<string, Def>;
 
-export type CommandId = keyof typeof DEFS;
+export type CommandId = keyof typeof DEFS | StaticViewCommand | ComposeFocusCommand;
 
 export type Command = Def & { id: string; scope: Scope; bindings: Binding[] };
 
@@ -881,9 +792,11 @@ function toCommand(id: string, def: Def): Command {
   return { ...def, id, scope: def.scope ?? "mail", bindings: keys.map(parseBinding) };
 }
 
-const COMMANDS: readonly Command[] = Object.entries(DEFS).map(([id, def]: [string, Def]) =>
-  toCommand(id, def),
-);
+const COMMANDS: readonly Command[] = [
+  ...Object.entries(DEFS).map(([id, def]: [string, Def]) => toCommand(id, def)),
+  ...STATIC_VIEW_COMMANDS,
+  ...COMPOSE_FOCUS_COMMANDS,
+];
 
 const BY_ID = new Map(COMMANDS.map((c) => [c.id, c]));
 
@@ -920,9 +833,9 @@ export function paletteCommands(c: Ctx): Command[] {
   );
 }
 
-export function runFromPalette(cmd: Command) {
-  if (typeof cmd.palette === "function") cmd.palette();
-  else cmd.run(context());
+export function runFromPalette(cmd: Command, target: PaletteTarget) {
+  if (typeof cmd.palette === "function") cmd.palette(target);
+  else cmd.run(context(), undefined, target);
 }
 
 export function hints(c: Ctx): Command[] {
@@ -948,10 +861,21 @@ export function sheet(): { group: (typeof GROUPS)[number]; commands: Command[] }
   }));
 }
 
+function subscribeCtx(onStoreChange: () => void) {
+  const unsubChrome = useChrome.subscribe(onStoreChange);
+  const unsubMirror = useMirror.subscribe(onStoreChange);
+  const unsubCompose = subscribeCompose(onStoreChange);
+  return () => {
+    unsubChrome();
+    unsubMirror();
+    unsubCompose();
+  };
+}
+
 export function useCommand(id: CommandId) {
-  const c = useCtx();
   const cmd = command(id);
-  return { title: titleOf(cmd), enabled: cmd.when(c), run: () => cmd.run(context()) };
+  const enabled = useSyncExternalStore(subscribeCtx, () => cmd.when(context()));
+  return { title: titleOf(cmd), enabled, run: () => cmd.run(context()) };
 }
 
 type Chord = Binding[number];

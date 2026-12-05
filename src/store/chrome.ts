@@ -94,6 +94,9 @@ const conversationReset = {
   link: null,
 };
 
+export const dom = { searchInput: null as HTMLInputElement | null };
+export const listScroll = { headerToTop: false };
+
 export const useChrome = create<ChromeState & ChromeActions>((set, get) => {
   const patchCurrent = (patch: Partial<AccountChrome>, more: Partial<ChromeState> = {}) =>
     set((s) => {
@@ -206,28 +209,3 @@ export const useChrome = create<ChromeState & ChromeActions>((set, get) => {
     setLink: (link) => set({ link }),
   };
 });
-
-export const viewTitle = (view: View, labelName?: string): string => {
-  switch (view.kind) {
-    case "inbox":
-      return "Inbox";
-    case "done":
-      return "Done";
-    case "allMail":
-      return "All Mail";
-    case "snoozed":
-      return "Snoozed";
-    case "starred":
-      return "Starred";
-    case "sent":
-      return "Sent";
-    case "drafts":
-      return "Drafts";
-    case "trash":
-      return "Trash";
-    case "spam":
-      return "Spam";
-    case "label":
-      return labelName ?? view.label;
-  }
-};

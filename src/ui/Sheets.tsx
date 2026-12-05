@@ -6,7 +6,7 @@ import { keyText, sheet as shortcutSheet } from "../keyboard/table";
 import type { AccountInfo, SplitInfo } from "../ipc/types";
 import { closeSheet, openSplitSettings } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { reportSignIn } from "./signIn";
+import { reportSignIn } from "./AuthScreens";
 import { useAppState, useCurrent, useSummary } from "../store/hooks";
 
 function Sheet({

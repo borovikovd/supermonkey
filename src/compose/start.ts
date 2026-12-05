@@ -1,19 +1,20 @@
 import { toast } from "sonner";
 
-import { fixedHighlight, fixedTargets, stillShown } from "../acting";
-import { openConversation, switchAccount } from "../navigation";
 import { act } from "../ipc/bridge";
-import type { ConversationData, DraftKind } from "../ipc/types";
+import type { ConversationData, DraftKind, Notice, OutboxRow } from "../ipc/types";
+import { openConversation, switchAccount } from "../navigation";
 import { useChrome } from "../store/chrome";
-import { conversationData, openConversationData } from "../store/current";
+import { conversationData, openConversationData, visibleIds } from "../store/current";
 import { useMirror } from "../store/mirror";
-import { appState } from "../store/mirror-core";
+import { accountSummary, appState } from "../store/mirror-core";
 import {
   closeComposerOnScreen,
   composerOnScreen,
+  inOverlay,
   mountedComposer,
   openInline,
   openScreen,
+  typingInComposer,
 } from "./session";
 
 type ReplyMode = "reply" | "replyAll" | "forward";
@@ -122,7 +123,7 @@ function whenLoaded(thread: number, trashMode: boolean, run: (data: Conversation
   stopWaiting = stop;
 }
 
-export function startReply(mode: ReplyMode) {
+export function startReply(mode: ReplyMode, boundHighlight?: string | null) {
   const c = useChrome.getState();
   const { account } = c;
   const cur = c.current();
@@ -131,9 +132,11 @@ export function startReply(mode: ReplyMode) {
   let fromList = false;
   if (cur.screen.kind === "list") {
     const row =
-      fixedTargets() === null
+      boundHighlight === undefined
         ? cur.highlight
-        : (stillShown([Number(fixedHighlight())]).map(String)[0] ?? null);
+        : boundHighlight !== null && visibleIds().includes(boundHighlight)
+          ? boundHighlight
+          : null;
     if (row === null) return;
     const thread = Number(row);
     if (Number.isNaN(thread)) return;
@@ -199,4 +202,38 @@ export function reopenDraft(account: number, draft: string, thread: number | nul
   c.closePalette();
   c.closeSheet();
   resumeDraft(draft, thread, null);
+}
+
+export function undoSend(row: OutboxRow) {
+  if (row.undoEntry === null) return;
+  act({ type: "undo", account: row.account, entry: row.undoEntry }, ({ refusal, before }) => {
+    if (refusal) {
+      toast.error(refusal.message);
+      return;
+    }
+    const was = accountSummary(before, row.account)?.outbox.find((r) => r.id === row.id);
+    if (was?.state === "waiting" && !was.undoRequested) {
+      reopenDraft(row.account, row.draft, row.thread);
+    }
+  });
+}
+
+export const isSendNotice = (n: Notice) => n.kind === "sendFailed" || n.kind === "sendUndone";
+
+export function notSent(
+  account: number,
+  draft: string,
+  thread: number | null,
+  failed: string | null,
+) {
+  if (failed !== null) toast.error(failed);
+  if (!typingInComposer() && !inOverlay()) {
+    reopenDraft(account, draft, thread);
+    return;
+  }
+  toast(failed !== null ? "Your message was not sent" : "Send undone", {
+    duration: Infinity,
+    closeButton: true,
+    action: { label: "Open draft", onClick: () => reopenDraft(account, draft, thread) },
+  });
 }

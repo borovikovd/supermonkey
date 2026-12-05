@@ -1,11 +1,12 @@
 import { ArrowLeft, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 
 import { composerKind, useComposeState } from "../compose/session";
-import { dom } from "../keyboard/refs";
-import { useCommand, type CommandId } from "../keyboard/table";
+import type { CommandId } from "../keyboard/table";
 import { editSearch, highlight as moveHighlightTo, visibleSplits } from "../navigation";
-import { useChrome, viewTitle } from "../store/chrome";
+import { dom, useChrome } from "../store/chrome";
 import { useAppState, useCurrent, useSummary } from "../store/hooks";
+import { viewTitle } from "../store/views";
+import { CommandButton } from "./CommandButton";
 import { useCurrentList, useSplitCounts } from "./current-list";
 import { countLabel } from "./format";
 
@@ -140,15 +141,12 @@ function IconButton({
   round?: boolean;
   children: React.ReactNode;
 }) {
-  const { title, enabled, run } = useCommand(command);
   return (
-    <button
-      title={title}
-      disabled={!enabled}
-      onClick={run}
+    <CommandButton
+      command={command}
       className={`flex h-7 w-7 items-center justify-center text-text-2 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent ${round ? "rounded-full" : "rounded-md"}`}
     >
       {children}
-    </button>
+    </CommandButton>
   );
 }

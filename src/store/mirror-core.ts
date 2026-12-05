@@ -10,8 +10,10 @@ import type {
   ListRow,
   ModifyAction,
   SubKey,
-  View,
 } from "../ipc/types";
+import { viewLabel } from "./views";
+
+export { viewLabel };
 
 type KeyOf<T extends SubKey["type"]> = Extract<SubKey, { type: T }>;
 
@@ -184,39 +186,40 @@ export function applyChannel(
         break;
     }
   }
-  if (lists) dropUnheldRows(rows, subs, s.removals, left, keep);
+  const pending = s.pending.some((p) => p.n <= msg.ack)
+    ? s.pending.filter((p) => p.n > msg.ack)
+    : s.pending;
+  const liveUndo = new Set<number>(pending.map((p) => p.n));
+  for (const sub of Object.values(subs)) {
+    if (sub.type === "account" && sub.summary) {
+      for (const u of sub.summary.undo) liveUndo.add(u.id);
+    }
+  }
+  const removalKeys = Object.keys(s.removals);
+  const removals = removalKeys.some((k) => !liveUndo.has(Number(k)))
+    ? Object.fromEntries(Object.entries(s.removals).filter(([k]) => liveUndo.has(Number(k))))
+    : s.removals;
+  if (lists || removals !== s.removals) {
+    const stale =
+      removals !== s.removals
+        ? [
+            ...left,
+            ...Object.values(s.removals)
+              .flat()
+              .map((r) => r.key),
+          ]
+        : left;
+    dropUnheldRows(rows, subs, removals, stale, keep);
+  }
   return {
     ...s,
     subs,
     rows,
-    pending: s.pending.some((p) => p.n <= msg.ack)
-      ? s.pending.filter((p) => p.n > msg.ack)
-      : s.pending,
+    pending,
+    removals,
     ack: Math.max(s.ack, msg.ack),
   };
 }
-
-export const viewLabel = (view: View): string | null => {
-  switch (view.kind) {
-    case "inbox":
-      return "INBOX";
-    case "starred":
-      return "STARRED";
-    case "sent":
-      return "SENT";
-    case "trash":
-      return "TRASH";
-    case "spam":
-      return "SPAM";
-    case "label":
-      return view.label;
-    case "done":
-    case "allMail":
-    case "drafts":
-    case "snoozed":
-      return null;
-  }
-};
 
 function removesFrom(m: ModifyAction, key: SubKey): boolean {
   if (key.type === "search") {

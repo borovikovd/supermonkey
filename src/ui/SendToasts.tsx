@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 
-import { isSendNotice, notSent, undoSend } from "../compose/sends";
+import { isSendNotice, notSent, undoSend } from "../compose/start";
 import { act } from "../ipc/bridge";
 import type { Notice, OutboxRow } from "../ipc/types";
 import { useMirror } from "../store/mirror";

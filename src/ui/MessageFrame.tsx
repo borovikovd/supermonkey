@@ -5,15 +5,29 @@ import type { MessageBody } from "../ipc/types";
 import { dispatchKey } from "../keyboard/dispatch";
 import { UntrustedFrame } from "./UntrustedFrame";
 
+const MAX_CACHED_BODIES = 200;
 const bodies = new Map<number, MessageBody>();
 const waiting = new Map<number, Promise<void>>();
 let batch: { ids: number[]; done: Promise<void> } | null = null;
+
+function cacheBody(body: MessageBody) {
+  bodies.delete(body.id);
+  bodies.set(body.id, body);
+  if (bodies.size > MAX_CACHED_BODIES) {
+    const oldest = bodies.keys().next().value;
+    if (oldest !== undefined) bodies.delete(oldest);
+  }
+}
+
+export function clearBodyCache() {
+  bodies.clear();
+}
 
 async function fetchBodies(ids: number[]): Promise<void> {
   await Promise.resolve();
   batch = null;
   try {
-    for (const b of await getBodies(ids)) bodies.set(b.id, b);
+    for (const b of await getBodies(ids)) cacheBody(b);
   } catch (err) {
     console.warn("load message bodies", ids, err);
   } finally {

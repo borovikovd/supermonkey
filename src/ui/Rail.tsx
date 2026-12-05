@@ -1,9 +1,10 @@
 import { Archive, Clock, File, Inbox, Send, Star } from "lucide-react";
 
 import type { AccountInfo, View } from "../ipc/types";
-import { useCommand, type CommandId } from "../keyboard/table";
+import type { CommandId } from "../keyboard/table";
 import { openSheet, switchAccount } from "../navigation";
 import { useCurrent } from "../store/hooks";
+import { CommandButton } from "./CommandButton";
 import { countLabel } from "./format";
 
 const VIEWS: { kind: View["kind"]; icon: typeof Inbox; command: CommandId }[] = [
@@ -24,18 +25,15 @@ function ViewButton({
   active: boolean;
   children: React.ReactNode;
 }) {
-  const { title, enabled, run } = useCommand(command);
   return (
-    <button
-      title={title}
-      disabled={!enabled}
-      onClick={run}
+    <CommandButton
+      command={command}
       className={`flex h-8 w-8 items-center justify-center rounded-lg disabled:opacity-40 ${
         active ? "bg-bg text-text shadow-lift" : "text-text-2 hover:text-text"
       }`}
     >
       {children}
-    </button>
+    </CommandButton>
   );
 }
 

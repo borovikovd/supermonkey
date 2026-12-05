@@ -1,9 +1,7 @@
-import { fixedTargets } from "./acting";
 import { closeComposerOnScreen } from "./compose/session";
 import { act } from "./ipc/bridge";
 import type { View } from "./ipc/types";
-import { dom, listScroll } from "./keyboard/refs";
-import { useChrome, type PaletteMode, type Sheet } from "./store/chrome";
+import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "./store/chrome";
 import {
   currentListLoaded,
   currentView,
@@ -248,9 +246,10 @@ export function openNotification(account: number, thread: number | null) {
   if (thread !== null) chrome().setHighlight(String(thread));
 }
 
-export const openPalette = (mode: PaletteMode) => {
-  const bound = fixedTargets();
-  chrome().openPalette(bound && mode.threads === undefined ? { ...mode, threads: bound } : mode);
+export const openPalette = (mode: PaletteMode, threads?: number[]) => {
+  chrome().openPalette(
+    threads !== undefined && mode.threads === undefined ? { ...mode, threads } : mode,
+  );
 };
 
 export const closePalette = () => chrome().closePalette();

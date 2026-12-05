@@ -4,32 +4,29 @@ import { Placeholder } from "@tiptap/extensions";
 import { type Editor, EditorContent, useEditor } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
 import { ChevronDown, Paperclip, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { act, later } from "../ipc/bridge";
-import type { Addr, DraftAttachment, DraftFields } from "../ipc/types";
+import type { DraftAttachment } from "../ipc/types";
 import { command, keyText, shortHintOf, useCommand } from "../keyboard/table";
 import { openPalette } from "../navigation";
 import { useChrome } from "../store/chrome";
 import { useAppState, useDraft } from "../store/hooks";
 import { UntrustedFrame } from "../ui/UntrustedFrame";
-import { RecipientField, formatAddr, isValidEmail, type RecipientHandle } from "./RecipientField";
+import { RecipientField, formatAddr, type RecipientHandle } from "./RecipientField";
 import {
+  EMPTY_FIELDS,
   attachFiles,
   composeBlurred,
   composerFocused,
   focusNextFrame,
-  leaveGoneDraft,
-  loadedDraft,
+  hydrateDraft,
   registerComposer,
+  updateDraft,
   type Attaching,
   type ComposeField,
-  type UpdateSave,
   useComposeState,
 } from "./session";
 import { takeTypedAhead } from "./start";
-
-const SAVE_DELAY = 500;
 
 const NONE: readonly Attaching[] = [];
 
@@ -77,19 +74,6 @@ function QuoteBlock({ html }: { html: string }) {
       )}
     </div>
   );
-}
-
-function withLoaded(typed: DraftFields, loaded: DraftFields): DraftFields {
-  const ids = new Set(loaded.attachments.map((a) => a.id));
-  return {
-    from: typed.from ?? loaded.from,
-    to: typed.to.length > 0 ? typed.to : loaded.to,
-    cc: typed.cc.length > 0 ? typed.cc : loaded.cc,
-    bcc: typed.bcc.length > 0 ? typed.bcc : loaded.bcc,
-    subject: typed.subject || loaded.subject,
-    bodyHtml: loaded.bodyHtml + typed.bodyHtml,
-    attachments: [...loaded.attachments, ...typed.attachments.filter((a) => !ids.has(a.id))],
-  };
 }
 
 function AttachmentList({
@@ -178,27 +162,13 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
   const app = useAppState();
   const blurred = useComposeState((s) => s.blurred);
   const chromeAccount = useChrome((s) => s.account);
-  const [fields, setFields] = useState<DraftFields>({
-    from: null,
-    to: [],
-    cc: [],
-    bcc: [],
-    subject: "",
-    bodyHtml: "",
-    attachments: [],
-  });
-  const [loaded, setLoaded] = useState(false);
-  const [loadedBody, setLoadedBody] = useState("");
-  const [showCc, setShowCc] = useState(false);
-  const [showBcc, setShowBcc] = useState(false);
-  const [showSubject, setShowSubject] = useState(!inline);
+  const fields = useComposeState((s) => s.drafts[draft]?.fields ?? EMPTY_FIELDS);
+  const loadedBody = useComposeState((s) => s.drafts[draft]?.loadedBody ?? "");
+  const attaching = useComposeState((s) => s.attaching[draft] ?? NONE);
+  const [ccOpen, setCcOpen] = useState(false);
+  const [bccOpen, setBccOpen] = useState(false);
+  const [subjectOpen, setSubjectOpen] = useState(!inline);
   const [link, setLink] = useState<string | null>(null);
-  const dirty = useRef(false);
-  const loadedRef = useRef(false);
-  const latest = useRef(fields);
-  const timer = useRef<(() => void) | null>(null);
-  const takePending = useRef<(finish: boolean) => UpdateSave | null>(() => null);
-  const seen = useRef({ rev: 0, ids: new Set<string>() });
   const root = useRef<HTMLDivElement>(null);
   const toRef = useRef<RecipientHandle>(null);
   const ccRef = useRef<RecipientHandle>(null);
@@ -206,29 +176,10 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
   const subjectRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const linkRef = useRef<HTMLInputElement>(null);
-  const attaching = useComposeState((s) => s.attaching[draft] ?? NONE);
 
-  const scheduleSave = useCallback(() => {
-    dirty.current = true;
-    if (!loadedRef.current) return;
-    timer.current?.();
-    timer.current = later(() => {
-      timer.current = null;
-      const save = takePending.current(false);
-      if (save) act({ type: "saveDraft", draft, save });
-    }, SAVE_DELAY);
-  }, [draft]);
-
-  const update = useCallback(
-    (patch: Partial<DraftFields>) => {
-      latest.current = { ...latest.current, ...patch };
-      setFields((f) => ({ ...f, ...patch }));
-      scheduleSave();
-    },
-    [scheduleSave],
-  );
-
-  const attach = useCallback(() => fileRef.current?.click(), []);
+  const showCc = ccOpen || fields.cc.length > 0;
+  const showBcc = bccOpen || fields.bcc.length > 0;
+  const showSubject = subjectOpen || state?.kind === "new";
 
   const editor = useEditor({
     extensions: [
@@ -248,49 +199,18 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
     ],
     content: "",
     autofocus: false,
-    editorProps: {
-      attributes: {
-        "aria-label": inline ? "Reply body" : "Message body",
-      },
-    },
+    editorProps: { attributes: { "aria-label": inline ? "Reply body" : "Message body" } },
     onUpdate: ({ editor: ed }) => {
       const html = ed.getHTML();
-      update({ bodyHtml: html === "<p></p>" ? "" : html });
+      updateDraft(draft, { bodyHtml: html === "<p></p>" ? "" : html });
     },
     onFocus: composerFocused,
   });
 
-  if (state && !state.gone && !loaded) {
-    setLoaded(true);
-    setLoadedBody(state.bodyHtml);
-    setFields((f) => withLoaded(f, state));
-    if (state.cc.length > 0) setShowCc(true);
-    if (state.bcc.length > 0) setShowBcc(true);
-    if (state.kind === "new") setShowSubject(true);
-  }
-  const goneAtLoad = state?.gone === true && !loaded;
   useEffect(() => {
-    if (goneAtLoad) leaveGoneDraft(draft);
-  }, [goneAtLoad, draft]);
-  useEffect(() => {
-    latest.current = fields;
-    for (const a of fields.attachments) seen.current.ids.add(a.id);
-  }, [fields]);
-  useEffect(() => {
-    if (!loaded || !state || state.gone) return;
-    const added = state.attachments.filter((a) => !seen.current.ids.has(a.id));
-    seen.current.rev = state.rev;
-    if (added.length === 0) return;
-    for (const a of added) seen.current.ids.add(a.id);
-    const attachments = [...latest.current.attachments, ...added];
-    latest.current = { ...latest.current, attachments };
-    setFields((f) => ({ ...f, attachments: [...f.attachments, ...added] }));
-  }, [loaded, state]);
-  useEffect(() => {
-    if (!loaded || loadedRef.current) return;
-    loadedRef.current = true;
-    if (dirty.current) scheduleSave();
-  }, [loaded, scheduleSave]);
+    if (state) hydrateDraft(draft, state);
+  }, [draft, state]);
+
   useEffect(() => {
     if (!editor || !loadedBody) return;
     if (editor.isEmpty) editor.commands.setContent(loadedBody, { emitUpdate: false });
@@ -298,24 +218,6 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
   }, [editor, loadedBody]);
 
   useEffect(() => {
-    takePending.current = (finish) => {
-      const commit = (h: RecipientHandle | null, v: Addr[]) => (finish && h ? h.commit() : v);
-      const to = commit(toRef.current, latest.current.to);
-      const cc = commit(ccRef.current, latest.current.cc);
-      const bcc = commit(bccRef.current, latest.current.bcc);
-      if (!dirty.current) return null;
-      const typed = { ...latest.current, to, cc, bcc };
-      let save: UpdateSave = { type: "update", fields: typed, rev: seen.current.rev };
-      if (!loadedRef.current) {
-        const first = loadedDraft(draft);
-        if (!first || first.gone) return null;
-        save = { type: "update", fields: withLoaded(typed, first), rev: first.rev };
-      }
-      timer.current?.();
-      timer.current = null;
-      dirty.current = false;
-      return save;
-    };
     const focusLater = (el: () => { focus: () => void } | null) =>
       focusNextFrame(() => el()?.focus());
     const focus = (field: ComposeField) => {
@@ -325,15 +227,15 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
           toRef.current?.focus();
           return;
         case "cc":
-          setShowCc(true);
+          setCcOpen(true);
           focusLater(() => ccRef.current);
           return;
         case "bcc":
-          setShowBcc(true);
+          setBccOpen(true);
           focusLater(() => bccRef.current);
           return;
         case "subject":
-          setShowSubject(true);
+          setSubjectOpen(true);
           focusLater(() => subjectRef.current);
           return;
         case "body":
@@ -342,17 +244,10 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
     };
     return registerComposer({
       draft,
-      pending: () => takePending.current(true),
       commitTyped: () => {
         for (const field of [toRef, ccRef, bccRef]) field.current?.commit();
       },
-      invalid: () =>
-        [...latest.current.to, ...latest.current.cc, ...latest.current.bcc]
-          .filter((a) => !isValidEmail(a.email))
-          .map((a) => a.email),
-      addAttachments: (added) => update({ attachments: [...latest.current.attachments, ...added] }),
-      setFrom: (from) => update({ from }),
-      attach,
+      attach: () => fileRef.current?.click(),
       focus,
       editorFocused: () => editor?.isFocused ?? false,
       openLink: () => {
@@ -367,7 +262,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
         return true;
       },
     });
-  }, [draft, editor, update, attach]);
+  }, [draft, editor]);
 
   useEffect(() => {
     if (!editor || !inline) return;
@@ -418,8 +313,8 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
         title={`Cc and Bcc (${keyText(command("focus-cc"))}, ${keyText(command("focus-bcc"))})`}
         className="flex h-6 w-6 items-center justify-center rounded-md text-text-3 hover:bg-fill-half hover:text-text-2"
         onClick={() => {
-          setShowCc(true);
-          setShowBcc(true);
+          setCcOpen(true);
+          setBccOpen(true);
           focusNextFrame(() => ccRef.current?.focus());
         }}
       >
@@ -452,7 +347,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
         label="To"
         account={account}
         value={fields.to}
-        onChange={(to) => update({ to })}
+        onChange={(to) => updateDraft(draft, { to })}
         right={ccToggle}
         onTab={(shift) => {
           if (shift) return;
@@ -467,7 +362,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
           label="Cc"
           account={account}
           value={fields.cc}
-          onChange={(cc) => update({ cc })}
+          onChange={(cc) => updateDraft(draft, { cc })}
         />
       )}
       {showBcc && (
@@ -476,7 +371,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
           label="Bcc"
           account={account}
           value={fields.bcc}
-          onChange={(bcc) => update({ bcc })}
+          onChange={(bcc) => updateDraft(draft, { bcc })}
         />
       )}
       {showSubject && (
@@ -485,7 +380,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
           className="mt-2 h-10 w-full bg-transparent text-body outline-none placeholder:text-text-3"
           placeholder="Subject"
           value={fields.subject}
-          onChange={(e) => update({ subject: e.target.value })}
+          onChange={(e) => updateDraft(draft, { subject: e.target.value })}
           onKeyDown={(e) => {
             if (e.key === "Tab" && !e.shiftKey) {
               e.preventDefault();
@@ -528,7 +423,7 @@ export function Composer({ draft, inline }: { draft: string; inline: boolean }) 
           attachments={fields.attachments}
           attaching={attaching}
           onRemove={(id) =>
-            update({ attachments: latest.current.attachments.filter((x) => x.id !== id) })
+            updateDraft(draft, { attachments: fields.attachments.filter((x) => x.id !== id) })
           }
         />
       )}

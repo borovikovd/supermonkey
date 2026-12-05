@@ -4,43 +4,7 @@ import { autocomplete, later } from "../ipc/bridge";
 import type { Addr, ContactSuggestion } from "../ipc/types";
 import { registerKeys } from "../keyboard/dispatch";
 import { measure } from "../keyboard/meter";
-
-const utf8 = new TextEncoder();
-const byteLength = (s: string) => utf8.encode(s).length;
-const BAD_LOCAL = /[\p{White_Space}\p{Cc}<>()[\],;:\\"@]/u;
-const LABEL = /^[\p{Alphabetic}\p{N}-]+$/u;
-
-export function isValidEmail(s: string): boolean {
-  const at = s.lastIndexOf("@");
-  if (at < 0) return false;
-  const local = s.slice(0, at);
-  const domain = s.slice(at + 1);
-  if (
-    byteLength(s) > 254 ||
-    local === "" ||
-    byteLength(local) > 64 ||
-    BAD_LOCAL.test(local) ||
-    local.startsWith(".") ||
-    local.endsWith(".") ||
-    local.includes("..")
-  )
-    return false;
-  const labels = domain.split(".");
-  const tld = labels.at(-1) ?? "";
-  return (
-    labels.length >= 2 &&
-    labels.every(
-      (label) =>
-        label !== "" &&
-        byteLength(label) <= 63 &&
-        !label.startsWith("-") &&
-        !label.endsWith("-") &&
-        LABEL.test(label),
-    ) &&
-    /^.{2,}$/su.test(tld) &&
-    !/^[0-9]*$/.test(tld)
-  );
-}
+import { isValidEmail } from "./session";
 
 function parseAddr(text: string): Addr | null {
   const t = text.trim().replace(/[,;]+$/, "");
@@ -162,9 +126,9 @@ export function RecipientField({
 
   const open = suggestions.length > 0;
   const [focused, setFocused] = useState(false);
-  useEffect(() => {
-    if (!open || !focused) return;
-    return registerKeys("suggestions", (e) => {
+  const onSuggestionKey = useRef<(e: KeyboardEvent) => boolean>(() => false);
+  useLayoutEffect(() => {
+    onSuggestionKey.current = (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return false;
       if (e.key === "ArrowDown") setActive((a) => Math.min(a + 1, suggestions.length - 1));
       else if (e.key === "ArrowUp") setActive((a) => Math.max(a - 1, 0));
@@ -176,8 +140,12 @@ export function RecipientField({
       } else return false;
       e.preventDefault();
       return true;
-    });
+    };
   });
+  useEffect(() => {
+    if (!open || !focused) return;
+    return registerKeys("suggestions", (e) => onSuggestionKey.current(e));
+  }, [open, focused]);
   return (
     <div className="relative flex min-h-10 flex-wrap items-center gap-x-1 py-1 text-body">
       <span className="w-20 shrink-0 text-text">{label}</span>

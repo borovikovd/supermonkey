@@ -6,12 +6,12 @@ import { Composer } from "../compose/Composer";
 import { composerOnScreen, useComposeState } from "../compose/session";
 import { resumeDraftById } from "../compose/start";
 import { errorText, openAttachment } from "../ipc/bridge";
-import { useCommand, type CommandId } from "../keyboard/table";
 import type { AttachmentInfo, DraftSummary, MessageSummary, OutboxRow } from "../ipc/types";
 import { markReadOnOpen } from "../navigation";
 import { useChrome } from "../store/chrome";
 import { useAppState, useConversation, useSubscription } from "../store/hooks";
 import { useMirror } from "../store/mirror";
+import { CommandButton } from "./CommandButton";
 import { blocks } from "./folds";
 import { formatTime } from "./format";
 import { LoadingBody, MessageFrame } from "./MessageFrame";
@@ -127,12 +127,20 @@ export function ConversationView({ thread, trashMode }: { thread: number; trashM
         <div className="mb-6 flex items-start gap-4">
           <h1 className="selectable flex-1 text-subject">{data.subject || "(no subject)"}</h1>
           <div className="flex h-8 shrink-0 items-center gap-1">
-            <Action command="done">
+            <CommandButton
+              command="done"
+              ariaLabel
+              className="flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
+            >
               <Check size={16} strokeWidth={1.5} />
-            </Action>
-            <Action command="snooze">
+            </CommandButton>
+            <CommandButton
+              command="snooze"
+              ariaLabel
+              className="flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
+            >
               <Clock size={16} strokeWidth={1.5} />
-            </Action>
+            </CommandButton>
           </div>
         </div>
         {blocks(data.messages, expanded, unfolded).map((b) =>
@@ -196,21 +204,6 @@ function DraftStub({ draft }: { draft: DraftSummary }) {
       <span className="truncate text-text-2">
         {draft.snippet || (draft.kind === "forward" ? "Forward" : "Reply")}
       </span>
-    </button>
-  );
-}
-
-function Action({ command, children }: { command: CommandId; children: React.ReactNode }) {
-  const { title, enabled, run } = useCommand(command);
-  return (
-    <button
-      title={title}
-      aria-label={title}
-      disabled={!enabled}
-      onClick={run}
-      className="flex h-7 w-7 items-center justify-center rounded-md text-text-3 hover:bg-fill hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
-    >
-      {children}
     </button>
   );
 }
