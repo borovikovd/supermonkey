@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::model::{AccountId, DraftId, Identity, LabelId, Rev, Router, ThreadId};
 
 pub use accounts::{AccountRecord, LabelRecord, NewNotice, NoticeRecord};
-pub use actor::{Pending, Priority, ReadPool, Writer};
+pub use actor::{OpenedWriter, Pending, Priority, ReadPool, Writer};
 pub use contacts::ContactSighting;
 pub use drafts::{
     DraftAttachmentItem, DraftRecord, NewOp, NewOutbox, OpRecord, OutboxItem, OutboxRecord,
@@ -61,6 +61,8 @@ pub enum StoreError {
     Invalid(&'static str),
     #[error("the database writer has stopped")]
     WriterStopped,
+    #[error("the database reader has closed")]
+    ReaderClosed,
     #[error("writer job panicked: {0}")]
     JobPanicked(String),
 }
@@ -113,6 +115,7 @@ pub struct Changes {
     pub threads: HashSet<ThreadId>,
     pub drafts: HashSet<DraftId>,
     pub tables: HashMap<Option<AccountId>, HashSet<Table>>,
+    pub removed_attachment_files: Vec<String>,
 }
 
 impl Changes {
@@ -141,6 +144,8 @@ impl Changes {
         for (account, tables) in other.tables {
             self.tables.entry(account).or_default().extend(tables);
         }
+        self.removed_attachment_files
+            .extend(other.removed_attachment_files);
     }
 
     #[must_use]

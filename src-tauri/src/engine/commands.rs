@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use parking_lot::Mutex;
 
-use crate::db::{Db, Priority as StorePriority, StoreError, WriteTx};
+use crate::db::{Db, DraftAttachmentItem, Priority as StorePriority, WriteTx};
 use crate::model::contacts::{contact_matches, is_excluded, rank};
 use crate::model::ipc::{
     AccountSummary, AppState, BlockResult, BlockedSenders, ContactSuggestion, ConversationData,
@@ -19,9 +19,9 @@ use crate::model::{
 };
 
 use super::actions::{
-    apply_close_composer, apply_close_toast, apply_create_label, apply_discard_draft, apply_modify,
-    apply_pin, apply_remove_account, apply_save_draft, apply_save_splits, apply_send_draft,
-    apply_setting, apply_undo, sweep_untouched_drafts,
+    apply_add_attachment, apply_close_composer, apply_close_toast, apply_create_label,
+    apply_discard_draft, apply_modify, apply_pin, apply_remove_account, apply_save_draft,
+    apply_save_splits, apply_send_draft, apply_setting, apply_undo, sweep_untouched_drafts,
 };
 use super::attachments::open_attachment;
 use super::drafts::{MAX_ATTACHMENT_BYTES, has_carried_sources_needing_download};
@@ -71,10 +71,7 @@ impl Core {
         T: Send + 'static,
         F: FnOnce(Db<'_>) -> Result<T, CoreError> + Send + 'static,
     {
-        let pool = Arc::clone(&self.pool);
-        tokio::task::spawn_blocking(move || pool.with(job))
-            .await
-            .map_err(|err| CoreError::internal(err.to_string()))?
+        self.pool.read(job).await
     }
 
     async fn write_ui<T, F>(&self, job: F) -> Result<T, CoreError>
@@ -150,7 +147,7 @@ impl Core {
             .await?;
         self.presence.lock().watch_thread(thread, open);
         if let Some(acct) = account {
-            self.accounts.open_conversation(acct, thread);
+            self.accounts.open_conversation(acct, thread).await;
         }
         Ok(data)
     }
@@ -181,7 +178,7 @@ impl Core {
         if !state.gone {
             guard.disarm();
             if let Some((acct, thread)) = rec_info.0 {
-                self.accounts.open_conversation(acct, thread);
+                self.accounts.open_conversation(acct, thread).await;
             }
             if let Some(acct) = rec_info.1 {
                 self.bus.emit(Effect::EnsureDraftAttachments {
@@ -470,31 +467,29 @@ impl Core {
         .map_err(|err| CoreError::internal(err.to_string()))??;
         let path_str = path.to_string_lossy().into_owned();
 
-        let still_exists = self
-            .writer
-            .call(StorePriority::Ui, move |tx, _state| {
-                Ok::<_, StoreError>(tx.read().draft(&draft)?.is_some_and(|d| !d.in_outbox))
-            })
-            .await?;
-        if !still_exists {
-            super::log_err(
-                "join attachment cleanup",
-                tokio::task::spawn_blocking(move || {
-                    super::log_err("remove unattached file", std::fs::remove_file(&path));
-                })
-                .await,
-            );
-            return Err(CoreError::draft_gone());
-        }
-
-        Ok(DraftAttachment {
+        let item = DraftAttachmentItem {
             id: att_id,
             filename,
             mime_type,
             size,
             path: Some(path_str),
             source: None,
-        })
+            gmail_att_id: None,
+        };
+        let committed = self
+            .write_ui(move |tx, state| apply_add_attachment(tx, state, &draft, item))
+            .await;
+        match committed {
+            Ok(Some(att)) => Ok(att),
+            Ok(None) => {
+                cleanup_unattached_file(path).await;
+                Err(CoreError::draft_gone())
+            }
+            Err(err) => {
+                cleanup_unattached_file(path).await;
+                Err(err)
+            }
+        }
     }
 
     pub fn snooze_options(&self, text: &str) -> Vec<SnoozeChoice> {
@@ -506,6 +501,19 @@ impl Core {
             })
             .collect()
     }
+}
+
+async fn cleanup_unattached_file(path: std::path::PathBuf) {
+    super::log_err(
+        "join attachment cleanup",
+        tokio::task::spawn_blocking(move || {
+            super::log_err("remove unattached file", std::fs::remove_file(&path));
+            if let Some(dir) = path.parent() {
+                let _removed = std::fs::remove_dir(dir).is_ok();
+            }
+        })
+        .await,
+    );
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{OutboxRecord, StoreError};
 use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority};
-use crate::model::{GmailDraftId, GmailThreadId, OutboxId, OutboxState};
+use crate::model::{DraftId, GmailDraftId, GmailThreadId, OutboxId, OutboxState};
 
 use super::super::outbox::{OutboxEvent, OutboxOutcome, apply_outbox_event_tx};
 use super::drafts::{WriteDraftError, download_carried_draft_attachments, write_draft_to_gmail};
@@ -13,10 +13,11 @@ use super::ops::{OpOutcome, apply_worker_outcome, wait_kick};
 use super::queue::FetchPriority;
 use super::worker::AccountSlot;
 
-fn ready_outbox_rows(slot: &AccountSlot) -> Vec<OutboxRecord> {
+async fn ready_outbox_rows(slot: &AccountSlot) -> Vec<OutboxRecord> {
+    let acct = slot.account;
     slot.pool
-        .with(|db| {
-            let all = db.outbox_unsent(slot.account)?;
+        .read(move |db| {
+            let all = db.outbox_unsent(acct)?;
             let mut ready = Vec::with_capacity(all.len());
             for row in all {
                 let waiting_on_body = db
@@ -28,6 +29,7 @@ fn ready_outbox_rows(slot: &AccountSlot) -> Vec<OutboxRecord> {
             }
             Ok::<_, StoreError>(ready)
         })
+        .await
         .unwrap_or_default()
 }
 
@@ -48,7 +50,7 @@ pub(crate) async fn run_outbox(slot: Arc<AccountSlot>, cancel: CancellationToken
                 drop(guard);
                 return;
             }
-            let rows = ready_outbox_rows(&slot);
+            let rows = ready_outbox_rows(&slot).await;
             if rows.is_empty() {
                 backoff.reset();
                 break;
@@ -94,6 +96,28 @@ pub(crate) async fn run_outbox(slot: Arc<AccountSlot>, cancel: CancellationToken
     }
 }
 
+async fn load_outbox_draft(
+    slot: &AccountSlot,
+    outbox_id: OutboxId,
+    draft_id: DraftId,
+) -> Option<crate::db::DraftRecord> {
+    let draft = slot
+        .pool
+        .read(move |db| db.draft(&draft_id))
+        .await
+        .ok()
+        .flatten();
+    if draft.is_none() {
+        apply_outbox_event(
+            slot,
+            outbox_id,
+            OutboxEvent::SendRejected("Draft is missing".to_owned()),
+        )
+        .await;
+    }
+    draft
+}
+
 async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecord) -> OpOutcome {
     let outbox_id = row.item.id;
     if row.item.state == OutboxState::Sending {
@@ -115,18 +139,7 @@ async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecor
     {
         return handle_outbox_draft_write_error(slot, outbox_id, err).await;
     }
-    let Some(draft) = slot
-        .pool
-        .with(|db| db.draft(&row.item.draft))
-        .ok()
-        .flatten()
-    else {
-        apply_outbox_event(
-            slot,
-            outbox_id,
-            OutboxEvent::SendRejected("Draft is missing".to_owned()),
-        )
-        .await;
+    let Some(draft) = load_outbox_draft(slot, outbox_id, row.item.draft.clone()).await else {
         return OpOutcome::Done;
     };
 
@@ -134,7 +147,7 @@ async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecor
         Ok(gid) => gid,
         Err(outcome) => return outcome,
     };
-    if is_undo_requested(slot, outbox_id) {
+    if is_undo_requested(slot, outbox_id).await {
         apply_outbox_event(slot, outbox_id, OutboxEvent::ProbeDraftPresent).await;
         return OpOutcome::Done;
     }
@@ -188,14 +201,15 @@ async fn upload_outbox_draft(
     }
 }
 
-fn is_undo_requested(slot: &AccountSlot, outbox_id: OutboxId) -> bool {
+async fn is_undo_requested(slot: &AccountSlot, outbox_id: OutboxId) -> bool {
     slot.pool
-        .with(|db| {
+        .read(move |db| {
             Ok::<_, StoreError>(
                 db.outbox_row(outbox_id)?
                     .is_some_and(|r| r.item.undo_requested),
             )
         })
+        .await
         .unwrap_or(false)
 }
 

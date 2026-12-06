@@ -89,7 +89,8 @@ test("SET-02 remote images", async ({ app, gmail }) => {
     .toEqual(expect.arrayContaining(["/img/pixel.png", "/img/bg.png"]));
   await expect.poll(() => loaded(app, "remote pixel")).toBe(true);
   await expect.poll(() => loaded(app, "data pixel")).toBe(true);
-  expect(await frameCsp(app)).not.toContain("img-src");
+  expect(await frameCsp(app)).toContain("default-src 'none'");
+  expect(await frameCsp(app)).toContain("img-src https: http: data:");
 
   await app.press("Meta+,");
   await remoteImages(app).click();
@@ -122,7 +123,7 @@ test("SET-02 remote images", async ({ app, gmail }) => {
   await remoteImages(app).click();
   await expect(remoteImages(app)).toHaveAttribute("aria-checked", "true");
   await app.press("Escape");
-  await expect.poll(() => frameCsp(app)).not.toContain("img-src");
+  await expect.poll(() => frameCsp(app)).toContain("img-src https: http: data:");
   await expect.poll(() => loaded(app, "remote pixel")).toBe(true);
 });
 

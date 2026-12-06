@@ -353,9 +353,10 @@ pub enum DraftSave {
         target: Option<MessageId>,
         started_on_latest: bool,
     },
+    #[serde(rename_all = "camelCase")]
     Update {
         fields: DraftFields,
-        rev: Rev,
+        seen_attachments: Vec<String>,
     },
 }
 
@@ -368,8 +369,6 @@ pub struct DraftAttachment {
     pub mime_type: String,
     #[ts(type = "number")]
     pub size: i64,
-    pub path: Option<String>,
-    pub source: Option<AttachmentId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

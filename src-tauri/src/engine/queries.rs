@@ -407,8 +407,6 @@ pub(crate) fn project_draft(
                 filename: a.filename,
                 mime_type: a.mime_type,
                 size: a.size,
-                path: a.path,
-                source: a.source,
             })
             .collect()
     };

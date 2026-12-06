@@ -58,7 +58,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sm-fake-gmail = { path = "crates/sm-fake-gmail", optional = true }
-tauri = { version = "2.12", features = ["macos-private-api"] }
+tauri = { version = "2.12", features = [] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
@@ -77,7 +77,7 @@ xattr = "1"
 [dev-dependencies]
 chrono-tz = "0.10"
 sm-fake-gmail = { path = "crates/sm-fake-gmail" }
-tauri = { version = "2.12", features = ["macos-private-api", "test"] }
+tauri = { version = "2.12", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 

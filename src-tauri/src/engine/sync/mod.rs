@@ -187,9 +187,9 @@ impl AccountManager {
     pub(crate) async fn start_existing(&self) -> Result<(), StoreError> {
         #[expect(
             clippy::redundant_closure_for_method_calls,
-            reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
+            reason = "Db carries a lifetime so a closure is needed for ReadPool::read HRTB"
         )]
-        let records = self.inner.pool.with(|db| db.accounts())?;
+        let records = self.inner.pool.read(|db| db.accounts()).await?;
         for rec in records {
             let token = self
                 .inner
@@ -354,7 +354,7 @@ impl AccountManager {
         });
     }
 
-    pub(crate) fn open_conversation(&self, account: AccountId, thread: ThreadId) {
+    pub(crate) async fn open_conversation(&self, account: AccountId, thread: ThreadId) {
         let Some(slot) = self.slot(account) else {
             return;
         };
@@ -364,13 +364,14 @@ impl AccountManager {
         let needs = self
             .inner
             .pool
-            .with(|db| {
+            .read(move |db| {
                 let Some((_, gtid)) = db.thread_gmail_id(thread)? else {
                     return Ok::<_, StoreError>(None);
                 };
                 let missing = !db.threads_needing_bodies(&[thread])?.is_empty();
                 Ok(missing.then_some(gtid))
             })
+            .await
             .ok()
             .flatten();
         if let Some(gtid) = needs {
@@ -400,7 +401,6 @@ impl AccountManager {
                         tx.set_sync_status(existing.id, SyncStatus::Syncing)?;
                         tx.clear_history(existing.id)?;
                         state.emit(Effect::CancelAccountListings(existing.id));
-                        state.emit(Effect::CancelAccountListings(existing.id));
                         state.emit(Effect::FetchWatchedBodies);
                         existing
                     }
@@ -427,7 +427,8 @@ impl AccountManager {
         let existing = self
             .inner
             .pool
-            .with(|db| db.account(account))
+            .read(move |db| db.account(account))
+            .await
             .map_err(|e| CoreError::internal(e.to_string()))?
             .ok_or_else(|| CoreError::other("That account is no longer in Supermonkey"))?;
 

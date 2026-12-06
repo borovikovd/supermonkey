@@ -154,6 +154,10 @@ fn module_and_external_crate_boundaries_hold() {
                         "engine/ must not depend on {forbidden} (found in {rel})"
                     );
                 }
+                assert!(
+                    !prod.contains("pool.with("),
+                    "engine/ must use async ReadPool::read instead of blocking pool.with (found in {rel})"
+                );
             }
             "host" if rel != "host/mod.rs" => {
                 for forbidden in ["mime", "gmail", "db", "testkit"] {

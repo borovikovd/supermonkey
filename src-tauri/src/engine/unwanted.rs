@@ -57,13 +57,9 @@ async fn load_thread_target(
     account: AccountId,
     thread: ThreadId,
 ) -> Result<ThreadTarget, CoreError> {
-    let read_pool = Arc::clone(pool);
-    tokio::task::spawn_blocking(move || {
-        read_pool.with(|db| load_thread_target_db(db, account, thread))
-    })
-    .await
-    .map_err(|err| CoreError::internal(err.to_string()))?
-    .map_err(|e| CoreError::other(e.to_string()))
+    pool.read(move |db| load_thread_target_db(db, account, thread))
+        .await
+        .map_err(|e| CoreError::other(e.to_string()))
 }
 
 async fn send_unsubscribe_mailto(

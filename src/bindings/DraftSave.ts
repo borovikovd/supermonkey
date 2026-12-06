@@ -2,4 +2,4 @@
 import type { DraftFields } from "./DraftFields";
 import type { DraftKind } from "./DraftKind";
 
-export type DraftSave = { "type": "create", account: number, kind: DraftKind, replyAll: boolean, thread: number | null, target: number | null, startedOnLatest: boolean, } | { "type": "update", fields: DraftFields, rev: number, };
+export type DraftSave = { "type": "create", account: number, kind: DraftKind, replyAll: boolean, thread: number | null, target: number | null, startedOnLatest: boolean, } | { "type": "update", fields: DraftFields, seenAttachments: Array<string>, };

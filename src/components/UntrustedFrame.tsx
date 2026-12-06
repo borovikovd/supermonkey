@@ -24,8 +24,8 @@ function frameTokens(): string {
 
 function frameCsp(remoteImages: boolean): string {
   return remoteImages
-    ? "script-src 'none'"
-    : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+    ? "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; font-src data:"
+    : "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 }
 
 function frameDocument(html: string, css: string, remoteImages: boolean): string {

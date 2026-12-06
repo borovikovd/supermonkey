@@ -150,15 +150,38 @@ impl<S> Clone for Writer<S> {
     }
 }
 
-impl<S: Send + 'static> Writer<S> {
-    pub fn start(
+pub struct OpenedWriter {
+    conn: Connection,
+    rev: Rev,
+}
+
+impl fmt::Debug for OpenedWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedWriter")
+            .field("rev", &self.rev)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenedWriter {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = open_writer(path)?;
+        let rev = Db(&conn).rev()?;
+        Ok(Self { conn, rev })
+    }
+
+    #[must_use]
+    pub const fn rev(&self) -> Rev {
+        self.rev
+    }
+
+    pub fn start<S: Send + 'static>(
+        self,
         path: &Path,
         state: S,
         on_commit: impl FnMut(&mut S, Db<'_>, &Commit) + Send + 'static,
         on_rollback: impl FnMut(&mut S) + Send + 'static,
-    ) -> Result<Self, StoreError> {
-        let conn = open_writer(path)?;
-        let rev = Db(&conn).rev()?;
+    ) -> Result<Writer<S>, StoreError> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 ui: VecDeque::new(),
@@ -172,8 +195,8 @@ impl<S: Send + 'static> Writer<S> {
             ready: Condvar::new(),
         });
         let runner = Runner {
-            conn,
-            rev,
+            conn: self.conn,
+            rev: self.rev,
             state,
             on_commit: Box::new(on_commit),
             on_rollback: Box::new(on_rollback),
@@ -187,9 +210,20 @@ impl<S: Send + 'static> Writer<S> {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Ok(Self {
+        Ok(Writer {
             handle: Arc::new(Handle { shared }),
         })
+    }
+}
+
+impl<S: Send + 'static> Writer<S> {
+    pub fn start(
+        path: &Path,
+        state: S,
+        on_commit: impl FnMut(&mut S, Db<'_>, &Commit) + Send + 'static,
+        on_rollback: impl FnMut(&mut S) + Send + 'static,
+    ) -> Result<Self, StoreError> {
+        OpenedWriter::open(path)?.start(path, state, on_commit, on_rollback)
     }
 
     pub fn call<T, E, F>(&self, priority: Priority, job: F) -> Pending<T, E>
@@ -338,6 +372,12 @@ fn panic_message(panic: Box<dyn Any + Send>) -> String {
     }
 }
 
+fn finish_writer(conn: &Connection) {
+    if let Err(err) = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);") {
+        tracing::warn!(error = %err, "failed to optimize and checkpoint database on shutdown");
+    }
+}
+
 fn run<S>(shared: &Shared<S>, mut runner: Runner<S>) {
     loop {
         let entry = {
@@ -350,6 +390,7 @@ fn run<S>(shared: &Shared<S>, mut runner: Runner<S>) {
                     queue.stopped = true;
                     let waiters = std::mem::take(&mut queue.stop_waiters);
                     drop(queue);
+                    finish_writer(&runner.conn);
                     drop(runner);
                     for tx in waiters {
                         drop(tx.send(Ok(())));
@@ -376,6 +417,7 @@ fn run<S>(shared: &Shared<S>, mut runner: Runner<S>) {
                 drop(dropped_ui);
                 drop(dropped_sync);
                 drop(dropped_bg);
+                finish_writer(&runner.conn);
                 drop(runner);
                 for tx in waiters {
                     drop(tx.send(Ok(())));
@@ -386,15 +428,20 @@ fn run<S>(shared: &Shared<S>, mut runner: Runner<S>) {
     }
 }
 
+struct PoolState {
+    idle: Vec<Connection>,
+    closed: bool,
+}
+
 pub struct ReadPool {
-    idle: Mutex<Vec<Connection>>,
+    state: Mutex<PoolState>,
     ready: Condvar,
 }
 
 impl fmt::Debug for ReadPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadPool")
-            .field("idle", &self.idle.lock().len())
+            .field("idle", &self.state.lock().idle.len())
             .finish_non_exhaustive()
     }
 }
@@ -406,16 +453,41 @@ impl ReadPool {
             conns.push(open_reader(path)?);
         }
         Ok(Self {
-            idle: Mutex::new(conns),
+            state: Mutex::new(PoolState {
+                idle: conns,
+                closed: false,
+            }),
             ready: Condvar::new(),
         })
+    }
+
+    pub fn close(&self) {
+        let drained = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            std::mem::take(&mut st.idle)
+        };
+        drop(drained);
+        self.ready.notify_all();
+    }
+
+    pub async fn read<T, E, F>(self: &Arc<Self>, job: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+        F: FnOnce(Db<'_>) -> Result<T, E> + Send + 'static,
+    {
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || pool.with(job))
+            .await
+            .map_err(|err| StoreError::JobPanicked(err.to_string()))?
     }
 
     pub fn with<T, E>(&self, read: impl FnOnce(Db<'_>) -> Result<T, E>) -> Result<T, E>
     where
         E: From<StoreError>,
     {
-        let mut lease = self.checkout();
+        let mut lease = self.checkout()?;
         let Some(conn) = lease.conn.as_mut() else {
             return Err(StoreError::Invalid("a read connection went missing").into());
         };
@@ -425,16 +497,19 @@ impl ReadPool {
         read(Db(&tx))
     }
 
-    fn checkout(&self) -> Lease<'_> {
-        let mut idle = self.idle.lock();
+    fn checkout(&self) -> Result<Lease<'_>, StoreError> {
+        let mut st = self.state.lock();
         loop {
-            if let Some(conn) = idle.pop() {
-                return Lease {
+            if st.closed {
+                return Err(StoreError::ReaderClosed);
+            }
+            if let Some(conn) = st.idle.pop() {
+                return Ok(Lease {
                     pool: self,
                     conn: Some(conn),
-                };
+                });
             }
-            self.ready.wait(&mut idle);
+            self.ready.wait(&mut st);
         }
     }
 }
@@ -447,8 +522,11 @@ struct Lease<'p> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.idle.lock().push(conn);
-            self.pool.ready.notify_one();
+            let mut st = self.pool.state.lock();
+            if !st.closed {
+                st.idle.push(conn);
+                self.pool.ready.notify_one();
+            }
         }
     }
 }

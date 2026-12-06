@@ -10,7 +10,6 @@
     "beforeBuildCommand": "vp build"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -130,9 +131,9 @@ impl NotificationTracker {
     }
 }
 
-pub(crate) fn refresh_badge(pool: &ReadPool, platform: &dyn Platform) {
+pub(crate) async fn refresh_badge(pool: &Arc<ReadPool>, platform: &dyn Platform) {
     let total = pool
-        .with(|db| {
+        .read(|db| {
             let mut sum = 0u32;
             for acct in db.accounts()? {
                 if !db.setting_is_on(Some(acct.id), SettingKey::Muted)? {
@@ -141,6 +142,7 @@ pub(crate) fn refresh_badge(pool: &ReadPool, platform: &dyn Platform) {
             }
             Ok::<_, StoreError>(sum)
         })
+        .await
         .unwrap_or(0);
     platform.set_badge(total);
 }
@@ -148,7 +150,6 @@ pub(crate) fn refresh_badge(pool: &ReadPool, platform: &dyn Platform) {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
 
     use super::*;
     use crate::engine::CoreError;

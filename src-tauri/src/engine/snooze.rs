@@ -86,6 +86,14 @@ fn wake_thread_snooze(
 }
 
 #[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "Db carries a lifetime so a closure is needed for ReadPool::read HRTB"
+)]
+pub(crate) async fn next_snooze(pool: &Arc<ReadPool>) -> Option<crate::model::Millis> {
+    pool.read(|db| db.next_snooze()).await.ok().flatten()
+}
+
+#[expect(
     clippy::too_many_arguments,
     reason = "snooze loop coordinates read pool, writer, clock, kick, activity, and cancellation"
 )]
@@ -96,16 +104,12 @@ pub(crate) async fn run_snooze_loop(
     kick: Kick,
     activity: Activity,
     cancel: CancellationToken,
+    mut next: Option<crate::model::Millis>,
 ) {
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        #[expect(
-            clippy::redundant_closure_for_method_calls,
-            reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
-        )]
-        let next = pool.with(|db| db.next_snooze()).ok().flatten();
         let guard = if let Some(at) = next {
             let now = clock.now();
             let ms = u64::try_from(at.0.saturating_sub(now.0)).unwrap_or(0);
@@ -126,7 +130,13 @@ pub(crate) async fn run_snooze_loop(
             };
             (None, Some(g))
         };
-        super::log_err("wake due snoozes", wake_due_snoozes(&writer, &clock).await);
+        loop {
+            super::log_err("wake due snoozes", wake_due_snoozes(&writer, &clock).await);
+            next = next_snooze(&pool).await;
+            if cancel.is_cancelled() || next.is_none_or(|at| at > clock.now()) {
+                break;
+            }
+        }
         drop(guard);
     }
 }

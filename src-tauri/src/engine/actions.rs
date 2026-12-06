@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
 use crate::db::{
-    Db, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction, WriteTx,
+    Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction,
+    WriteTx,
 };
-use crate::model::ipc::{DraftSave, ModifyAction, Setting, SnoozeChange, SplitInfo};
+use crate::model::ipc::{
+    DraftAttachment, DraftSave, ModifyAction, Setting, SnoozeChange, SplitInfo,
+};
 use crate::model::query::Query;
 use crate::model::{
     AccountId, DraftId, GmailMessageId, LabelDelta, LabelId, Millis, OpKind, OutboxId, PinKind,
@@ -378,15 +381,25 @@ pub(crate) fn apply_save_draft(
                 state.emit(Effect::OpenConversation { account, thread });
             }
         }
-        DraftSave::Update { fields, rev } => {
+        DraftSave::Update {
+            fields,
+            seen_attachments,
+        } => {
             let Some(mut rec) = tx.read().draft(&draft)? else {
                 return Ok(());
             };
             if rec.in_outbox {
                 return Ok(());
             }
-            apply_update_fields(&mut rec, fields, rev, state.clock.now());
+            let removed_paths =
+                apply_update_fields(&mut rec, fields, &seen_attachments, state.clock.now());
             tx.put_draft(&rec)?;
+            if !removed_paths.is_empty() {
+                state.emit(Effect::RemoveDraftFilePaths {
+                    draft: rec.id.clone(),
+                    paths: removed_paths,
+                });
+            }
             let untouched = draft_is_untouched(&rec);
             if (!untouched || rec.lifecycle.is_kept()) && rec.lifecycle.waits_for.is_none() {
                 schedule_draft_upsert(tx, state, rec)?;
@@ -394,6 +407,34 @@ pub(crate) fn apply_save_draft(
         }
     }
     Ok(())
+}
+
+pub(crate) fn apply_add_attachment(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    draft: &DraftId,
+    item: DraftAttachmentItem,
+) -> Result<Option<DraftAttachment>, CoreError> {
+    let Some(mut rec) = tx.read().draft(draft)? else {
+        return Ok(None);
+    };
+    if rec.in_outbox {
+        return Ok(None);
+    }
+    let out = DraftAttachment {
+        id: item.id.clone(),
+        filename: item.filename.clone(),
+        mime_type: item.mime_type.clone(),
+        size: item.size,
+    };
+    rec.attachments.push(item);
+    rec.updated_at = state.clock.now();
+    rec.lifecycle.gmail_change_skipped = false;
+    tx.put_draft(&rec)?;
+    if (!draft_is_untouched(&rec) || rec.lifecycle.is_kept()) && rec.lifecycle.waits_for.is_none() {
+        schedule_draft_upsert(tx, state, rec)?;
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn schedule_draft_upsert(

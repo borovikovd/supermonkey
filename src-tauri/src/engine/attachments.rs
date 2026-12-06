@@ -27,14 +27,10 @@ pub(crate) async fn open_attachment(
     clock: &Clock,
     platform: &dyn Platform,
 ) -> Result<(), CoreError> {
-    let read_pool = Arc::clone(pool);
-    let Some((account, gmid, rec)) = tokio::task::spawn_blocking(move || {
-        read_pool
-            .with(|db| db.attachment(attachment))
-            .map_err(|e| CoreError::internal(e.to_string()))
-    })
-    .await
-    .map_err(|err| CoreError::internal(err.to_string()))??
+    let Some((account, gmid, rec)) = pool
+        .read(move |db| db.attachment(attachment))
+        .await
+        .map_err(|e| CoreError::internal(e.to_string()))?
     else {
         return Err(CoreError::other("Attachment not found"));
     };

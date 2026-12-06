@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::db::{
     AccountRecord, ContactSighting, MessageBodyWrite, MessageRecord, NewAttachment, NewMessage,
@@ -52,10 +53,10 @@ struct PreparedBody {
 
 #[expect(
     clippy::redundant_closure_for_method_calls,
-    reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
+    reason = "Db carries a lifetime so a closure is needed for ReadPool::read HRTB"
 )]
-pub(super) fn current_rev(pool: &ReadPool) -> Rev {
-    pool.with(|db| db.rev()).unwrap_or(Rev(0))
+pub(super) async fn current_rev(pool: &Arc<ReadPool>) -> Rev {
+    pool.read(|db| db.rev()).await.unwrap_or(Rev(0))
 }
 
 pub(super) async fn resolve_cid_images(
@@ -121,7 +122,7 @@ pub(crate) async fn fetch_and_ingest_thread(
     gmail_tid: &GmailThreadId,
     opts: IngestOpts,
 ) -> Result<IngestResult, GmailError> {
-    let start_rev = current_rev(&slot.pool);
+    let start_rev = current_rev(&slot.pool).await;
     let wire = match gmail
         .get_thread(gmail_tid, opts.format, opts.priority)
         .await
@@ -136,9 +137,11 @@ pub(crate) async fn fetch_and_ingest_thread(
 
     let wire_history = wire.history_id;
     let gid = wire.id;
+    let acct = slot.account;
     let identity = slot
         .pool
-        .with(|db| Ok::<_, StoreError>(db.account(slot.account)?.map(AccountRecord::into_identity)))
+        .read(move |db| Ok::<_, StoreError>(db.account(acct)?.map(AccountRecord::into_identity)))
+        .await
         .ok()
         .flatten();
     let att_dir = opts.save_attachments.then(|| slot.files.attachments_dir());
@@ -225,31 +228,36 @@ async fn prepare_wire_thread(
                 .raw_body
                 .render(&cids, is_forward_subject(&parsed.headers.subject));
             let now = slot.clock.now();
-            let attachments: Vec<NewAttachment> = parsed
-                .parts
-                .into_iter()
-                .map(|p| {
-                    let local_path = if !p.is_inline
-                        && p.attachment_id.is_none()
-                        && let Some(bytes) = &p.inline_data
-                        && let Some(dir) = attachments_dir
-                    {
-                        save_inline_attachment(dir, &msg.id, &p.id, &p.filename, bytes, now)
-                    } else {
-                        None
-                    };
-                    NewAttachment {
-                        part_id: p.id,
-                        filename: p.filename,
-                        mime_type: p.mime_type,
-                        size: p.size,
-                        gmail_att_id: p.attachment_id,
-                        content_id: p.content_id,
-                        is_inline: p.is_inline,
-                        local_path,
-                    }
-                })
-                .collect();
+            let mut attachments = Vec::with_capacity(parsed.parts.len());
+            for p in parsed.parts {
+                let local_path = if !p.is_inline
+                    && p.attachment_id.is_none()
+                    && let Some(bytes) = p.inline_data
+                    && let Some(dir) = attachments_dir
+                {
+                    save_inline_attachment(
+                        dir.to_path_buf(),
+                        msg.id.clone(),
+                        p.id.clone(),
+                        p.filename.clone(),
+                        bytes,
+                        now,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                attachments.push(NewAttachment {
+                    part_id: p.id,
+                    filename: p.filename,
+                    mime_type: p.mime_type,
+                    size: p.size,
+                    gmail_att_id: p.attachment_id,
+                    content_id: p.content_id,
+                    is_inline: p.is_inline,
+                    local_path,
+                });
+            }
             Some(PreparedBody {
                 html: rendered.html,
                 quote_html: rendered.quote_html,
@@ -577,26 +585,31 @@ fn store_missing_bodies(
     clippy::too_many_arguments,
     reason = "inline attachment writer takes destination directory, message/part identifiers, filename, bytes, and timestamp"
 )]
-fn save_inline_attachment(
-    dir: &Path,
-    msg_id: &GmailMessageId,
-    part_id: &str,
-    filename: &str,
-    bytes: &[u8],
+async fn save_inline_attachment(
+    dir: std::path::PathBuf,
+    msg_id: GmailMessageId,
+    part_id: String,
+    filename: String,
+    bytes: Vec<u8>,
     now: Millis,
 ) -> Option<String> {
-    if std::fs::create_dir_all(dir).is_err() {
-        return None;
-    }
-    let clean_msg = sanitize_filename(&msg_id.0);
-    let clean_part = sanitize_filename(part_id);
-    let clean_name = sanitize_filename(filename);
-    let path = dir.join(format!("inline-{clean_msg}-{clean_part}-{clean_name}"));
-    if std::fs::write(&path, bytes).is_err() {
-        return None;
-    }
-    super::super::log_err("quarantine inline attachment", apply_quarantine(&path, now));
-    Some(path.to_string_lossy().into_owned())
+    tokio::task::spawn_blocking(move || {
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let clean_msg = sanitize_filename(&msg_id.0);
+        let clean_part = sanitize_filename(&part_id);
+        let clean_name = sanitize_filename(&filename);
+        let path = dir.join(format!("inline-{clean_msg}-{clean_part}-{clean_name}"));
+        if std::fs::write(&path, &bytes).is_err() {
+            return None;
+        }
+        super::super::log_err("quarantine inline attachment", apply_quarantine(&path, now));
+        Some(path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn load_label_maps(

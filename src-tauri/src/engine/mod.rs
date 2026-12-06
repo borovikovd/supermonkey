@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::db::{Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::db::{OpenedWriter, Priority as StorePriority, ReadPool, StoreError, Writer};
 use crate::gmail::{
     HttpClient, OAuthConfig, Priority as GmailPriority, QuotaConfig, Scheduler, TokenFile,
 };
@@ -36,7 +36,7 @@ use listings::ListingManager;
 use network::Network;
 use notify::{NotificationTracker, refresh_badge};
 use runtime::{Kick, Tasks};
-use snooze::{run_snooze_loop, wake_due_snoozes};
+use snooze::{next_snooze, run_snooze_loop, wake_due_snoozes};
 use sync::AccountManager;
 use sync::drafts::{download_carried_draft_attachments, reload_single_draft_from_gmail};
 use writer_state::{ChangeNotifier, Presence};
@@ -210,16 +210,11 @@ impl Core {
         let (bus, effects_rx) = EffectBus::new(activity.clone());
         let presence = Arc::new(Mutex::new(Presence::default()));
 
-        let initial_conn = crate::db::open_writer(&db_path)?;
-        drop(initial_conn);
+        let opened = OpenedWriter::open(&db_path)?;
+        let rev = opened.rev();
 
         let pool_size = NonZeroUsize::new(READ_POOL_SIZE).unwrap_or(NonZeroUsize::MIN);
         let pool = Arc::new(ReadPool::open(&db_path, pool_size)?);
-        #[expect(
-            clippy::redundant_closure_for_method_calls,
-            reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
-        )]
-        let rev = pool.with(|db| db.rev())?;
         let notifier = ChangeNotifier::new(rev);
 
         let writer_state = WriterState::new(
@@ -228,7 +223,7 @@ impl Core {
             Arc::clone(&presence),
             notifier.clone(),
         );
-        let writer = Writer::start(
+        let writer = opened.start(
             &db_path,
             writer_state,
             WriterState::on_commit,
@@ -333,14 +328,22 @@ impl Core {
             "wake due snoozes at launch",
             wake_due_snoozes(&self.writer, &self.clock).await,
         );
-        #[expect(
-            clippy::redundant_closure_for_method_calls,
-            reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
-        )]
-        if let Ok(live) = self.pool.with(|db| db.all_draft_ids()) {
-            self.files.sweep_orphans(&live);
+        if let Ok((live_drafts, live_atts)) = self
+            .pool
+            .read(|db| Ok::<_, StoreError>((db.all_draft_ids()?, db.all_live_attachment_paths()?)))
+            .await
+        {
+            let files = self.files.clone();
+            log_err(
+                "sweep orphan draft and attachment files",
+                tokio::task::spawn_blocking(move || {
+                    files.sweep_orphans(&live_drafts);
+                    files.sweep_orphan_attachments(&live_atts);
+                })
+                .await,
+            );
         }
-        refresh_badge(&self.pool, self.platform.as_ref());
+        refresh_badge(&self.pool, self.platform.as_ref()).await;
 
         let effects_rx = self.effects_rx.lock().take();
         if let Some(rx) = effects_rx {
@@ -351,6 +354,7 @@ impl Core {
             });
         }
 
+        let initial_snooze = next_snooze(&self.pool).await;
         let snooze_cancel = self.tasks.token();
         self.tasks.spawn(run_snooze_loop(
             Arc::clone(&self.pool),
@@ -359,6 +363,7 @@ impl Core {
             self.snooze_kick.clone(),
             self.activity.clone(),
             snooze_cancel,
+            initial_snooze,
         ));
 
         self.network.spawn_probe(&self.tasks);
@@ -369,6 +374,7 @@ impl Core {
     pub async fn stop(&self) {
         self.listings.reset();
         self.tasks.stop().await;
+        self.pool.close();
         log_err("stop database writer", self.writer.stop().await);
     }
 
@@ -443,32 +449,51 @@ async fn run_effect_loop(
             }
         };
         let (effect, busy) = item;
-        handle_effect(&core, effect);
+        handle_effect(&core, effect).await;
         drop(busy);
     }
 }
 
-fn handle_effect(core: &Arc<Core>, effect: Effect) {
+async fn handle_effect(core: &Arc<Core>, effect: Effect) {
     match effect {
         Effect::KickOps(account) => core.accounts.kick_ops(account),
         Effect::KickOutbox(account) => core.accounts.kick_outbox(account),
         Effect::KickSnooze => core.snooze_kick.wake(&core.activity),
-        Effect::RefreshBadge => refresh_badge(&core.pool, core.platform.as_ref()),
+        Effect::RefreshBadge => refresh_badge(&core.pool, core.platform.as_ref()).await,
         Effect::OpenConversation { account, thread } => {
-            core.accounts.open_conversation(account, thread);
+            core.accounts.open_conversation(account, thread).await;
         }
         Effect::CancelAccountListings(account) => core.listings.cancel_account(account),
-        Effect::FetchWatchedBodies => fetch_watched_bodies(core),
+        Effect::FetchWatchedBodies => fetch_watched_bodies(core).await,
         Effect::NetworkChanged { online: true } => {
             core.accounts.on_online();
-            fetch_watched_bodies(core);
+            fetch_watched_bodies(core).await;
         }
         Effect::NetworkChanged { online: false } => core.accounts.on_offline(),
         Effect::RemoveAccount { account, email } => {
             core.accounts.remove_account(account, email);
         }
-        Effect::RemoveDraftFiles(draft) => core.files.remove_draft_dir(&draft),
-        Effect::RemoveAttachmentFiles(paths) => core.files.remove_attachment_files(&paths),
+        Effect::RemoveDraftFiles(draft) => {
+            let files = core.files.clone();
+            log_err(
+                "join remove draft files",
+                tokio::task::spawn_blocking(move || files.remove_draft_dir(&draft)).await,
+            );
+        }
+        Effect::RemoveDraftFilePaths { draft, paths } => {
+            let files = core.files.clone();
+            log_err(
+                "join remove draft file paths",
+                tokio::task::spawn_blocking(move || files.remove_draft_files(&draft, &paths)).await,
+            );
+        }
+        Effect::RemoveAttachmentFiles(paths) => {
+            let files = core.files.clone();
+            log_err(
+                "join remove attachment files",
+                tokio::task::spawn_blocking(move || files.remove_attachment_files(&paths)).await,
+            );
+        }
         Effect::EnsureDraftAttachments { account, draft } => {
             spawn_ensure_attachments(core, account, draft);
         }
@@ -481,7 +506,7 @@ fn handle_effect(core: &Arc<Core>, effect: Effect) {
             account,
             email,
             items,
-        } => dispatch_new_mail_notification(core, account, email, items),
+        } => dispatch_new_mail_notification(core, account, email, items).await,
     }
 }
 
@@ -530,16 +555,30 @@ fn spawn_reload_draft(
     });
 }
 
-fn fetch_watched_bodies(core: &Core) {
+async fn fetch_watched_bodies(core: &Core) {
     let threads = core.presence.lock().watched_threads();
-    for tid in threads {
-        if let Ok(Some(row)) = core.pool.with(|db| db.thread_row(tid)) {
-            core.accounts.open_conversation(row.account, tid);
-        }
+    if threads.is_empty() {
+        return;
+    }
+    let pairs = core
+        .pool
+        .read(move |db| {
+            let mut out = Vec::with_capacity(threads.len());
+            for tid in threads {
+                if let Some(row) = db.thread_row(tid)? {
+                    out.push((row.account, tid));
+                }
+            }
+            Ok::<_, StoreError>(out)
+        })
+        .await
+        .unwrap_or_default();
+    for (account, tid) in pairs {
+        core.accounts.open_conversation(account, tid).await;
     }
 }
 
-fn dispatch_new_mail_notification(
+async fn dispatch_new_mail_notification(
     core: &Core,
     account: AccountId,
     email: String,
@@ -547,7 +586,8 @@ fn dispatch_new_mail_notification(
 ) {
     let muted = core
         .pool
-        .with(|db| db.setting_is_on(Some(account), SettingKey::Muted))
+        .read(move |db| db.setting_is_on(Some(account), SettingKey::Muted))
+        .await
         .unwrap_or(false);
     let open_threads = core.presence.lock().open_threads();
     core.notifications.notify_new_mail(

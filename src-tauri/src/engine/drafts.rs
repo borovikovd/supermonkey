@@ -98,27 +98,47 @@ impl DraftFiles {
         }
     }
 
-    pub fn remove_unused_files(&self, draft: &DraftId, keep_paths: &HashSet<String>) {
+    pub fn remove_draft_files(&self, draft: &DraftId, paths: &[String]) {
         if !is_safe_segment(draft.as_str()) {
             return;
         }
         let dir = self.root.join(draft.as_str());
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return;
-        };
-        let mut remaining = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let key = path.to_string_lossy();
-            if keep_paths.contains(key.as_ref()) {
-                remaining += 1;
-            } else {
-                super::log_err("remove unused draft file", fs::remove_file(&path));
+        for raw in paths {
+            let path = Path::new(raw);
+            let inside = path.starts_with(&dir)
+                && !path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir));
+            if inside && path.exists() {
+                super::log_err("remove draft attachment file", fs::remove_file(path));
             }
         }
-        if remaining == 0 {
+        if dir.exists() {
             let _removed = fs::remove_dir(&dir).is_ok();
         }
+    }
+
+    pub fn read_attachment(&self, draft: &DraftId, raw_path: &str) -> Result<Vec<u8>, String> {
+        if !is_safe_segment(draft.as_str()) {
+            return Err("invalid draft id".to_owned());
+        }
+        let candidate = Path::new(raw_path);
+        if candidate
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err("attachment path is outside storage".to_owned());
+        }
+        let canonical = fs::canonicalize(candidate).map_err(|err| err.to_string())?;
+        let draft_dir = self.root.join(draft.as_str());
+        let att_dir = self.attachments_dir();
+        let allowed = [&draft_dir, &att_dir]
+            .into_iter()
+            .any(|dir| fs::canonicalize(dir).is_ok_and(|base| canonical.starts_with(&base)));
+        if !allowed {
+            return Err("attachment path is outside storage".to_owned());
+        }
+        fs::read(&canonical).map_err(|err| err.to_string())
     }
 
     pub fn sweep_orphans(&self, live: &HashSet<DraftId>) {
@@ -134,6 +154,21 @@ impl DraftFiles {
                 continue;
             }
             remove_orphan_entry(&entry.path());
+        }
+    }
+
+    pub fn sweep_orphan_attachments(&self, live_paths: &HashSet<String>) {
+        let dir = self.attachments_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let key = path.to_string_lossy();
+            if live_paths.contains(key.as_ref()) {
+                continue;
+            }
+            remove_orphan_entry(&path);
         }
     }
 }
@@ -301,7 +336,7 @@ pub(crate) fn build_new_draft(
         if target.has_body {
             quote_html = build_target_quote(db, target, args.kind)?;
             if args.kind == DraftKind::Forward {
-                attachments = carried_attachments_from_message(db, target.id, None)?;
+                attachments = carried_attachments_from_message(db, target.id)?;
             }
         } else {
             waits_for = Some(DraftWait::TargetBody);
@@ -424,7 +459,6 @@ fn build_target_quote(
 fn carried_attachments_from_message(
     db: Db<'_>,
     msg_id: MessageId,
-    added_at: Option<Rev>,
 ) -> Result<Vec<DraftAttachmentItem>, StoreError> {
     let atts = db.attachments_for_message(msg_id)?;
     let mut out = Vec::new();
@@ -440,7 +474,6 @@ fn carried_attachments_from_message(
             path: att.local_path,
             source: Some(att.id),
             gmail_att_id: None,
-            added: added_at,
         });
     }
     Ok(out)
@@ -461,8 +494,7 @@ pub(crate) fn complete_waiting_drafts_for_message(
         }
         draft.quote_html = build_target_quote(tx.read(), &target, draft.kind)?;
         if draft.kind == DraftKind::Forward {
-            let rev = tx.stamp();
-            let carried = carried_attachments_from_message(tx.read(), msg_id, Some(rev))?;
+            let carried = carried_attachments_from_message(tx.read(), msg_id)?;
             if let DraftStage::Fresh { defaults } = &mut draft.lifecycle.stage {
                 defaults
                     .attachments
@@ -484,51 +516,51 @@ pub(crate) fn complete_waiting_drafts_for_message(
 #[must_use]
 pub(crate) fn merge_attachments(
     existing: Vec<DraftAttachmentItem>,
-    incoming: Vec<DraftAttachment>,
-    incoming_rev: Rev,
-) -> Vec<DraftAttachmentItem> {
+    incoming: &[DraftAttachment],
+    seen: &[String],
+) -> (Vec<DraftAttachmentItem>, Vec<String>) {
     let mut prev_by_id: HashMap<String, (usize, DraftAttachmentItem)> = existing
         .into_iter()
         .enumerate()
         .map(|(i, a)| (a.id.clone(), (i, a)))
         .collect();
     let mut out = Vec::with_capacity(incoming.len());
-    let mut seen = HashSet::with_capacity(incoming.len());
+    let mut dedup = HashSet::with_capacity(incoming.len());
 
     for item in incoming {
-        if !seen.insert(item.id.clone()) {
+        if !dedup.insert(item.id.as_str()) {
             continue;
         }
         if let Some((_, prev)) = prev_by_id.remove(&item.id) {
             out.push(prev);
-        } else {
-            out.push(DraftAttachmentItem {
-                id: item.id,
-                filename: item.filename,
-                mime_type: item.mime_type,
-                size: item.size,
-                path: item.path,
-                source: item.source,
-                gmail_att_id: None,
-                added: None,
-            });
         }
     }
-    let mut late: Vec<_> = prev_by_id
-        .into_values()
-        .filter(|(_, prev)| prev.added.is_some_and(|a| a > incoming_rev))
+    let seen_set: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    let mut unseen = Vec::new();
+    let mut removed = Vec::new();
+    for (idx, prev) in prev_by_id.into_values() {
+        if seen_set.contains(prev.id.as_str()) {
+            removed.push(prev);
+        } else {
+            unseen.push((idx, prev));
+        }
+    }
+    unseen.sort_by_key(|(i, _)| *i);
+    out.extend(unseen.into_iter().map(|(_, prev)| prev));
+    let kept_paths: HashSet<&str> = out.iter().filter_map(|a| a.path.as_deref()).collect();
+    let removed_paths: Vec<String> = removed
+        .into_iter()
+        .filter_map(|a| a.path.filter(|p| !kept_paths.contains(p.as_str())))
         .collect();
-    late.sort_by_key(|(i, _)| *i);
-    out.extend(late.into_iter().map(|(_, prev)| prev));
-    out
+    (out, removed_paths)
 }
 
 pub(crate) fn apply_update_fields(
     draft: &mut DraftRecord,
     fields: DraftFields,
-    incoming_rev: Rev,
+    seen_attachments: &[String],
     now: Millis,
-) {
+) -> Vec<String> {
     if fields.from.is_some() {
         draft.from = fields.from;
     }
@@ -538,10 +570,13 @@ pub(crate) fn apply_update_fields(
     draft.subject = fields.subject;
     draft.body_html = fields.body_html;
     let existing = std::mem::take(&mut draft.attachments);
-    draft.attachments = merge_attachments(existing, fields.attachments, incoming_rev);
+    let (merged, removed_paths) =
+        merge_attachments(existing, &fields.attachments, seen_attachments);
+    draft.attachments = merged;
     draft.snippet = snippet_text(&draft.body_html);
     draft.updated_at = now;
     draft.lifecycle.gmail_change_skipped = false;
+    removed_paths
 }
 
 #[must_use]
@@ -582,6 +617,7 @@ pub(crate) fn validate_sendable(draft: &DraftRecord) -> Result<(), String> {
 }
 
 pub(crate) fn build_draft_mime(
+    files: &DraftFiles,
     draft: &DraftRecord,
     identity: &Identity,
     now: Millis,
@@ -598,7 +634,8 @@ pub(crate) fn build_draft_mime(
         let Some(path) = &att.path else {
             return Err(format!("attachment {} is not downloaded yet", att.filename));
         };
-        let data = fs::read(path)
+        let data = files
+            .read_attachment(&draft.id, path)
             .map_err(|err| format!("attachment {} is missing ({err})", att.filename))?;
         out_atts.push(OutAttachment {
             filename: att.filename.clone(),
@@ -672,17 +709,16 @@ mod tests {
     use crate::model::Addr;
 
     #[test]
-    fn merge_attachments_preserves_server_added_after_client_rev() {
+    fn merge_attachments_preserves_unseen_drops_seen_and_ignores_unknown() {
         let existing = vec![
             DraftAttachmentItem {
                 id: "a1".to_owned(),
-                filename: "old.txt".to_owned(),
+                filename: "removed.txt".to_owned(),
                 mime_type: "text/plain".to_owned(),
                 size: 10,
-                path: Some("/tmp/old.txt".to_owned()),
+                path: Some("/tmp/removed.txt".to_owned()),
                 source: None,
                 gmail_att_id: None,
-                added: Some(Rev(2)),
             },
             DraftAttachmentItem {
                 id: "a2".to_owned(),
@@ -692,20 +728,85 @@ mod tests {
                 path: None,
                 source: Some(AttachmentId(5)),
                 gmail_att_id: None,
-                added: Some(Rev(6)),
+            },
+            DraftAttachmentItem {
+                id: "a3".to_owned(),
+                filename: "kept.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size: 30,
+                path: Some("/tmp/kept.png".to_owned()),
+                source: None,
+                gmail_att_id: None,
             },
         ];
-        let incoming = vec![DraftAttachment {
-            id: "a3".to_owned(),
-            filename: "user.png".to_owned(),
-            mime_type: "image/png".to_owned(),
-            size: 30,
-            path: Some("/tmp/user.png".to_owned()),
-            source: None,
-        }];
-        let merged = merge_attachments(existing, incoming, Rev(4));
+        let incoming = vec![
+            DraftAttachment {
+                id: "a3".to_owned(),
+                filename: "kept.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size: 30,
+            },
+            DraftAttachment {
+                id: "forged".to_owned(),
+                filename: "secret.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size: 99,
+            },
+        ];
+        let seen = vec!["a1".to_owned(), "a3".to_owned()];
+        let (merged, removed_paths) = merge_attachments(existing, &incoming, &seen);
         let ids: Vec<&str> = merged.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["a3", "a2"]);
+        assert_eq!(
+            ids,
+            vec!["a3", "a2"],
+            "keeps requested existing, preserves unseen, drops seen omitted, ignores forged"
+        );
+        assert_eq!(
+            removed_paths,
+            vec!["/tmp/removed.txt"],
+            "returns removed path for cleanup"
+        );
+    }
+
+    #[test]
+    fn read_attachment_rejects_paths_outside_draft_and_attachment_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = DraftFiles::new(dir.path());
+        let draft = DraftId("d1".to_owned());
+        let (_id, stored) = files.store_attachment(&draft, "ok.txt", b"hello").unwrap();
+        assert_eq!(
+            files
+                .read_attachment(&draft, &stored.to_string_lossy())
+                .unwrap(),
+            b"hello",
+            "reads file stored inside draft directory"
+        );
+
+        let outside = dir.path().join("tokens.json");
+        fs::write(&outside, b"secret-token").unwrap();
+        assert!(
+            files
+                .read_attachment(&draft, &outside.to_string_lossy())
+                .is_err(),
+            "rejects sibling file outside draft and attachments directories"
+        );
+
+        let other_draft = DraftId("d2".to_owned());
+        let (_other_id, other_stored) = files
+            .store_attachment(&other_draft, "other.txt", b"private")
+            .unwrap();
+        assert!(
+            files
+                .read_attachment(&draft, &other_stored.to_string_lossy())
+                .is_err(),
+            "rejects attachment belonging to another draft"
+        );
+
+        let traversal = format!("{}/../tokens.json", dir.path().join("drafts/d1").display());
+        assert!(
+            files.read_attachment(&draft, &traversal).is_err(),
+            "rejects parent-dir traversal"
+        );
     }
 
     #[test]

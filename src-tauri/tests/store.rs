@@ -152,3 +152,43 @@ fn open_writer_leaves_locked_database_in_place_and_fails() {
         "opens cleanly once lock releases"
     );
 }
+
+#[test]
+fn read_pool_close_unblocks_and_writer_stop_truncates_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal-shutdown.db");
+    let writer = Writer::start(&db_path, (), |(), _, _| {}, |()| {}).unwrap();
+    let pool = ReadPool::open(&db_path, NonZeroUsize::new(2).unwrap()).unwrap();
+
+    writer
+        .call(Priority::Ui, |tx, ()| {
+            let _ = tx.create_account("a@example.com", "A")?;
+            Ok::<_, StoreError>(())
+        })
+        .wait()
+        .unwrap();
+    assert_eq!(
+        read_accounts(&pool).len(),
+        1,
+        "pool reads committed account"
+    );
+
+    pool.close();
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "Db<'_> requires a higher-ranked closure"
+    )]
+    let closed_read = pool.with(|db| db.rev());
+    assert!(
+        matches!(closed_read, Err(StoreError::ReaderClosed)),
+        "closed ReadPool returns ReaderClosed instead of blocking"
+    );
+
+    writer.stop().wait().unwrap();
+    let wal_path = dir.path().join("wal-shutdown.db-wal");
+    let wal_len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    assert_eq!(
+        wal_len, 0,
+        "WAL file is truncated to zero on clean shutdown"
+    );
+}

@@ -395,7 +395,7 @@ async fn run_listing(
 )]
 async fn fetch_listing_page(
     gmail: &Gmail,
-    pool: &ReadPool,
+    pool: &Arc<ReadPool>,
     account: AccountId,
     query: &RemoteQuery,
     page_token: Option<&PageToken>,
@@ -440,8 +440,10 @@ async fn fetch_listing_page(
             let wire_label = if SystemLabel::is_system_id(label.as_str()) {
                 label
             } else {
+                let label_id = label.clone();
                 let found = pool
-                    .with(|db| db.label_by_id(account, label))
+                    .read(move |db| db.label_by_id(account, &label_id))
+                    .await
                     .ok()
                     .flatten()
                     .and_then(|l| l.gmail_id);
@@ -472,9 +474,12 @@ async fn resolve_or_fetch_hit(
     gmail: &Gmail,
     gtid: &GmailThreadId,
 ) -> Result<Option<ThreadId>, GmailError> {
+    let acct = slot.account;
+    let lookup = gtid.clone();
     if let Some(tid) = slot
         .pool
-        .with(|db| db.thread_by_gmail(slot.account, gtid))
+        .read(move |db| db.thread_by_gmail(acct, &lookup))
+        .await
         .ok()
         .flatten()
     {

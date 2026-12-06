@@ -83,6 +83,7 @@ async function expectLockedDown(frame: Locator): Promise<void> {
   expect(dom).not.toBeNull();
   expect(dom?.charset).toBe('<meta charset="utf-8">');
   expect(dom?.firstInHead).toMatch(/^<meta http-equiv="Content-Security-Policy"/i);
+  expect(dom?.csp).toContain("default-src 'none'");
   expect(dom?.csp).toContain("script-src 'none'");
   expect(dom?.scripts).toBe(0);
   expect(dom?.handlers).toEqual([]);

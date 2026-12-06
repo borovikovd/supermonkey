@@ -75,7 +75,6 @@ async fn fetch_remote_draft(
             path: None,
             source: None,
             gmail_att_id: p.attachment_id,
-            added: None,
         })
         .collect();
     let body = parsed.raw_body.to_draft(&cids);
@@ -114,7 +113,7 @@ async fn list_all_draft_stubs(
     .await
 }
 
-fn should_skip_remote_draft(
+async fn should_skip_remote_draft(
     slot: &AccountSlot,
     stub: &crate::gmail::Draft,
     skip_ids: &HashSet<GmailDraftId>,
@@ -122,27 +121,31 @@ fn should_skip_remote_draft(
     if skip_ids.contains(&stub.id) {
         return (true, None);
     }
+    let acct = slot.account;
+    let stub_id = stub.id.clone();
+    let stub_msg_id = stub.message.as_ref().map(|m| m.id.clone());
     slot.pool
-        .with(|db| {
-            let Some(d) = db.draft_by_gmail(slot.account, &stub.id)? else {
+        .read(move |db| {
+            let Some(d) = db.draft_by_gmail(acct, &stub_id)? else {
                 return Ok::<_, StoreError>((false, None));
             };
-            let msg_matches = stub
-                .message
+            let msg_matches = stub_msg_id
                 .as_ref()
                 .zip(d.lifecycle.gmail_message_id.as_ref())
-                .is_some_and(|(m, gid)| m.id == *gid);
+                .is_some_and(|(m, gid)| m == gid);
             let has_upsert = db.has_draft_upsert(&d.id)?;
             Ok((msg_matches || has_upsert, Some(d.rev)))
         })
+        .await
         .unwrap_or((false, None))
 }
 
-fn load_skip_draft_ids(slot: &AccountSlot) -> HashSet<GmailDraftId> {
+async fn load_skip_draft_ids(slot: &AccountSlot) -> HashSet<GmailDraftId> {
+    let acct = slot.account;
     slot.pool
-        .with(|db| {
-            let mut ids = db.outbox_gmail_draft_ids(slot.account)?;
-            for op in db.all_ops(slot.account)? {
+        .read(move |db| {
+            let mut ids = db.outbox_gmail_draft_ids(acct)?;
+            for op in db.all_ops(acct)? {
                 if op.kind == OpKind::DraftDelete
                     && let Some(gid) = op.gmail_draft_id
                 {
@@ -151,6 +154,7 @@ fn load_skip_draft_ids(slot: &AccountSlot) -> HashSet<GmailDraftId> {
             }
             Ok::<_, StoreError>(ids)
         })
+        .await
         .unwrap_or_default()
 }
 
@@ -159,19 +163,19 @@ pub(crate) async fn reconcile_drafts_with_gmail(
     gmail: &Gmail,
     priority: GmailPriority,
 ) -> Result<Vec<GmailThreadId>, GmailError> {
-    let start_rev = current_rev(&slot.pool);
+    let start_rev = current_rev(&slot.pool).await;
     let remote_stubs = list_all_draft_stubs(gmail, priority).await?;
     let remote_ids: Arc<HashSet<GmailDraftId>> =
         Arc::new(remote_stubs.iter().map(|d| d.id.clone()).collect());
-    let skip_ids = load_skip_draft_ids(slot);
+    let skip_ids = load_skip_draft_ids(slot).await;
 
     let mut missing_threads = Vec::new();
     let mut duplicates_to_delete = Vec::new();
     let acct = slot.account;
 
     for stub in &remote_stubs {
-        let before_rev = current_rev(&slot.pool);
-        let (skip, existing_rev) = should_skip_remote_draft(slot, stub, &skip_ids);
+        let before_rev = current_rev(&slot.pool).await;
+        let (skip, existing_rev) = should_skip_remote_draft(slot, stub, &skip_ids).await;
         if skip {
             continue;
         }
@@ -220,7 +224,7 @@ pub(crate) async fn reload_single_draft_from_gmail(
     gmail_draft_id: &GmailDraftId,
     priority: GmailPriority,
 ) {
-    let before_rev = current_rev(&slot.pool);
+    let before_rev = current_rev(&slot.pool).await;
     let Ok(Some(remote)) = fetch_remote_draft(gmail, gmail_draft_id, priority).await else {
         return;
     };
@@ -492,7 +496,12 @@ async fn fetch_carried_attachment(
 ) -> Result<Option<Result<Vec<u8>, String>>, GmailError> {
     match source {
         CarriedSource::MessageAttachment(aid) => {
-            let Some((_, gmid, rec)) = slot.pool.with(|db| db.attachment(aid)).ok().flatten()
+            let Some((_, gmid, rec)) = slot
+                .pool
+                .read(move |db| db.attachment(aid))
+                .await
+                .ok()
+                .flatten()
             else {
                 return Ok(None);
             };
@@ -519,13 +528,39 @@ async fn fetch_carried_attachment(
     }
 }
 
+async fn store_carried_bytes(
+    slot: &AccountSlot,
+    draft_id: &DraftId,
+    att_id: String,
+    filename: String,
+    fetched: Vec<u8>,
+) -> Option<String> {
+    let files = slot.files.clone();
+    let did = draft_id.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        let clean = sanitize_filename(&filename);
+        files.store_carried(&did, &att_id, &clean, &fetched)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)?;
+    Some(stored.to_string_lossy().into_owned())
+}
+
 pub(crate) async fn download_carried_draft_attachments(
     slot: &AccountSlot,
     gmail: &Gmail,
     draft_id: &DraftId,
     priority: GmailPriority,
 ) -> Result<(), GmailError> {
-    let Some(draft) = slot.pool.with(|db| db.draft(draft_id)).ok().flatten() else {
+    let lookup = draft_id.clone();
+    let Some(draft) = slot
+        .pool
+        .read(move |db| db.draft(&lookup))
+        .await
+        .ok()
+        .flatten()
+    else {
         return Ok(());
     };
     if draft.account != slot.account {
@@ -541,12 +576,10 @@ pub(crate) async fn download_carried_draft_attachments(
         match fetch_carried_attachment(slot, gmail, &draft, source, priority).await? {
             Some(Err(existing_path)) => downloaded.push((att_id, existing_path)),
             Some(Ok(fetched)) => {
-                let clean = sanitize_filename(&filename);
-                if let Ok(path) = slot
-                    .files
-                    .store_carried(draft_id, &att_id, &clean, &fetched)
+                if let Some(path) =
+                    store_carried_bytes(slot, draft_id, att_id.clone(), filename, fetched).await
                 {
-                    downloaded.push((att_id, path.to_string_lossy().into_owned()));
+                    downloaded.push((att_id, path));
                 }
             }
             None => {}
@@ -620,7 +653,14 @@ async fn execute_draft_upsert(
         return classify_error(slot, op.id, err).await;
     }
 
-    let Some(draft) = slot.pool.with(|db| db.draft(draft_id)).ok().flatten() else {
+    let lookup = draft_id.clone();
+    let Some(draft) = slot
+        .pool
+        .read(move |db| db.draft(&lookup))
+        .await
+        .ok()
+        .flatten()
+    else {
         delete_op_now(slot, op.id).await;
         return OpOutcome::Done;
     };
@@ -773,14 +813,23 @@ pub(super) async fn write_draft_to_gmail(
     draft: &DraftRecord,
     priority: GmailPriority,
 ) -> Result<(GmailDraftId, Option<GmailMessageId>, Option<GmailThreadId>), WriteDraftError> {
+    let acct = slot.account;
     let identity = slot
         .pool
-        .with(|db| Ok::<_, StoreError>(db.account(slot.account)?.map(AccountRecord::into_identity)))
+        .read(move |db| Ok::<_, StoreError>(db.account(acct)?.map(AccountRecord::into_identity)))
+        .await
         .ok()
         .flatten()
         .ok_or_else(|| WriteDraftError::Build("account missing".to_owned()))?;
-    let raw =
-        build_draft_mime(draft, &identity, slot.clock.now()).map_err(WriteDraftError::Build)?;
+    let files = slot.files.clone();
+    let draft_for_mime = draft.clone();
+    let now = slot.clock.now();
+    let raw = tokio::task::spawn_blocking(move || {
+        build_draft_mime(&files, &draft_for_mime, &identity, now)
+    })
+    .await
+    .map_err(|err| WriteDraftError::Build(err.to_string()))?
+    .map_err(WriteDraftError::Build)?;
     let thread_id = draft.lifecycle.gmail_thread_id.as_ref();
 
     let resolved = match draft.lifecycle.next_gmail_write() {

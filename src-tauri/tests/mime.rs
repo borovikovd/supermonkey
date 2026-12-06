@@ -100,6 +100,35 @@ fn sanitizer_strips_hostile_vectors_and_keeps_safe_mail_formatting() {
     assert!(text.contains("Hello"));
 }
 
+#[test]
+fn sanitizer_strips_css_import_rules_including_escapes_and_comments() {
+    let html = concat!(
+        "<style>",
+        r#"@import "https://evil.test/a.css";"#,
+        r#"@import "https://evil.test/a;b.css";"#,
+        r#"@import url(https://evil.test/b.css) screen;"#,
+        r#"@\69 mport "https://evil.test/c.css";"#,
+        r#"@/*x*/import "https://evil.test/d.css";"#,
+        "p { color: red; }",
+        "</style><p>Safe</p>",
+    );
+    let clean = sanitize_html(html, &CidImages::new());
+    let lower = clean.to_ascii_lowercase();
+    assert!(
+        !lower.contains("@import"),
+        "all @import rules stripped: {clean}"
+    );
+    assert!(
+        !lower.contains("evil.test"),
+        "imported URLs stripped: {clean}"
+    );
+    assert!(
+        clean.contains("color: red"),
+        "benign CSS rules preserved: {clean}"
+    );
+    assert!(clean.contains("Safe"), "body text preserved: {clean}");
+}
+
 fn wire_header(name: &str, value: &str) -> WireHeader {
     WireHeader {
         name: name.to_owned(),

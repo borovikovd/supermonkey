@@ -546,6 +546,32 @@ impl Db<'_> {
         )
     }
 
+    pub fn all_live_attachment_paths(self) -> Result<HashSet<String>, StoreError> {
+        let mut live: HashSet<String> = self
+            .all(
+                "SELECT local_path FROM attachments WHERE local_path IS NOT NULL",
+                [],
+                "list all live attachment paths",
+                |r| r.get::<_, String>(0),
+            )?
+            .into_iter()
+            .collect();
+        let draft_atts: Vec<Vec<super::DraftAttachmentItem>> = self.all(
+            "SELECT attachments FROM drafts",
+            [],
+            "list draft attachment paths",
+            |r| json_col(r, 0),
+        )?;
+        for list in draft_atts {
+            for att in list {
+                if let Some(path) = att.path {
+                    live.insert(path);
+                }
+            }
+        }
+        Ok(live)
+    }
+
     pub fn sender_inbox_threads(
         self,
         account: AccountId,
@@ -829,7 +855,7 @@ impl WriteTx<'_> {
     }
 
     fn replace_attachments(
-        &self,
+        &mut self,
         msg_id: MessageId,
         attachments: &[NewAttachment],
     ) -> Result<(), StoreError> {
@@ -840,14 +866,21 @@ impl WriteTx<'_> {
             .map(|a| (a.part_id, a.local_path))
             .collect();
         let keep: HashSet<&str> = attachments.iter().map(|a| a.part_id.as_str()).collect();
-        for old_part in existing.keys() {
+        let mut removed_paths = Vec::new();
+        for (old_part, old_path) in &existing {
             if !keep.contains(old_part.as_str()) {
                 self.read().execute(
                     "DELETE FROM attachments WHERE message_id = ?1 AND part_id = ?2",
                     params![msg_id, old_part],
                     "delete removed attachment",
                 )?;
+                if let Some(path) = old_path {
+                    removed_paths.push(path.clone());
+                }
             }
+        }
+        if !removed_paths.is_empty() {
+            self.record().removed_attachment_files.extend(removed_paths);
         }
         for att in attachments {
             let local_path = att
@@ -925,6 +958,12 @@ impl WriteTx<'_> {
             return Ok(None);
         };
         let rev = self.stamp();
+        let att_paths: Vec<String> = self.read().all(
+            "SELECT local_path FROM attachments WHERE message_id = ?1 AND local_path IS NOT NULL",
+            [msg_id],
+            "list deleted message attachment files",
+            |r| r.get(0),
+        )?;
         let target_drafts: Vec<DraftId> = self.read().all(
             "SELECT id FROM drafts WHERE target_message_id = ?1",
             [msg_id],
@@ -941,6 +980,9 @@ impl WriteTx<'_> {
             [msg_id],
             "delete message",
         )?;
+        if !att_paths.is_empty() {
+            self.record().removed_attachment_files.extend(att_paths);
+        }
         for did in target_drafts {
             self.read().execute(
                 "UPDATE drafts SET rev = ?2 WHERE id = ?1",
@@ -959,6 +1001,12 @@ impl WriteTx<'_> {
             return Ok(());
         };
         let rev = self.stamp();
+        let att_paths: Vec<String> = self.read().all(
+            "SELECT a.local_path FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id = ?1 AND a.local_path IS NOT NULL",
+            [id],
+            "list deleted thread attachment files",
+            |r| r.get(0),
+        )?;
         let drafts: Vec<DraftId> = self.read().all(
             "SELECT id FROM drafts WHERE thread_id = ?1",
             [id],
@@ -972,6 +1020,9 @@ impl WriteTx<'_> {
         )?;
         self.read()
             .execute("DELETE FROM threads WHERE id = ?1", [id], "delete thread")?;
+        if !att_paths.is_empty() {
+            self.record().removed_attachment_files.extend(att_paths);
+        }
         for did in drafts {
             self.read().execute(
                 "UPDATE drafts SET rev = ?2 WHERE id = ?1",

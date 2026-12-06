@@ -261,11 +261,17 @@ function takePendingSave(draft: string, commit: boolean): UpdateSave | null {
   if (commit) mountedComposer(draft)?.commitTyped();
   const entry = useCompose.getState().drafts[draft];
   if (!entry?.dirty) return null;
-  let save: UpdateSave = { type: "update", fields: entry.fields, rev: entry.rev };
+  let save: UpdateSave = {
+    type: "update",
+    fields: entry.fields,
+    seenAttachments: entry.seenIds,
+  };
   if (!entry.loaded) {
     const first = loadedDraft(draft);
     if (!first || first.gone) return null;
-    save = { type: "update", fields: withLoaded(entry.fields, first), rev: first.rev };
+    const fields = withLoaded(entry.fields, first);
+    const seen = new Set([...entry.seenIds, ...fields.attachments.map((a) => a.id)]);
+    save = { type: "update", fields, seenAttachments: [...seen] };
   }
   clearSaveTimer(draft);
   patchDraft(draft, (e) => ({ ...e, dirty: false }));
@@ -330,8 +336,17 @@ export function attachFiles(draft: string, files: File[]) {
 function deliver(draft: string, added: DraftAttachment[]) {
   if (gone.has(draft)) return;
   const cur = useCompose.getState().drafts[draft];
-  if (cur) updateDraft(draft, { attachments: [...cur.fields.attachments, ...added] });
-  else
+  if (cur) {
+    const seen = new Set(cur.seenIds);
+    const fresh = added.filter((a) => !seen.has(a.id));
+    if (fresh.length === 0) return;
+    for (const a of fresh) seen.add(a.id);
+    patchDraft(draft, (e) => ({
+      ...e,
+      seenIds: [...seen],
+      fields: { ...e.fields, attachments: [...e.fields.attachments, ...fresh] },
+    }));
+  } else
     toast.error(
       `Couldn't attach ${added.map((a) => a.filename).join(", ")}: the draft closed before it was in`,
     );

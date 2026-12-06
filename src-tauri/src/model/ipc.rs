@@ -60,7 +60,7 @@ macro_rules! commands {
     ($(
         $command:ident { $($(#[$attr:meta])* $arg:ident: $ty:ty),* $(,)? } -> $reply:ty;
     )+) => {
-        #[derive(Deserialize, TS)]
+        #[derive(Serialize, Deserialize, TS)]
         #[serde(tag = "command", content = "args", rename_all = "snake_case")]
         #[ts(export)]
         pub enum Command {
@@ -72,8 +72,9 @@ macro_rules! commands {
             )+
         }
 
-        #[derive(TS)]
-        #[ts(export, tag = "command", content = "reply", rename_all = "snake_case")]
+        #[derive(Deserialize, TS)]
+        #[serde(tag = "command", content = "reply", rename_all = "snake_case")]
+        #[ts(export)]
         pub enum CommandReply {
             $(
                 $command($reply),

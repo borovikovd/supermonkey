@@ -336,6 +336,8 @@ fn cow_replace(s: Cow<'_, str>, f: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'_,
 fn sanitize_css(css: &str) -> Cow<'_, str> {
     static COMMENT_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").ok());
+    static IMPORT_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)@import\b(?:[^;{}'"]|'[^']*'|"[^"]*")*(?:;|$)"#).ok());
     static URL_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?is)url\s*\(([^)]*)\)").ok());
     static EXPR_RE: LazyLock<Option<Regex>> =
@@ -344,6 +346,9 @@ fn sanitize_css(css: &str) -> Cow<'_, str> {
     let mut out = html_escape::decode_html_entities(css);
     out = cow_replace(out, decode_css_escapes);
     if let Some(re) = COMMENT_RE.as_ref() {
+        out = cow_replace(out, |s| re.replace_all(s, ""));
+    }
+    if let Some(re) = IMPORT_RE.as_ref() {
         out = cow_replace(out, |s| re.replace_all(s, ""));
     }
     if let Some(re) = URL_RE.as_ref() {

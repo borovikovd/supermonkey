@@ -33,6 +33,10 @@ pub(crate) enum Effect {
         email: String,
     },
     RemoveDraftFiles(DraftId),
+    RemoveDraftFilePaths {
+        draft: DraftId,
+        paths: Vec<String>,
+    },
     RemoveAttachmentFiles(Vec<String>),
     EnsureDraftAttachments {
         account: AccountId,

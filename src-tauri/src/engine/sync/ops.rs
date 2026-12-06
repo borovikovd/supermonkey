@@ -90,9 +90,11 @@ pub(crate) async fn run_op_worker(
                 drop(guard);
                 return;
             }
+            let acct = slot.account;
             let Some(op) = slot
                 .pool
-                .with(|db| db.next_op(slot.account, queue))
+                .read(move |db| db.next_op(acct, queue))
+                .await
                 .ok()
                 .flatten()
             else {
@@ -162,7 +164,7 @@ async fn execute_modify_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> 
         return OpOutcome::Done;
     };
     let Some((add_wire, remove_wire)) =
-        resolve_wire_labels(&slot.pool, slot.account, &payload.add, &payload.remove)
+        resolve_wire_labels(&slot.pool, slot.account, &payload.add, &payload.remove).await
     else {
         delete_op_now(slot, op.id).await;
         return OpOutcome::Done;
@@ -342,13 +344,13 @@ fn revert_thread_change(
     Ok(())
 }
 
-fn resolve_wire_labels(
-    pool: &ReadPool,
+async fn resolve_wire_labels(
+    pool: &Arc<ReadPool>,
     account: AccountId,
     add: &[LabelId],
     remove: &[LabelId],
 ) -> Option<(Vec<LabelId>, Vec<LabelId>)> {
-    let labels = pool.with(|db| db.labels(account)).ok()?;
+    let labels = pool.read(move |db| db.labels(account)).await.ok()?;
     let map: HashMap<LabelId, Option<LabelId>> =
         labels.into_iter().map(|l| (l.id, l.gmail_id)).collect();
     let translate = |list: &[LabelId]| -> Vec<LabelId> {

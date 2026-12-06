@@ -31,8 +31,6 @@ pub struct DraftAttachmentItem {
     pub source: Option<AttachmentId>,
     #[serde(default)]
     pub gmail_att_id: Option<GmailAttachmentId>,
-    #[serde(default)]
-    pub added: Option<Rev>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
