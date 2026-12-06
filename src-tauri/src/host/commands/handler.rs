@@ -1,0 +1,48 @@
+use tauri::Runtime;
+
+use super::{app, drafts, mail, reads, settings};
+
+pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        app::connect,
+        app::open_url,
+        app::quit_now,
+        app::perf_report,
+        reads::get_app_state,
+        reads::get_account_summary,
+        reads::get_list,
+        reads::watch_listing,
+        reads::unwatch_listing,
+        reads::more_results,
+        reads::get_conversation,
+        reads::close_conversation,
+        reads::fetch_rows,
+        reads::get_bodies,
+        reads::autocomplete,
+        reads::snooze_options,
+        reads::sender_threads,
+        mail::modify_threads,
+        mail::create_label,
+        mail::undo,
+        mail::unsubscribe,
+        mail::block,
+        mail::blocked_senders,
+        mail::unblock,
+        mail::open_attachment,
+        drafts::open_draft,
+        drafts::get_draft,
+        drafts::save_draft,
+        drafts::close_composer,
+        drafts::send_draft,
+        drafts::discard_draft,
+        drafts::add_attachment,
+        drafts::close_toast,
+        settings::ack_notice,
+        settings::set_setting,
+        settings::pin_split,
+        settings::save_splits,
+        settings::add_account,
+        settings::sign_in_again,
+        settings::remove_account,
+    ]
+}

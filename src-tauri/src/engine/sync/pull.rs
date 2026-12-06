@@ -14,8 +14,8 @@ use crate::model::{GmailMessageId, GmailThreadId, HistoryId, SyncStatus, SystemL
 use super::super::events::{Effect, NewMailAlert};
 use super::drafts::reconcile_drafts_with_gmail;
 use super::ingest::{IngestOpts, IngestResult, fetch_and_ingest_thread, sighting_from_wire};
+use super::manager::paginate;
 use super::ops::wait_kick;
-use super::paginate;
 use super::queue::{FetchPriority, FetchReq};
 use super::worker::{AccountSlot, refresh_labels_and_send_as, refresh_labels_guarded};
 

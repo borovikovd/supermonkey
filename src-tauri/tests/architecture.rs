@@ -109,8 +109,8 @@ fn module_and_external_crate_boundaries_hold() {
                 rel == "host/web.rs"
                     || top == "testkit"
                     || rel == "bin/e2e_server.rs"
-                    || rel == "host/mod.rs",
-                "axum may only be used in host/web.rs, host/mod.rs dev bridge, testkit/, or e2e_server (found in {rel})"
+                    || rel == "host/app.rs",
+                "axum may only be used in host/web.rs, host/app.rs dev bridge, testkit/, or e2e_server (found in {rel})"
             );
         }
 
@@ -159,7 +159,7 @@ fn module_and_external_crate_boundaries_hold() {
                     "engine/ must use async ReadPool::read instead of blocking pool.with (found in {rel})"
                 );
             }
-            "host" if rel != "host/mod.rs" => {
+            "host" if rel != "host/app.rs" => {
                 for forbidden in ["mime", "gmail", "db", "testkit"] {
                     assert!(
                         !mentions_module(prod, forbidden),
@@ -208,13 +208,13 @@ fn tauri_commands_match_ipc_command_table() {
     ipc_names.sort();
     assert!(!ipc_names.is_empty(), "model/ipc.rs must declare commands");
 
-    let mod_src = fs::read_to_string(src_root.join("host/commands/mod.rs"))
-        .expect("read host/commands/mod.rs");
-    let handler_block = mod_src
+    let handler_src = fs::read_to_string(src_root.join("host/commands/handler.rs"))
+        .expect("read host/commands/handler.rs");
+    let handler_block = handler_src
         .split("tauri::generate_handler![")
         .nth(1)
         .and_then(|s| s.split(']').next())
-        .expect("tauri::generate_handler! in host/commands/mod.rs");
+        .expect("tauri::generate_handler! in host/commands/handler.rs");
     let mut handler_names: Vec<String> = handler_block
         .lines()
         .map(str::trim)
@@ -252,4 +252,109 @@ fn tauri_commands_match_ipc_command_table() {
         defined_names, ipc_names,
         "#[tauri::command] functions in host/commands/ must match model/ipc.rs Command variants 1-to-1"
     );
+}
+
+fn skip_balanced(s: &str, open: char, close: char) -> Option<&str> {
+    let mut chars = s.chars();
+    if chars.next() != Some(open) {
+        return None;
+    }
+    let mut depth = 1usize;
+    while let Some(ch) = chars.next() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(chars.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn strip_visibility(s: &str) -> (&str, bool) {
+    let Some(rest) = s.strip_prefix("pub") else {
+        return (s, false);
+    };
+    if rest.starts_with('(') {
+        let after = skip_balanced(rest, '(', ')').unwrap_or(rest);
+        (after.trim_start(), true)
+    } else if rest.starts_with(char::is_whitespace) {
+        (rest.trim_start(), true)
+    } else {
+        (s, false)
+    }
+}
+
+fn consume_reexport_item<'a>(rest: &'a str, rel: &str) -> Result<&'a str, String> {
+    let mut cur = rest.trim_start();
+    while let Some(after_hash) = cur.strip_prefix('#') {
+        let bracketed = after_hash.trim_start();
+        let Some(after_attr) = skip_balanced(bracketed, '[', ']') else {
+            return Err(format!("unterminated attribute in {rel}"));
+        };
+        cur = after_attr.trim_start();
+    }
+    let (after_vis, is_pub) = strip_visibility(cur);
+    if let Some(after_mod) = after_vis.strip_prefix("mod")
+        && after_mod.starts_with(char::is_whitespace)
+    {
+        let after_name = after_mod
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .trim_start();
+        if let Some(next) = after_name.strip_prefix(';') {
+            return Ok(next);
+        }
+        return Err(format!(
+            "{rel} must only declare external `mod name;` submodules (no inline `mod {{ ... }}`)"
+        ));
+    }
+    if is_pub
+        && let Some(after_use) = after_vis.strip_prefix("use")
+        && after_use.starts_with(char::is_whitespace)
+    {
+        let mut depth = 0usize;
+        for (idx, ch) in after_use.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => return Ok(&after_use[idx + 1..]),
+                _ => {}
+            }
+        }
+        return Err(format!("unterminated `use` re-export in {rel}"));
+    }
+    let snippet: String = cur.chars().take(48).collect();
+    Err(format!(
+        "{rel} must contain only `mod` declarations and `pub use` re-exports (found: {snippet:?})"
+    ))
+}
+
+#[test]
+fn mod_rs_files_only_declare_and_reexport() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mod_files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("mod.rs"))
+        .collect();
+    assert!(!mod_files.is_empty(), "src/ must contain mod.rs files");
+
+    for path in mod_files {
+        let rel = path
+            .strip_prefix(&src_root)
+            .expect("path inside src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&path).expect("read mod.rs");
+        let mut rest = text.trim_start();
+        while !rest.is_empty() {
+            let next = consume_reexport_item(rest, &rel);
+            assert!(next.is_ok(), "{}", next.err().unwrap_or_default());
+            rest = next.unwrap_or("").trim_start();
+        }
+    }
 }

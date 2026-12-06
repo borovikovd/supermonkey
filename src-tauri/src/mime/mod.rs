@@ -16,7 +16,3 @@ pub use parse::{
     decode_base64_lenient, decode_encoded_words, is_valid_email, parse_address_list, parse_message,
 };
 pub use unsubscribe::{ListUnsubscribe, Mailto, list_unsubscribe};
-
-pub(crate) fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}

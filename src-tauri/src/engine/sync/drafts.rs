@@ -21,8 +21,8 @@ use super::super::drafts::{
 use super::super::events::Effect;
 use super::super::writer_state::{DraftOpPayload, DraftOpPayloadRef, WriterState};
 use super::ingest::{current_rev, resolve_cid_images};
+use super::manager::paginate;
 use super::ops::{OpOutcome, classify_error, delete_op_now};
-use super::paginate;
 use super::worker::AccountSlot;
 
 #[derive(Debug)]

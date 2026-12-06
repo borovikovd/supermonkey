@@ -10,7 +10,8 @@ use crate::model::{
 };
 
 use super::sql::{id_list, json_col, to_json};
-use super::{CachedRouting, Db, StoreError, Table, WriteTx};
+use super::tx::CachedRouting;
+use super::{Db, StoreError, Table, WriteTx};
 
 macro_rules! thread_row_cols {
     () => {

@@ -6,7 +6,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use regex::Regex;
 
-use super::collapse_whitespace;
 use super::outgoing::InlinePart;
 use super::parse::{decode_base64_lenient, normalize_cid};
 
@@ -391,6 +390,10 @@ fn decode_css_escapes(input: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[must_use]

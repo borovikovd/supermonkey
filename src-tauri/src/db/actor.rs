@@ -14,7 +14,8 @@ use tokio::sync::oneshot;
 
 use crate::model::Rev;
 
-use super::{Commit, Db, Finished, StoreError, WriteTx, open_reader, open_writer};
+use super::tx::Finished;
+use super::{Commit, Db, StoreError, WriteTx, open_reader, open_writer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Priority {
