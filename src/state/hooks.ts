@@ -1,0 +1,131 @@
+import { useEffect, useMemo, useState } from "react";
+
+import type {
+  AccountSummary,
+  AppState,
+  ConversationData,
+  DraftState,
+  ListQuery,
+} from "../api/types";
+import { useChrome } from "./chrome";
+import { applyConvOverlay, applyListOverlay, listQueryKey, type ListView } from "./optimistic";
+import {
+  EMPTY_LIST_SNAP,
+  convKey,
+  listQuery,
+  unwatchAccount,
+  unwatchConversation,
+  unwatchList,
+  useQueries,
+  watchAccount,
+  watchConversation,
+  watchList,
+} from "./queries";
+
+export function useWatchAccount(account: number) {
+  useEffect(() => {
+    watchAccount(account);
+    return () => unwatchAccount(account);
+  }, [account]);
+}
+
+export function useWatchList(query: ListQuery | null) {
+  const [stable, setStable] = useState(query);
+  const k = query ? listQueryKey(query) : null;
+  if (k !== (stable ? listQueryKey(stable) : null)) setStable(query);
+  useEffect(() => {
+    if (!stable) return;
+    watchList(stable);
+    return () => unwatchList(stable);
+  }, [stable]);
+}
+
+export function useWatchConversation(thread: number, trashMode: boolean, open: boolean) {
+  useEffect(() => {
+    watchConversation(thread, trashMode, open);
+    return () => unwatchConversation(thread, trashMode, open);
+  }, [thread, trashMode, open]);
+}
+
+export const useAppState = (): AppState | null => useQueries((s) => s.app);
+export const useNeedsSignin = (account: number | null): boolean =>
+  useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.needsSignin ?? false);
+export const useSummary = (account: number | null): AccountSummary | null =>
+  useQueries((s) => (account === null ? null : (s.accounts[account] ?? null)));
+export const useDraft = (draft: string | null): DraftState | null =>
+  useQueries((s) => (draft === null ? null : (s.drafts[draft] ?? null)));
+
+export function useConversation(
+  thread: number | null,
+  trashMode: boolean,
+): ConversationData | null {
+  const ck = thread === null ? null : convKey(thread, trashMode);
+  const data = useQueries((s) => (ck ? (s.conversations[ck] ?? null) : null));
+  const pending = useQueries((s) => s.pending);
+  return useMemo(() => applyConvOverlay(data, pending), [data, pending]);
+}
+
+export function useCurrent() {
+  const account = useChrome((s) => s.account);
+  const cur = useChrome((s) => (s.account === null ? null : s.perAccount[s.account]));
+  return { account, cur };
+}
+
+export function useListView(query: ListQuery | null): ListView & {
+  loaded: boolean;
+  searching: boolean;
+  needsGmail: boolean;
+  terms: string[];
+  more: boolean;
+  oldestHit: string | null;
+  listKey?: string;
+  query?: ListQuery;
+} {
+  const lk = query ? listQueryKey(query) : null;
+  const list = useQueries((s) => (lk ? s.lists[lk] : undefined));
+  const rows = useQueries((s) => s.rows);
+  const pending = useQueries((s) => s.pending);
+  const removals = useQueries((s) => s.removals);
+  return useMemo(() => {
+    if (!lk || !list) {
+      return { ...EMPTY_LIST_SNAP, ids: [], rows: {}, loaded: false };
+    }
+    return {
+      ...applyListOverlay(lk, list, rows, pending, removals),
+      loaded: list.loaded,
+      searching: list.searching,
+      needsGmail: list.needsGmail,
+      terms: list.terms,
+      more: list.more,
+      oldestHit: list.oldestHit,
+      listKey: lk,
+      query: list.key,
+    };
+  }, [lk, list, rows, pending, removals]);
+}
+
+export function useCurrentList() {
+  const { account, cur } = useCurrent();
+  return useListView(account !== null && cur ? listQuery(account, cur.where) : null);
+}
+
+export function useSplitCounts() {
+  const { account } = useCurrent();
+  const summary = useSummary(account);
+  const list = useCurrentList();
+  const forced = useChrome((s) => s.forcedSplit);
+  return useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const e of list.ids)
+      if (e.split !== null) counts.set(e.split, (counts.get(e.split) ?? 0) + 1);
+    return (summary?.splits ?? [])
+      .filter((s) => s.enabled || s.kind === "other")
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        hideWhenEmpty: s.hideWhenEmpty,
+        count: counts.get(s.id) ?? 0,
+      }))
+      .filter((s) => s.count > 0 || !s.hideWhenEmpty || s.id === forced);
+  }, [list.ids, summary, forced]);
+}

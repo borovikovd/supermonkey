@@ -3,12 +3,8 @@ import { useShallow } from "zustand/react/shallow";
 
 import { later } from "../../api/client";
 import { useChrome } from "../../state/chrome";
-import {
-  listShowsTrash,
-  unwatchConversation,
-  visibleIds,
-  watchConversation,
-} from "../../state/queries";
+import { unwatchConversation, watchConversation } from "../../state/queries";
+import { listShowsTrash, visibleIds } from "../../state/selectors";
 
 type Held = { thread: number; trashMode: boolean };
 

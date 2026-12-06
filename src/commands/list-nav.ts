@@ -2,7 +2,8 @@ import { fetchRows } from "../api/client";
 import type { ConversationData } from "../api/types";
 import { focusOf, formerNeighbor, highlight, openConversation, visibleSplits } from "./navigation";
 import { toggled, useChrome } from "../state/chrome";
-import { currentListView, currentView, putRows, rowOf, visibleIds } from "../state/queries";
+import { putRows } from "../state/queries";
+import { currentListView, currentView, rowOf, visibleIds } from "../state/selectors";
 import { blocks } from "../state/folds";
 
 const chrome = () => useChrome.getState();

@@ -36,7 +36,8 @@ import {
 } from "../../commands/table";
 import { closePalette, goTo, switchAccount } from "../../commands/navigation";
 import { useChrome, type PaletteMode } from "../../state/chrome";
-import { rowOf, useAppState, useCurrent, useSummary } from "../../state/queries";
+import { useAppState, useCurrent, useSummary } from "../../state/hooks";
+import { rowOf } from "../../state/selectors";
 import { reportSignIn } from "../../state/auth";
 
 type Item = { id: string; label: string; keys?: string[]; run: () => void };

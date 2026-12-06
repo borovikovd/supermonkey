@@ -10,7 +10,7 @@ import {
   useCurrentList,
   useSplitCounts,
   useSummary,
-} from "../../state/queries";
+} from "../../state/hooks";
 import { viewTitle } from "../../state/views";
 import { CommandButton } from "../../components/CommandButton";
 import { countLabel } from "../../components/format";

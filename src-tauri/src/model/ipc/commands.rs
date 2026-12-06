@@ -4,21 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use super::{
-    AccountId, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId, Rev, SplitId,
-    ThreadId, UndoEntryId,
+use crate::model::{
+    AccountId, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId, PinKind, Rev,
+    SplitId, ThreadId, UndoEntryId,
 };
 
-pub use super::wire::{
-    AccountInfo, AccountSummary, AppState, AttachmentInfo, BlockResult, BlockedSender,
-    BlockedSenders, ContactSuggestion, ConversationData, DbChanged, DraftAttachment, DraftFields,
-    DraftSave, DraftState, DraftSummary, GlobalSettings, LabelInfo, LaunchInfo, ListEntry,
-    ListQuery, ListRow, ListSnapshot, MessageAddr, MessageBody, MessageSummary, ModifyAction,
-    Notice, OutboxRow, SendAs, Setting, SnoozeChange, SnoozeChoice, SplitInfo, UndoEntryInfo,
-    Unsubscribed, avatar_hue,
-};
-pub use super::{
-    Addr, DraftKind, ModifyKind, NoticeKind, OutboxState, PinKind, SplitKind, SyncStatus, View,
+use super::wire::{
+    AccountSummary, AppState, BlockResult, BlockedSenders, ContactSuggestion, ConversationData,
+    DbChanged, DraftAttachment, DraftSave, DraftState, LaunchInfo, ListQuery, ListRow,
+    ListSnapshot, MessageBody, ModifyAction, Setting, SnoozeChoice, SplitInfo, Unsubscribed,
 };
 
 macro_rules! impl_ts_primitive {

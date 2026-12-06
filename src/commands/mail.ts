@@ -12,19 +12,9 @@ import {
 import type { ListRow, ModifyAction, ModifyKind, PinKind } from "../api/types";
 import { moveOn, openPalette } from "./navigation";
 import { useChrome } from "../state/chrome";
-import {
-  currentRows,
-  currentView,
-  putRows,
-  runCreateLabel,
-  runModify,
-  runPinSplit,
-  runUndo,
-  undoTarget,
-  useQueries,
-  viewLabel,
-  visibleIds,
-} from "../state/queries";
+import { runCreateLabel, runModify, runPinSplit, runUndo } from "../state/mutations";
+import { putRows, undoTarget, useQueries, viewLabel } from "../state/queries";
+import { currentRows, currentView, visibleIds } from "../state/selectors";
 import { reportSignIn } from "../state/auth";
 
 export function targetsOf(

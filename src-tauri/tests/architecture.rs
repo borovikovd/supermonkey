@@ -187,15 +187,37 @@ fn pascal_to_snake(name: &str) -> String {
     out
 }
 
+fn defined_tauri_command_names(src_root: &Path) -> Vec<String> {
+    let mut cmd_files = Vec::new();
+    collect_rs_files(&src_root.join("host/commands"), &mut cmd_files);
+    let mut defined_names = Vec::new();
+    for file in cmd_files {
+        let text = fs::read_to_string(&file).expect("read command file");
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().starts_with("#[tauri::command")
+                && let Some(fn_line) = lines.get(i + 1)
+                && let Some(after_fn) = fn_line.split("fn ").nth(1)
+                && let Some((name, _)) = after_fn.split_once('(')
+            {
+                defined_names.push(name.trim().to_owned());
+            }
+        }
+    }
+    defined_names.sort();
+    defined_names
+}
+
 #[test]
 fn tauri_commands_match_ipc_command_table() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let ipc_src = fs::read_to_string(src_root.join("model/ipc.rs")).expect("read model/ipc.rs");
+    let ipc_src = fs::read_to_string(src_root.join("model/ipc/commands.rs"))
+        .expect("read model/ipc/commands.rs");
     let block = ipc_src
         .split("commands! {")
         .nth(1)
         .and_then(|s| s.split("\n}").next())
-        .expect("commands! block in model/ipc.rs");
+        .expect("commands! block in model/ipc/commands.rs");
     let mut ipc_names = Vec::new();
     for line in block.lines() {
         let trimmed = line.trim();
@@ -206,7 +228,10 @@ fn tauri_commands_match_ipc_command_table() {
         }
     }
     ipc_names.sort();
-    assert!(!ipc_names.is_empty(), "model/ipc.rs must declare commands");
+    assert!(
+        !ipc_names.is_empty(),
+        "model/ipc/commands.rs must declare commands"
+    );
 
     let handler_src = fs::read_to_string(src_root.join("host/commands/handler.rs"))
         .expect("read host/commands/handler.rs");
@@ -228,29 +253,12 @@ fn tauri_commands_match_ipc_command_table() {
 
     assert_eq!(
         handler_names, ipc_names,
-        "tauri::generate_handler! must match model/ipc.rs Command variants 1-to-1"
+        "tauri::generate_handler! must match model/ipc/commands.rs Command variants 1-to-1"
     );
-
-    let mut cmd_files = Vec::new();
-    collect_rs_files(&src_root.join("host/commands"), &mut cmd_files);
-    let mut defined_names = Vec::new();
-    for file in cmd_files {
-        let text = fs::read_to_string(&file).expect("read command file");
-        let lines: Vec<&str> = text.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            if line.trim().starts_with("#[tauri::command")
-                && let Some(fn_line) = lines.get(i + 1)
-                && let Some(after_fn) = fn_line.split("fn ").nth(1)
-                && let Some((name, _)) = after_fn.split_once('(')
-            {
-                defined_names.push(name.trim().to_owned());
-            }
-        }
-    }
-    defined_names.sort();
     assert_eq!(
-        defined_names, ipc_names,
-        "#[tauri::command] functions in host/commands/ must match model/ipc.rs Command variants 1-to-1"
+        defined_tauri_command_names(&src_root),
+        ipc_names,
+        "#[tauri::command] functions in host/commands/ must match model/ipc/commands.rs Command variants 1-to-1"
     );
 }
 

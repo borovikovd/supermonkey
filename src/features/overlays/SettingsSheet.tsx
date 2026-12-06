@@ -4,7 +4,7 @@ import { queueRemoveAccount, queueSetSetting, signInAgain } from "../../api/clie
 import type { AccountInfo } from "../../api/types";
 import { openSplitSettings } from "../../commands/navigation";
 import { reportSignIn } from "../../state/auth";
-import { useAppState, useSummary } from "../../state/queries";
+import { useAppState, useSummary } from "../../state/hooks";
 import { Sheet, Toggle } from "./Sheet";
 
 function AccountBlock({ a }: { a: AccountInfo }) {

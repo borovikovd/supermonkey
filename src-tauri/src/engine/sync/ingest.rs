@@ -17,8 +17,9 @@ use crate::model::{
 
 use super::super::actions::schedule_draft_upsert;
 use super::super::attachments::apply_quarantine;
-use super::super::drafts::{complete_waiting_drafts_for_message, sanitize_filename};
+use super::super::drafts::complete_waiting_drafts_for_message;
 use super::super::events::{Effect, NewMailAlert};
+use super::super::files::sanitize_filename;
 use super::super::writer_state::{ModifyOpPayload, TrashSentOpPayload, WriterState};
 use super::worker::AccountSlot;
 

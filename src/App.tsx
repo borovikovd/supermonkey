@@ -5,13 +5,8 @@ import { Composer } from "./features/compose/Composer";
 import { composerKind, useComposeState } from "./commands/compose-session";
 import { followAccounts } from "./commands/navigation";
 import { useChrome } from "./state/chrome";
-import {
-  listQuery,
-  useAppState,
-  useNeedsSignin,
-  useWatchAccount,
-  useWatchList,
-} from "./state/queries";
+import { useAppState, useNeedsSignin, useWatchAccount, useWatchList } from "./state/hooks";
+import { listQuery } from "./state/queries";
 import { FirstRun, SignInAgain } from "./features/shell/AuthScreens";
 import { ConversationView } from "./features/conversation/ConversationView";
 import { HintBar } from "./features/shell/HintBar";

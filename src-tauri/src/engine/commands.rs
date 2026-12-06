@@ -24,8 +24,9 @@ use super::actions::{
     apply_save_splits, apply_send_draft, apply_setting, apply_undo, sweep_untouched_drafts,
 };
 use super::attachments::open_attachment;
-use super::drafts::{MAX_ATTACHMENT_BYTES, has_carried_sources_needing_download};
+use super::drafts::has_carried_sources_needing_download;
 use super::events::Effect;
+use super::files::MAX_ATTACHMENT_BYTES;
 use super::queries::{
     fetch_rows, project_account_summary, project_app_state, project_conversation, project_draft,
     project_list,

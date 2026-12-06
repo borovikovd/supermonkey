@@ -4,15 +4,9 @@ import { queueSaveDraft } from "../api/client";
 import type { ConversationData, DraftKind, Notice, OutboxRow } from "../api/types";
 import { openConversation, switchAccount } from "./navigation";
 import { useChrome } from "../state/chrome";
-import {
-  convKey,
-  openConversationData,
-  runUndo,
-  trackDraftWrite,
-  useQueries,
-  viewConversation,
-  visibleIds,
-} from "../state/queries";
+import { runUndo } from "../state/mutations";
+import { convKey, trackDraftWrite, useQueries, viewConversation } from "../state/queries";
+import { openConversationData, visibleIds } from "../state/selectors";
 import {
   closeComposerOnScreen,
   composerOnScreen,

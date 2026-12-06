@@ -1,5 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
-import { toast } from "sonner";
 import { create } from "zustand";
 
 import {
@@ -15,37 +13,15 @@ import {
   moreResults,
   onEvent,
   openDraft,
-  queueCreateLabel,
-  queueDiscardDraft,
-  queueModify,
-  queuePinSplit,
-  queueSendDraft,
-  queueUndo,
   unwatchListing,
   watchListing,
-  type CommandFailed,
-  type MutateCallbacks,
 } from "../api/client";
-import type {
-  AccountSummary,
-  AppState,
-  ConversationData,
-  DbChanged,
-  DraftState,
-  ListQuery,
-  ListRow,
-  ListSnapshot,
-  ModifyAction,
-  PinKind,
-  View,
-} from "../api/types";
-import { useChrome, type Where } from "./chrome";
+import type { DbChanged, ListQuery, ListRow, ListSnapshot } from "../api/types";
+import type { Where } from "./chrome";
 import {
   NEED_ACCT,
   NEED_CONV,
   NEED_LIST,
-  applyConvOverlay,
-  applyListOverlay,
   dropUnheldRows,
   emptyQueries,
   listQueryKey,
@@ -55,7 +31,6 @@ import {
   undoTarget,
   viewConversation,
   viewList,
-  type ListView,
   type PendingOp,
   type PendingOpInput,
   type QueryState,
@@ -64,7 +39,7 @@ import { viewLabel } from "./views";
 
 export { listQueryKey, undoTarget, viewConversation, viewLabel, viewList, type QueryState };
 
-const EMPTY_LIST_SNAP: ListSnapshot = {
+export const EMPTY_LIST_SNAP: ListSnapshot = {
   ids: [],
   rows: [],
   searching: false,
@@ -106,7 +81,7 @@ function initialNeed(op: PendingOpInput): number {
   return NEED_LIST | NEED_ACCT;
 }
 
-function addPendingOp(op: PendingOpInput): number {
+export function addPendingOp(op: PendingOpInput): number {
   const id = nextLocalOp--;
   const full: PendingOp = { ...op, id, settledAt: null, realUndoId: null, need: initialNeed(op) };
   useQueries.setState((s) => {
@@ -117,7 +92,7 @@ function addPendingOp(op: PendingOpInput): number {
   return id;
 }
 
-function dropPendingOp(id: number) {
+export function dropPendingOp(id: number) {
   useQueries.setState((s) => {
     const pending = s.pending.filter((p) => p.id !== id);
     if (!(id in s.removals)) return { pending };
@@ -155,7 +130,7 @@ function clearNeed(
   return out;
 }
 
-function settlePendingOp(
+export function settlePendingOp(
   id: number,
   account: number | null,
   realUndoId: number | null,
@@ -526,244 +501,3 @@ export function forgetDraft(draft: string) {
 }
 
 export const isDraftWatched = (draft: string): boolean => watchedDrafts.has(draft);
-
-function optimisticCallbacks<R>(
-  id: number | null,
-  account: number | null,
-  opts: {
-    undoId?: ((res: R) => number | null) | undefined;
-    refreshConvs?: boolean | undefined;
-    onOk?: ((res: R) => void) | undefined;
-    onErr?: ((err: CommandFailed) => void) | undefined;
-  } = {},
-): MutateCallbacks<R> {
-  return {
-    onOk: (res) => {
-      if (id !== null) {
-        settlePendingOp(id, account, opts.undoId ? opts.undoId(res) : null, opts.refreshConvs);
-      }
-      opts.onOk?.(res);
-    },
-    onErr: (err) => {
-      if (id !== null) dropPendingOp(id);
-      if (opts.onErr) opts.onErr(err);
-      else toast.error(err.message);
-    },
-  };
-}
-
-export const runModify = (action: ModifyAction) => {
-  const id = addPendingOp({ kind: "modify", account: action.account, action });
-  void queueModify(action, optimisticCallbacks(id, action.account, { undoId: (u) => u }));
-};
-
-export const runCreateLabel = (
-  account: number,
-  labelId: string,
-  name: string,
-  apply: ModifyAction | null,
-) => {
-  const id = apply ? addPendingOp({ kind: "modify", account, action: apply }) : null;
-  void queueCreateLabel(
-    account,
-    labelId,
-    name,
-    apply,
-    optimisticCallbacks(id, account, { undoId: (u) => u }),
-  );
-};
-
-export const runPinSplit = (account: number, kind: PinKind, value: string, split: number) => {
-  const id = addPendingOp({ kind: "pin", account });
-  void queuePinSplit(
-    account,
-    kind,
-    value,
-    split,
-    optimisticCallbacks(id, account, { undoId: (u) => u }),
-  );
-};
-
-export const runUndo = (
-  account: number,
-  entry: number | null,
-  opts?: { onOk?: (reopen: boolean) => void; onErr?: (err: CommandFailed) => void },
-) => {
-  const target = entry ?? undoTarget(useQueries.getState(), account);
-  const id = target !== null ? addPendingOp({ kind: "undo", account, entry: target }) : null;
-  void queueUndo(account, entry, optimisticCallbacks(id, account, opts));
-};
-
-export const runSendDraft = (
-  account: number,
-  draft: string,
-  thread: number | null,
-  onErr?: (err: CommandFailed) => void,
-) => {
-  const id = addPendingOp({ kind: "sendDraft", account, draft, thread });
-  void queueSendDraft(
-    draft,
-    optimisticCallbacks(id, account, { undoId: (u) => u, refreshConvs: true, onErr }),
-  );
-};
-
-export const runDiscardDraft = (draft: string) => {
-  const id = addPendingOp({ kind: "dropDraft", draft });
-  void queueDiscardDraft(draft, optimisticCallbacks(id, null, { refreshConvs: true }));
-};
-
-export function useWatchAccount(account: number) {
-  useEffect(() => {
-    watchAccount(account);
-    return () => unwatchAccount(account);
-  }, [account]);
-}
-
-export function useWatchList(query: ListQuery | null) {
-  const [stable, setStable] = useState(query);
-  const k = query ? listQueryKey(query) : null;
-  if (k !== (stable ? listQueryKey(stable) : null)) setStable(query);
-  useEffect(() => {
-    if (!stable) return;
-    watchList(stable);
-    return () => unwatchList(stable);
-  }, [stable]);
-}
-
-export function useWatchConversation(thread: number, trashMode: boolean, open: boolean) {
-  useEffect(() => {
-    watchConversation(thread, trashMode, open);
-    return () => unwatchConversation(thread, trashMode, open);
-  }, [thread, trashMode, open]);
-}
-
-export const useAppState = (): AppState | null => useQueries((s) => s.app);
-export const useNeedsSignin = (account: number | null): boolean =>
-  useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.needsSignin ?? false);
-export const useSummary = (account: number | null): AccountSummary | null =>
-  useQueries((s) => (account === null ? null : (s.accounts[account] ?? null)));
-export const useDraft = (draft: string | null): DraftState | null =>
-  useQueries((s) => (draft === null ? null : (s.drafts[draft] ?? null)));
-
-export function useConversation(
-  thread: number | null,
-  trashMode: boolean,
-): ConversationData | null {
-  const ck = thread === null ? null : convKey(thread, trashMode);
-  const data = useQueries((s) => (ck ? (s.conversations[ck] ?? null) : null));
-  const pending = useQueries((s) => s.pending);
-  return useMemo(() => applyConvOverlay(data, pending), [data, pending]);
-}
-
-export function useCurrent() {
-  const account = useChrome((s) => s.account);
-  const cur = useChrome((s) => (s.account === null ? null : s.perAccount[s.account]));
-  return { account, cur };
-}
-
-export function useListView(query: ListQuery | null): ListView & {
-  loaded: boolean;
-  searching: boolean;
-  needsGmail: boolean;
-  terms: string[];
-  more: boolean;
-  oldestHit: string | null;
-  listKey?: string;
-  query?: ListQuery;
-} {
-  const lk = query ? listQueryKey(query) : null;
-  const list = useQueries((s) => (lk ? s.lists[lk] : undefined));
-  const rows = useQueries((s) => s.rows);
-  const pending = useQueries((s) => s.pending);
-  const removals = useQueries((s) => s.removals);
-  return useMemo(() => {
-    if (!lk || !list) {
-      return { ...EMPTY_LIST_SNAP, ids: [], rows: {}, loaded: false };
-    }
-    return {
-      ...applyListOverlay(lk, list, rows, pending, removals),
-      loaded: list.loaded,
-      searching: list.searching,
-      needsGmail: list.needsGmail,
-      terms: list.terms,
-      more: list.more,
-      oldestHit: list.oldestHit,
-      listKey: lk,
-      query: list.key,
-    };
-  }, [lk, list, rows, pending, removals]);
-}
-
-export function currentListQuery(): ListQuery | null {
-  const c = useChrome.getState();
-  const cur = c.current();
-  return c.account === null || !cur ? null : listQuery(c.account, cur.where);
-}
-
-export function currentView(): View | null {
-  const where = useChrome.getState().current()?.where;
-  return where?.kind === "view" ? where.view : null;
-}
-
-export function currentListView(): ListView | null {
-  const q = currentListQuery();
-  return q ? viewList(useQueries.getState(), listQueryKey(q)) : null;
-}
-
-export const visibleIds = (): string[] => currentListView()?.ids.map((e) => e.key) ?? [];
-
-export function currentListLoaded(): boolean {
-  const q = currentListQuery();
-  return q ? (useQueries.getState().lists[listQueryKey(q)]?.loaded ?? false) : false;
-}
-
-export function listShowsTrash(): boolean {
-  const q = currentListQuery();
-  return q ? (useQueries.getState().lists[listQueryKey(q)]?.looksInTrash ?? false) : false;
-}
-
-export const currentRows = (): Record<string, ListRow> =>
-  currentListView()?.rows ?? useQueries.getState().rows;
-
-export const rowOf = (key: string): ListRow | undefined => currentRows()[key];
-
-export function openConversationData(): ConversationData | null {
-  const screen = useChrome.getState().current()?.screen;
-  if (screen?.kind !== "conversation") return null;
-  return viewConversation(useQueries.getState(), convKey(screen.thread, screen.trashMode));
-}
-
-export function splitIdOf(kind: "important" | "other"): number | null {
-  const { account } = useChrome.getState();
-  if (account === null) return null;
-  return (
-    useQueries.getState().accounts[account]?.splits.find((s) => s.kind === kind && s.enabled)?.id ??
-    null
-  );
-}
-
-export function useCurrentList() {
-  const { account, cur } = useCurrent();
-  return useListView(account !== null && cur ? listQuery(account, cur.where) : null);
-}
-
-export function useSplitCounts() {
-  const { account } = useCurrent();
-  const summary = useSummary(account);
-  const list = useCurrentList();
-  const forced = useChrome((s) => s.forcedSplit);
-  return useMemo(() => {
-    const counts = new Map<number, number>();
-    for (const e of list.ids)
-      if (e.split !== null) counts.set(e.split, (counts.get(e.split) ?? 0) + 1);
-    return (summary?.splits ?? [])
-      .filter((s) => s.enabled || s.kind === "other")
-      .map((s) => ({
-        id: s.id,
-        name: s.name,
-        hideWhenEmpty: s.hideWhenEmpty,
-        count: counts.get(s.id) ?? 0,
-      }))
-      .filter((s) => s.count > 0 || !s.hideWhenEmpty || s.id === forced);
-  }, [list.ids, summary, forced]);
-}

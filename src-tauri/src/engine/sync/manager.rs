@@ -12,8 +12,8 @@ use crate::gmail::{
 };
 use crate::model::{AccountId, OpQueue, PageToken, SyncStatus, ThreadId};
 
-use super::super::drafts::DraftFiles;
 use super::super::events::Effect;
+use super::super::files::DraftFiles;
 use super::super::network::Network;
 use super::super::runtime::{Activity, Clock, Tasks};
 use super::super::writer_state::WriterState;

@@ -5,7 +5,7 @@ import { queueSaveSplits } from "../../api/client";
 import type { SplitInfo } from "../../api/types";
 import { closeSheet } from "../../commands/navigation";
 import { useChrome } from "../../state/chrome";
-import { useCurrent, useSummary } from "../../state/queries";
+import { useCurrent, useSummary } from "../../state/hooks";
 import { Sheet, Toggle } from "./Sheet";
 
 const STARTERS: [string, string][] = [

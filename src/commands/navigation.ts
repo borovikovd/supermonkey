@@ -1,18 +1,17 @@
 import { closeComposerOnScreen } from "./compose-session";
 import type { View } from "../api/types";
 import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "../state/chrome";
+import { runModify } from "../state/mutations";
+import { convKey, useQueries } from "../state/queries";
 import {
-  convKey,
   currentListLoaded,
   currentListView,
   currentView,
   listShowsTrash,
   rowOf,
-  runModify,
   splitIdOf,
-  useQueries,
   visibleIds,
-} from "../state/queries";
+} from "../state/selectors";
 
 const chrome = () => useChrome.getState();
 

@@ -8,8 +8,8 @@ use crate::db::{Priority as StorePriority, ReadPool, StoreError, WriteTx, Writer
 use crate::gmail::{Backoff, Format, Gmail, GmailError, LabelType, Priority as GmailPriority};
 use crate::model::{AccountId, GmailThreadId, LabelId, Millis, SendAsAddress, SyncStatus};
 
-use super::super::drafts::DraftFiles;
 use super::super::events::Effect;
+use super::super::files::DraftFiles;
 use super::super::network::Network;
 use super::super::runtime::{Activity, Clock, Kick, Tasks};
 use super::super::writer_state::WriterState;

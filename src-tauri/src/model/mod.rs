@@ -8,7 +8,6 @@ pub mod snooze;
 mod splits;
 mod thread;
 mod types;
-mod wire;
 
 pub use draft::{
     DraftAim, DraftContentRef, DraftDefaults, DraftLifecycle, DraftStage, GmailWrite,

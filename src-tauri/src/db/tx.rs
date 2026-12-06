@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use rusqlite::Transaction;
+use rusqlite::{Transaction, params};
 use thiserror::Error;
 
 use crate::model::{AccountId, DraftId, Identity, LabelId, Rev, Router, ThreadId};
@@ -257,6 +257,30 @@ impl<'c> WriteTx<'c> {
                 Err(err)
             }
         }
+    }
+
+    pub(super) fn stamp_threads<const N: usize>(
+        &mut self,
+        account: AccountId,
+        threads: [Option<ThreadId>; N],
+        rev: Rev,
+    ) -> Result<(), StoreError> {
+        let mut seen = [None; N];
+        let mut count = 0;
+        for tid in threads.into_iter().flatten() {
+            if seen[..count].contains(&Some(tid)) {
+                continue;
+            }
+            seen[count] = Some(tid);
+            count += 1;
+            self.read().execute(
+                "UPDATE threads SET rev = ?2 WHERE id = ?1",
+                params![tid, rev],
+                "stamp thread rev",
+            )?;
+            self.record().thread(account, tid);
+        }
+        Ok(())
     }
 
     pub(super) fn finish(self) -> Finished {

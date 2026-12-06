@@ -12,12 +12,11 @@ import {
 } from "../api/client";
 import type { Addr, DraftAttachment, DraftFields, DraftSave, DraftState } from "../api/types";
 import { dom, useChrome } from "../state/chrome";
+import { runDiscardDraft, runSendDraft } from "../state/mutations";
 import {
   convKey,
   forgetDraft,
   isDraftWatched,
-  runDiscardDraft,
-  runSendDraft,
   trackDraftWrite,
   useQueries,
   watchDraft,

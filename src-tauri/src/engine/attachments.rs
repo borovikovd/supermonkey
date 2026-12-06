@@ -8,7 +8,7 @@ use crate::db::{Priority as StorePriority, ReadPool, Writer};
 use crate::gmail::Priority as GmailPriority;
 use crate::model::{AttachmentId, Millis};
 
-use super::drafts::sanitize_filename;
+use super::files::sanitize_filename;
 use super::runtime::Clock;
 use super::sync::AccountManager;
 use super::writer_state::WriterState;

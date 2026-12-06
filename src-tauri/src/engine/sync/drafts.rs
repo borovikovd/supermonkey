@@ -15,10 +15,9 @@ use crate::model::{
     GmailThreadId, GmailWrite, Millis, OpKind, Rev, gmail_draft_aim, gmail_draft_kind,
 };
 
-use super::super::drafts::{
-    CarriedSource, build_draft_mime, carried_sources_needing_download, sanitize_filename,
-};
+use super::super::drafts::{CarriedSource, build_draft_mime, carried_sources_needing_download};
 use super::super::events::Effect;
+use super::super::files::sanitize_filename;
 use super::super::writer_state::{DraftOpPayload, DraftOpPayloadRef, WriterState};
 use super::ingest::{current_rev, resolve_cid_images};
 use super::manager::paginate;

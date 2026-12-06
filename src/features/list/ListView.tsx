@@ -7,14 +7,8 @@ import { fetchRows } from "../../api/client";
 import type { ListRow } from "../../api/types";
 import { highlight as setHighlight, openConversation } from "../../commands/navigation";
 import { listScroll, useChrome } from "../../state/chrome";
-import {
-  putRows,
-  requestMoreResults,
-  useAppState,
-  useCurrent,
-  useCurrentList,
-  useSplitCounts,
-} from "../../state/queries";
+import { useAppState, useCurrent, useCurrentList, useSplitCounts } from "../../state/hooks";
+import { putRows, requestMoreResults } from "../../state/queries";
 import { countLabel, formatTime } from "../../components/format";
 import { marked } from "./highlight";
 

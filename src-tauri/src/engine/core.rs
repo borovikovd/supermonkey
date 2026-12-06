@@ -16,8 +16,8 @@ use crate::model::ipc::{CommandError, ErrorKind};
 use crate::model::{AccountId, Rev, SettingKey, SplitId, ThreadId};
 
 use super::actions;
-use super::drafts::DraftFiles;
 use super::events::{Effect, EffectBus, NewMailAlert};
+use super::files::DraftFiles;
 use super::listings::ListingManager;
 use super::network::Network;
 use super::notify::{NotificationTracker, refresh_badge};

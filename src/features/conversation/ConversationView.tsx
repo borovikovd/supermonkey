@@ -9,12 +9,8 @@ import { errorText, openAttachment } from "../../api/client";
 import type { AttachmentInfo, DraftSummary, MessageSummary, OutboxRow } from "../../api/types";
 import { markReadOnOpen } from "../../commands/navigation";
 import { useChrome } from "../../state/chrome";
-import {
-  useAppState,
-  useConversation,
-  useQueries,
-  useWatchConversation,
-} from "../../state/queries";
+import { useAppState, useConversation, useWatchConversation } from "../../state/hooks";
+import { useQueries } from "../../state/queries";
 import { CommandButton } from "../../components/CommandButton";
 import { blocks } from "../../state/folds";
 import { formatTime } from "../../components/format";
