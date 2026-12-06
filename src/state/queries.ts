@@ -193,6 +193,7 @@ function coalesced(token: string, run: () => Promise<void>) {
 
 const watchedAccounts = new Map<number, number>();
 const watchedLists = new Map<string, { query: ListQuery; refs: number }>();
+const remoteListings = new Set<string>();
 const watchedConvs = new Map<
   string,
   { thread: number; trashMode: boolean; openRefs: number; prefetchRefs: number }
@@ -371,6 +372,22 @@ export function unwatchAccount(account: number) {
   });
 }
 
+function syncListing(lk: string, query: ListQuery) {
+  if (!hasGmailListing(query)) return;
+  coalesced(`listing:${lk}`, async () => {
+    const want = watchedLists.has(lk);
+    const have = remoteListings.has(lk);
+    if (want === have) return;
+    if (want) {
+      await watchListing(query);
+      remoteListings.add(lk);
+    } else {
+      await unwatchListing(query);
+      remoteListings.delete(lk);
+    }
+  });
+}
+
 export function watchList(query: ListQuery) {
   const lk = listQueryKey(query);
   const have = watchedLists.get(lk);
@@ -382,9 +399,7 @@ export function watchList(query: ListQuery) {
   useQueries.setState((s) => ({
     lists: { ...s.lists, [lk]: { ...EMPTY_LIST_SNAP, key: query, loaded: false } },
   }));
-  if (hasGmailListing(query)) {
-    void watchListing(query).catch((err: unknown) => console.warn("watch listing", err));
-  }
+  syncListing(lk, query);
   refreshList(lk, query);
 }
 
@@ -393,9 +408,7 @@ export function unwatchList(query: ListQuery) {
   const have = watchedLists.get(lk);
   if (!have || --have.refs > 0) return;
   watchedLists.delete(lk);
-  if (hasGmailListing(query)) {
-    void unwatchListing(query).catch((err: unknown) => console.warn("unwatch listing", err));
-  }
+  syncListing(lk, query);
   useQueries.setState((s) => {
     const prev = s.lists[lk];
     const { [lk]: _, ...lists } = s.lists;
