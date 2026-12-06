@@ -10,9 +10,7 @@ use crate::model::ipc::{
     avatar_hue,
 };
 use crate::model::query::Query;
-use crate::model::{
-    AccountId, DraftId, Identity, Rev, SettingKey, SplitId, SystemLabel, ThreadId, View,
-};
+use crate::model::{AccountId, DraftId, Identity, Rev, SettingKey, SystemLabel, ThreadId, View};
 
 use super::listings::ListingState;
 use super::runtime::Clock;
@@ -177,7 +175,7 @@ fn project_view_list(
     let rev = db.rev()?;
     let ordered = db.view_threads(account, view)?;
     let remote_set: HashSet<ThreadId> = listing.remote_hits.iter().copied().collect();
-    let oldest_hit = oldest_hit_key(&ordered, &remote_set);
+    let oldest_hit = oldest_hit_key(ordered.iter().map(|(tid, _)| *tid), &remote_set);
     let is_inbox = matches!(view, View::Inbox);
     let ids: Vec<ListEntry> = ordered
         .iter()
@@ -186,7 +184,12 @@ fn project_view_list(
             split: is_inbox.then_some(*split).flatten(),
         })
         .collect();
-    let rows = initial_thread_rows(db, &ordered)?;
+    let window: Vec<ThreadId> = ordered
+        .iter()
+        .take(INITIAL_ROW_WINDOW)
+        .map(|(tid, _)| *tid)
+        .collect();
+    let rows = initial_thread_rows(db, &window)?;
     Ok(ListSnapshot {
         rev,
         ids,
@@ -211,8 +214,7 @@ fn project_search_list(
     let parsed = Query::parse_search(query, &clock.local_now());
     let ordered = db.search_threads(account, &parsed, &listing.remote_hits)?;
     let remote_set: HashSet<ThreadId> = listing.remote_hits.iter().copied().collect();
-    let pairs: Vec<(ThreadId, Option<SplitId>)> = ordered.iter().map(|id| (*id, None)).collect();
-    let oldest_hit = oldest_hit_key(&pairs, &remote_set);
+    let oldest_hit = oldest_hit_key(ordered.iter().copied(), &remote_set);
     let ids = ordered
         .iter()
         .map(|id| ListEntry {
@@ -220,7 +222,7 @@ fn project_search_list(
             split: None,
         })
         .collect();
-    let rows = initial_thread_rows(db, &pairs)?;
+    let rows = initial_thread_rows(db, &ordered[..ordered.len().min(INITIAL_ROW_WINDOW)])?;
     let needs_gmail = parsed.needs_gmail();
     let looks_in_trash = parsed.looks_in_trash();
     Ok(ListSnapshot {
@@ -236,34 +238,25 @@ fn project_search_list(
     })
 }
 
-fn initial_thread_rows(
-    db: Db<'_>,
-    ordered: &[(ThreadId, Option<SplitId>)],
-) -> Result<Vec<ListRow>, StoreError> {
-    let tids: Vec<ThreadId> = ordered
-        .iter()
-        .take(INITIAL_ROW_WINDOW)
-        .map(|(tid, _)| *tid)
-        .collect();
+fn initial_thread_rows(db: Db<'_>, tids: &[ThreadId]) -> Result<Vec<ListRow>, StoreError> {
     Ok(db
-        .thread_rows(&tids)?
+        .thread_rows(tids)?
         .into_iter()
         .map(thread_to_row)
         .collect())
 }
 
 fn oldest_hit_key(
-    ordered: &[(ThreadId, Option<SplitId>)],
+    ordered: impl DoubleEndedIterator<Item = ThreadId>,
     remote_set: &HashSet<ThreadId>,
 ) -> Option<String> {
     if remote_set.is_empty() {
         return None;
     }
     ordered
-        .iter()
         .rev()
-        .find(|(tid, _)| remote_set.contains(tid))
-        .map(|(tid, _)| tid.0.to_string())
+        .find(|tid| remote_set.contains(tid))
+        .map(|tid| tid.0.to_string())
 }
 
 #[expect(
@@ -274,20 +267,24 @@ pub(crate) fn project_conversation(
     db: Db<'_>,
     thread: ThreadId,
     trash_mode: bool,
-) -> Result<ConversationData, StoreError> {
+) -> Result<(Option<AccountId>, ConversationData), StoreError> {
     let rev = db.rev()?;
     let Some(view) = db.conversation(thread, trash_mode)? else {
-        return Ok(ConversationData {
-            thread,
-            subject: String::new(),
-            messages: Vec::new(),
-            drafts: Vec::new(),
-            outbox: Vec::new(),
-            gone: true,
-            rev,
-        });
+        return Ok((
+            None,
+            ConversationData {
+                thread,
+                subject: String::new(),
+                messages: Vec::new(),
+                drafts: Vec::new(),
+                outbox: Vec::new(),
+                gone: true,
+                rev,
+            },
+        ));
     };
-    let identity = db.account(view.thread.account)?.map_or_else(
+    let account = view.thread.account;
+    let identity = db.account(account)?.map_or_else(
         || Identity::new(String::new(), String::new(), Vec::new()),
         AccountRecord::into_identity,
     );
@@ -336,15 +333,18 @@ pub(crate) fn project_conversation(
             updated_at: d.updated_at,
         })
         .collect();
-    Ok(ConversationData {
-        thread,
-        subject: view.thread.subject,
-        messages,
-        drafts,
-        outbox,
-        gone: false,
-        rev: view.thread.rev.max(rev),
-    })
+    Ok((
+        Some(account),
+        ConversationData {
+            thread,
+            subject: view.thread.subject,
+            messages,
+            drafts,
+            outbox,
+            gone: false,
+            rev: view.thread.rev.max(rev),
+        },
+    ))
 }
 
 fn project_message_summary(
@@ -379,12 +379,21 @@ fn project_message_summary(
 
 pub(crate) fn project_draft(
     db: Db<'_>,
-    draft: &DraftId,
+    draft: DraftId,
     rev: Rev,
 ) -> Result<DraftState, StoreError> {
-    let Some(rec) = db.draft(draft)? else {
-        return Ok(DraftState {
-            id: draft.clone(),
+    let rec = db.draft(&draft)?;
+    Ok(project_draft_record(rec, draft, rev))
+}
+
+pub(crate) fn project_draft_record(
+    rec: Option<DraftRecord>,
+    draft: DraftId,
+    rev: Rev,
+) -> DraftState {
+    let Some(rec) = rec else {
+        return DraftState {
+            id: draft,
             account: AccountId(0),
             kind: crate::model::DraftKind::New,
             reply_all: false,
@@ -400,7 +409,7 @@ pub(crate) fn project_draft(
             attachments: Vec::new(),
             gone: true,
             rev,
-        });
+        };
     };
     let gone = rec.in_outbox;
     let attachments = if gone {
@@ -416,7 +425,7 @@ pub(crate) fn project_draft(
             })
             .collect()
     };
-    Ok(DraftState {
+    DraftState {
         id: rec.id,
         account: rec.account,
         kind: rec.kind,
@@ -433,7 +442,7 @@ pub(crate) fn project_draft(
         attachments,
         gone,
         rev: rec.rev,
-    })
+    }
 }
 
 fn project_outbox_row(rec: OutboxRecord) -> OutboxRow {
@@ -482,15 +491,19 @@ fn draft_to_row(d: DraftRecord) -> ListRow {
     let sender = if d.to.is_empty() {
         "Draft".to_owned()
     } else {
-        d.to.iter()
-            .map(|a| {
+        let mut out = String::new();
+        for (idx, a) in d.to.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(
                 a.name
                     .as_deref()
                     .filter(|n| !n.is_empty())
-                    .unwrap_or(&a.email)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+                    .unwrap_or(&a.email),
+            );
+        }
+        out
     };
     let sender_email =
         d.to.into_iter()
@@ -523,13 +536,12 @@ pub(crate) fn fetch_rows(
     keys: Vec<String>,
 ) -> Result<Vec<ListRow>, StoreError> {
     if drafts {
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Some(d) = db.draft(&DraftId(k))? {
-                out.push(draft_to_row(d));
-            }
-        }
-        return Ok(out);
+        let ids: Vec<DraftId> = keys.into_iter().map(DraftId).collect();
+        return Ok(db
+            .drafts_by_ids(&ids)?
+            .into_iter()
+            .map(draft_to_row)
+            .collect());
     }
     let tids: Vec<ThreadId> = keys
         .iter()

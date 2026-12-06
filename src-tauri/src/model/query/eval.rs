@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::parse::{TokenKind, lex};
@@ -8,11 +9,12 @@ use crate::model::{Addr, Identity, LabelId, LabelSet, MessageFacts, SystemLabel}
 pub struct MatchTarget<'a> {
     message: &'a MessageFacts,
     labels: &'a LabelSet,
-    body_lower: Option<String>,
-    subject_lower: String,
-    from_lower: String,
-    to_lower: String,
-    cc_lower: String,
+    body: Option<&'a str>,
+    body_lower: OnceCell<String>,
+    subject_lower: OnceCell<String>,
+    from_lower: OnceCell<String>,
+    to_lower: OnceCell<String>,
+    cc_lower: OnceCell<String>,
     user_labels: &'a HashMap<LabelId, String>,
     identity: Option<&'a Identity>,
     snoozed: bool,
@@ -20,7 +22,7 @@ pub struct MatchTarget<'a> {
 
 impl<'a> MatchTarget<'a> {
     #[must_use]
-    pub fn rule_with_labels(
+    pub const fn rule_with_labels(
         message: &'a MessageFacts,
         labels: &'a LabelSet,
         user_labels: &'a HashMap<LabelId, String>,
@@ -30,9 +32,9 @@ impl<'a> MatchTarget<'a> {
     }
 
     #[must_use]
-    pub fn search(
+    pub const fn search(
         message: &'a MessageFacts,
-        body: &str,
+        body: &'a str,
         user_labels: &'a HashMap<LabelId, String>,
         identity: &'a Identity,
         snoozed: bool,
@@ -40,7 +42,7 @@ impl<'a> MatchTarget<'a> {
         Self::build(
             message,
             &message.labels,
-            Some(body.to_lowercase()),
+            Some(body),
             user_labels,
             Some(identity),
             snoozed,
@@ -49,12 +51,12 @@ impl<'a> MatchTarget<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal constructor populates pre-lowercased match fields from thread and message context"
+        reason = "internal constructor populates match context with lazily-lowercased text fields"
     )]
-    fn build(
+    const fn build(
         message: &'a MessageFacts,
         labels: &'a LabelSet,
-        body_lower: Option<String>,
+        body: Option<&'a str>,
         user_labels: &'a HashMap<LabelId, String>,
         identity: Option<&'a Identity>,
         snoozed: bool,
@@ -62,15 +64,52 @@ impl<'a> MatchTarget<'a> {
         Self {
             message,
             labels,
-            body_lower,
-            subject_lower: message.subject.to_lowercase(),
-            from_lower: format_addrs_lower(std::slice::from_ref(&message.from)),
-            to_lower: format_addrs_lower(&message.to),
-            cc_lower: format_addrs_lower(&message.cc),
+            body,
+            body_lower: OnceCell::new(),
+            subject_lower: OnceCell::new(),
+            from_lower: OnceCell::new(),
+            to_lower: OnceCell::new(),
+            cc_lower: OnceCell::new(),
             user_labels,
             identity,
             snoozed,
         }
+    }
+
+    fn subject_lower(&self) -> &str {
+        self.subject_lower
+            .get_or_init(|| self.message.subject.to_lowercase())
+    }
+
+    fn sender_lower(&self) -> &str {
+        self.from_lower
+            .get_or_init(|| format_addrs_lower(std::slice::from_ref(&self.message.from)))
+    }
+
+    fn to_lower(&self) -> &str {
+        self.to_lower
+            .get_or_init(|| format_addrs_lower(&self.message.to))
+    }
+
+    fn cc_lower(&self) -> &str {
+        self.cc_lower
+            .get_or_init(|| format_addrs_lower(&self.message.cc))
+    }
+
+    fn body_lower(&self) -> Option<&str> {
+        self.body
+            .map(|b| self.body_lower.get_or_init(|| b.to_lowercase()).as_str())
+    }
+}
+
+fn push_lower(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        out.reserve(s.len());
+        for b in s.bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+    } else {
+        out.extend(s.chars().flat_map(char::to_lowercase));
     }
 }
 
@@ -81,12 +120,12 @@ fn format_addrs_lower(addrs: &[Addr]) -> String {
             if !out.is_empty() {
                 out.push(' ');
             }
-            out.push_str(&name.to_lowercase());
+            push_lower(&mut out, name);
         }
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(&addr.email.to_lowercase());
+        push_lower(&mut out, &addr.email);
     }
     out
 }
@@ -313,7 +352,7 @@ fn match_term(term: &Term, target: &MatchTarget<'_>) -> bool {
     match term {
         Term::Text { field, lower, .. } => match_text(*field, lower, target),
         Term::Me(field) => match_me(*field, target),
-        Term::Label(name) => match_label(name, target),
+        Term::Label { value, normalized } => match_label(value, normalized, target),
         Term::Flag(flag) => match flag {
             Flag::IsList => target.message.is_list,
             Flag::IsUnread => target.message.has(SystemLabel::Unread),
@@ -340,19 +379,16 @@ fn match_term(term: &Term, target: &MatchTarget<'_>) -> bool {
 
 fn match_text(field: Field, needle: &str, target: &MatchTarget<'_>) -> bool {
     match field {
-        Field::From => target.from_lower.contains(needle),
-        Field::To => target.to_lower.contains(needle),
-        Field::Cc => target.cc_lower.contains(needle),
-        Field::Subject => target.subject_lower.contains(needle),
+        Field::From => target.sender_lower().contains(needle),
+        Field::To => target.to_lower().contains(needle),
+        Field::Cc => target.cc_lower().contains(needle),
+        Field::Subject => target.subject_lower().contains(needle),
         Field::Any => {
-            target.subject_lower.contains(needle)
-                || target.from_lower.contains(needle)
-                || target.to_lower.contains(needle)
-                || target.cc_lower.contains(needle)
-                || target
-                    .body_lower
-                    .as_deref()
-                    .is_some_and(|b| b.contains(needle))
+            target.subject_lower().contains(needle)
+                || target.sender_lower().contains(needle)
+                || target.to_lower().contains(needle)
+                || target.cc_lower().contains(needle)
+                || target.body_lower().is_some_and(|b| b.contains(needle))
         }
     }
 }
@@ -369,18 +405,34 @@ fn match_me(field: Field, target: &MatchTarget<'_>) -> bool {
     }
 }
 
-fn match_label(want: &str, target: &MatchTarget<'_>) -> bool {
-    let normalized = normalize_label(want);
+fn match_label(want: &str, normalized: &str, target: &MatchTarget<'_>) -> bool {
     target.labels.iter().any(|id| {
         id.as_str().eq_ignore_ascii_case(want)
             || target
                 .user_labels
                 .get(id)
-                .is_some_and(|name| normalize_label(name) == normalized)
+                .is_some_and(|name| label_matches_normalized(name, normalized))
     })
 }
 
-fn normalize_label(name: &str) -> String {
+fn label_matches_normalized(name: &str, normalized: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_ascii() && normalized.is_ascii() {
+        if trimmed.len() != normalized.len() {
+            return false;
+        }
+        return trimmed.bytes().zip(normalized.bytes()).all(|(a, b)| {
+            let norm_a = match a {
+                b' ' | b'/' => b'-',
+                _ => a.to_ascii_lowercase(),
+            };
+            norm_a == b
+        });
+    }
+    normalize_label(trimmed) == normalized
+}
+
+pub(super) fn normalize_label(name: &str) -> String {
     name.trim()
         .to_lowercase()
         .chars()

@@ -118,6 +118,15 @@ impl Db<'_> {
         )
     }
 
+    pub fn account_ids(self) -> Result<Vec<AccountId>, StoreError> {
+        self.all(
+            "SELECT id FROM accounts ORDER BY position, id",
+            [],
+            "list account ids",
+            |r| r.get(0),
+        )
+    }
+
     pub fn account(self, id: AccountId) -> Result<Option<AccountRecord>, StoreError> {
         self.optional(
             concat!("SELECT ", account_cols!(), " FROM accounts WHERE id = ?1"),
@@ -189,13 +198,17 @@ impl Db<'_> {
         self,
         account: AccountId,
     ) -> Result<HashMap<LabelId, String>, StoreError> {
-        let rows = self.all(
+        let mut out = HashMap::new();
+        self.visit(
             "SELECT id, name FROM labels WHERE account_id = ?1 AND system = 0",
             [account],
             "read user label names",
-            |r| Ok((r.get::<_, LabelId>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                out.insert(r.get::<_, LabelId>(0)?, r.get::<_, String>(1)?);
+                Ok(())
+            },
         )?;
-        Ok(rows.into_iter().collect())
+        Ok(out)
     }
 
     pub fn splits(self, account: AccountId) -> Result<Vec<Split>, StoreError> {
@@ -218,13 +231,19 @@ impl Db<'_> {
     }
 
     pub fn pins(self, account: AccountId) -> Result<Vec<Pin>, StoreError> {
-        let rows = self.all(
+        let mut out = Vec::new();
+        self.visit(
             "SELECT kind, value, split_id FROM split_overrides WHERE account_id = ?1",
             [account],
             "list pins",
-            |r| Ok(Pin::new(r.get(0)?, r.get_ref(1)?.as_str()?, r.get(2)?)),
+            |r| {
+                if let Some(pin) = Pin::new(r.get(0)?, r.get_ref(1)?.as_str()?, r.get(2)?) {
+                    out.push(pin);
+                }
+                Ok(())
+            },
         )?;
-        Ok(rows.into_iter().flatten().collect())
+        Ok(out)
     }
 
     pub fn pin_target(

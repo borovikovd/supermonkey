@@ -230,19 +230,43 @@ pub(super) struct FilterList {
 }
 
 fn opt_millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Millis>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Raw {
-        Int(i64),
-        Text(String),
+    struct MillisVisitor;
+
+    impl<'de> de::Visitor<'de> for MillisVisitor {
+        type Value = Option<Millis>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional i64 or numeric string internalDate")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(Millis(v)))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            i64::try_from(v).map(|n| Some(Millis(n))).map_err(|_range| {
+                E::invalid_value(de::Unexpected::Unsigned(v), &"an i64 internalDate")
+            })
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            s.parse::<i64>()
+                .map(|n| Some(Millis(n)))
+                .map_err(|_parse| E::invalid_value(de::Unexpected::Str(s), &"an i64 internalDate"))
+        }
     }
-    let Some(raw) = Option::<Raw>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    match raw {
-        Raw::Int(n) => Ok(Some(Millis(n))),
-        Raw::Text(s) => s.parse::<i64>().map(|n| Some(Millis(n))).map_err(|_parse| {
-            de::Error::invalid_value(de::Unexpected::Str(&s), &"an i64 internalDate")
-        }),
-    }
+
+    deserializer.deserialize_option(MillisVisitor)
 }

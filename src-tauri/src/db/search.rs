@@ -5,7 +5,7 @@ use rusqlite::params;
 use crate::model::query::{ListRequirement, MatchTarget, Query, Scope};
 use crate::model::{AccountId, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId};
 
-use super::mail::{MESSAGE_FACTS_COLS, message_facts_from_row};
+use super::mail::{message_facts_cols, message_facts_from_row};
 use super::sql::id_list;
 use super::{CANDIDATE_LIMIT, Db, SEARCH_LIMIT, StoreError};
 
@@ -16,31 +16,28 @@ impl Db<'_> {
         query: &Query,
         gmail_hits: &[ThreadId],
     ) -> Result<Vec<ThreadId>, StoreError> {
-        let mut by_id: HashMap<ThreadId, Millis> = HashMap::new();
-        if query.searches_locally() && !query.is_empty() {
-            for (tid, time) in self.search_local(account, query)? {
-                by_id.insert(tid, time);
-            }
-        }
+        let local = if query.searches_locally() && !query.is_empty() {
+            self.search_local(account, query)?
+        } else {
+            Vec::new()
+        };
         let list_requirement = query.list_requirement();
-        if !gmail_hits.is_empty() && list_requirement != ListRequirement::Impossible {
-            let encoded = id_list(gmail_hits)?;
-            let scope = query.scope();
-            let normal_scope = !matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
-            let extra = self.all(
-                "SELECT id, sort_time, has_live, EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 0 AND (NOT ?3 OR m.is_live = 1) AND m.is_list = 1) FROM threads WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
-                params![account, encoded, normal_scope],
-                "load gmail search hits",
-                |r| {
-                    Ok((
-                        r.get::<_, ThreadId>(0)?,
-                        r.get::<_, Millis>(1)?,
-                        r.get::<_, bool>(2)?,
-                        r.get::<_, bool>(3)?,
-                    ))
-                },
-            )?;
-            for (tid, time, has_live, from_list) in extra {
+        if gmail_hits.is_empty() || list_requirement == ListRequirement::Impossible {
+            return Ok(local.into_iter().map(|(tid, _)| tid).collect());
+        }
+        let mut by_id: HashMap<ThreadId, Millis> = local.into_iter().collect();
+        let encoded = id_list(gmail_hits)?;
+        let scope = query.scope();
+        let normal_scope = !matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
+        self.visit(
+            "SELECT id, sort_time, has_live, EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 0 AND (NOT ?3 OR m.is_live = 1) AND m.is_list = 1) FROM threads WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+            params![account, encoded, normal_scope],
+            "load gmail search hits",
+            |r| {
+                let tid: ThreadId = r.get(0)?;
+                let time: Millis = r.get(1)?;
+                let has_live: bool = r.get(2)?;
+                let from_list: bool = r.get(3)?;
                 let in_scope =
                     has_live || matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
                 let list_ok = match list_requirement {
@@ -52,8 +49,9 @@ impl Db<'_> {
                 if in_scope && list_ok {
                     by_id.insert(tid, time);
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         let mut sorted: Vec<(ThreadId, Millis)> = by_id.into_iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         Ok(sorted.into_iter().map(|(tid, _)| tid).collect())
@@ -183,11 +181,12 @@ impl Db<'_> {
         tid: ThreadId,
         needs_body: bool,
     ) -> Result<Vec<(MessageFacts, String)>, StoreError> {
-        let sql = format!(
-            "SELECT {MESSAGE_FACTS_COLS}, CASE WHEN ?2 THEN COALESCE(body_text, snippet) ELSE '' END FROM messages WHERE thread_id = ?1"
-        );
         self.all(
-            &sql,
+            concat!(
+                "SELECT ",
+                message_facts_cols!(),
+                ", CASE WHEN ?2 THEN COALESCE(body_text, snippet) ELSE '' END FROM messages WHERE thread_id = ?1"
+            ),
             params![tid, needs_body],
             "load search messages",
             |r| Ok((message_facts_from_row(r)?, r.get(16)?)),

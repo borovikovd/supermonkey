@@ -37,10 +37,14 @@ impl std::fmt::Debug for ChangeSink {
     }
 }
 
+struct ChangeNotifierInner {
+    seq: AtomicI64,
+    sink: Mutex<Option<ChangeSink>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ChangeNotifier {
-    seq: Arc<AtomicI64>,
-    sink: Arc<Mutex<Option<ChangeSink>>>,
+    inner: Arc<ChangeNotifierInner>,
 }
 
 impl std::fmt::Debug for ChangeNotifier {
@@ -55,27 +59,33 @@ impl ChangeNotifier {
     #[must_use]
     pub(crate) fn new(initial_rev: Rev) -> Self {
         Self {
-            seq: Arc::new(AtomicI64::new(initial_rev.0)),
-            sink: Arc::new(Mutex::new(None)),
+            inner: Arc::new(ChangeNotifierInner {
+                seq: AtomicI64::new(initial_rev.0),
+                sink: Mutex::new(None),
+            }),
         }
     }
 
     #[must_use]
     pub(crate) fn latest_rev(&self) -> Rev {
-        Rev(self.seq.load(Ordering::Acquire))
+        Rev(self.inner.seq.load(Ordering::Acquire))
     }
 
     pub(crate) fn set_sink(&self, sink: Option<ChangeSink>) {
-        *self.sink.lock() = sink;
+        *self.inner.sink.lock() = sink;
     }
 
     pub(crate) fn emit(&self, mut change: DbChanged) -> Rev {
         if change.is_empty() {
             return self.latest_rev();
         }
-        let rev = Rev(self.seq.fetch_add(1, Ordering::AcqRel).saturating_add(1));
+        let rev = Rev(self
+            .inner
+            .seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1));
         change.rev = rev;
-        let sink = self.sink.lock().clone();
+        let sink = self.inner.sink.lock().clone();
         if let Some(sink) = sink {
             sink.send(change);
         }
@@ -318,7 +328,7 @@ impl WriterState {
         self.presence.lock().is_draft_open(draft)
     }
 
-    pub(crate) fn on_commit(&mut self, db: Db<'_>, commit: &Commit) {
+    pub(crate) fn on_commit(&mut self, db: Db<'_>, mut commit: Commit) {
         let drops = std::mem::take(&mut self.staged_drop_drafts);
         if !drops.is_empty() {
             let mut p = self.presence.lock();
@@ -329,12 +339,9 @@ impl WriterState {
         let mut effects = std::mem::take(&mut self.staged_effects);
         if !commit.changes.removed_attachment_files.is_empty() {
             let live = db.all_live_attachment_paths().unwrap_or_default();
-            let dead: Vec<String> = commit
-                .changes
-                .removed_attachment_files
-                .iter()
+            let dead: Vec<String> = std::mem::take(&mut commit.changes.removed_attachment_files)
+                .into_iter()
                 .filter(|p| !live.contains(p.as_str()))
-                .cloned()
                 .collect();
             if !dead.is_empty() {
                 effects.push(Effect::RemoveAttachmentFiles(dead));
@@ -342,7 +349,7 @@ impl WriterState {
         }
         self.bus.emit_all(effects);
         let unread_changed = self.check_unread_changed(db, &commit.changes);
-        let dirty = changes_to_db_changed(&commit.changes, unread_changed);
+        let dirty = changes_to_db_changed(commit.changes, unread_changed);
         let _rev = self.notifier.emit(dirty);
     }
 
@@ -396,7 +403,7 @@ const LIST_TABLES: &[Table] = &[
     Table::Undo,
 ];
 
-fn changes_to_db_changed(changes: &Changes, unread_changed: bool) -> DbChanged {
+fn changes_to_db_changed(changes: Changes, unread_changed: bool) -> DbChanged {
     let app = changes.has_any_account_table(Table::Accounts)
         || changes.has_any_account_table(Table::Settings)
         || unread_changed;
@@ -420,8 +427,8 @@ fn changes_to_db_changed(changes: &Changes, unread_changed: bool) -> DbChanged {
         app,
         accounts,
         lists,
-        threads: changes.threads.iter().copied().collect(),
-        drafts: changes.drafts.iter().cloned().collect(),
+        threads: changes.threads.into_iter().collect(),
+        drafts: changes.drafts.into_iter().collect(),
         all_threads,
         all_drafts,
     }
@@ -448,7 +455,7 @@ mod tests {
         let reentrant_ok = Arc::new(AtomicBool::new(false));
         let reentrant_c = Arc::clone(&reentrant_ok);
         notifier.set_sink(Some(ChangeSink::new(move |msg| {
-            let unlocked = notifier_c.sink.try_lock().is_some();
+            let unlocked = notifier_c.inner.sink.try_lock().is_some();
             reentrant_c.store(unlocked, Ordering::SeqCst);
             changes_c.lock().push(msg);
         })));

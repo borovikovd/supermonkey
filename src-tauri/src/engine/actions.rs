@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 
 use crate::db::{
-    Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction,
-    WriteTx,
+    Db, DraftAttachmentItem, DraftRecord, NewOp, NewOutbox, StoreError, UndoAction, WriteTx,
 };
 use crate::model::ipc::{DraftAttachment, DraftSave, Setting, SplitInfo};
 use crate::model::query::Query;
 use crate::model::{
     AccountId, DraftId, GmailMessageId, LabelId, Millis, OpKind, OutboxId, PinKind, Split, SplitId,
-    Thread, ThreadAction, ThreadChange, ThreadId, UndoEntryId,
+    ThreadAction, ThreadChange, ThreadId, UndoEntryId,
 };
 
 use super::CoreError;
@@ -68,15 +67,14 @@ pub(crate) fn apply_thread_action(
     let mut any_op = false;
 
     for tid in threads {
-        let Some(row) = tx.read().thread_row(tid)? else {
+        let Some((row_account, snooze_until)) = tx.read().thread_account_and_snooze(tid)? else {
             continue;
         };
-        if row.account != account {
+        if row_account != account {
             continue;
         }
-        let msgs = tx.read().thread_messages(tid)?;
-        let thread = Thread::new(msgs.into_iter().map(MessageRecord::into_facts).collect());
-        let planned = action.plan(tid, &thread, row.snooze_until);
+        let thread = tx.read().thread_facts(tid)?;
+        let planned = action.plan(tid, &thread, snooze_until);
         if planned.change.is_noop() {
             continue;
         }
@@ -237,17 +235,18 @@ fn undo_modify(
 ) -> Result<(), CoreError> {
     let mut any_op = false;
     for change in changes {
-        let Some(row) = tx.read().thread_row(change.thread)? else {
+        let Some((row_account, prev_before_undo)) =
+            tx.read().thread_account_and_snooze(change.thread)?
+        else {
             continue;
         };
-        if row.account != account {
+        if row_account != account {
             continue;
         }
-        let prev_before_undo = row.snooze_until;
         let snooze_now = change.snooze_undone(prev_before_undo);
         let tid = change.thread;
-        let msgs = tx.read().thread_messages(tid)?;
-        let by_id: HashMap<_, _> = msgs.iter().map(|m| (m.id, m)).collect();
+        let thread = tx.read().thread_facts(tid)?;
+        let by_id: HashMap<_, _> = thread.messages().iter().map(|m| (m.id, m)).collect();
         let mut revert_msgs = Vec::with_capacity(change.messages.len());
 
         for mc in change.messages {

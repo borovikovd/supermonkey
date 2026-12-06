@@ -163,12 +163,11 @@ async fn ensure_connect_history(
 
 async fn threads_needing_bodies_in_scope(
     slot: &AccountSlot,
-    ids: &[GmailThreadId],
-) -> Vec<GmailThreadId> {
-    if ids.is_empty() {
-        return Vec::new();
+    want: HashSet<GmailThreadId>,
+) -> (Vec<GmailThreadId>, HashSet<GmailThreadId>) {
+    if want.is_empty() {
+        return (Vec::new(), want);
     }
-    let want: HashSet<GmailThreadId> = ids.iter().cloned().collect();
     let acct = slot.account;
     slot.pool
         .read(move |db| {
@@ -180,12 +179,11 @@ async fn threads_needing_bodies_in_scope(
                 .collect();
             let tids: Vec<ThreadId> = scoped.iter().map(|(tid, _)| *tid).collect();
             let missing = db.threads_needing_bodies(&tids)?;
-            Ok::<_, StoreError>(
-                scoped
-                    .into_iter()
-                    .filter_map(|(tid, gtid)| missing.contains(&tid).then_some(gtid))
-                    .collect(),
-            )
+            let needing = scoped
+                .into_iter()
+                .filter_map(|(tid, gtid)| missing.contains(&tid).then_some(gtid))
+                .collect();
+            Ok::<_, StoreError>((needing, want))
         })
         .await
         .unwrap_or_default()
@@ -193,10 +191,22 @@ async fn threads_needing_bodies_in_scope(
 
 async fn enqueue_missing_bodies(
     slot: &AccountSlot,
-    ids: &[GmailThreadId],
+    want: HashSet<GmailThreadId>,
     priority: FetchPriority,
 ) -> HashSet<GmailThreadId> {
-    let needing = threads_needing_bodies_in_scope(slot, ids).await;
+    let (needing, want) = threads_needing_bodies_in_scope(slot, want).await;
+    for id in needing {
+        slot.enqueue_fetch(id, Format::Full, priority);
+    }
+    want
+}
+
+async fn enqueue_missing_bodies_tracked(
+    slot: &AccountSlot,
+    want: HashSet<GmailThreadId>,
+    priority: FetchPriority,
+) -> HashSet<GmailThreadId> {
+    let (needing, _) = threads_needing_bodies_in_scope(slot, want).await;
     let mut queued = HashSet::with_capacity(needing.len());
     for id in needing {
         slot.enqueue_fetch(id.clone(), Format::Full, priority);
@@ -217,12 +227,11 @@ async fn known_thread_ids(slot: &AccountSlot) -> HashSet<GmailThreadId> {
 }
 
 fn collect_secondary_scope(
-    inbox_ids: &[GmailThreadId],
+    inbox_set: &HashSet<GmailThreadId>,
     draft_threads: Vec<GmailThreadId>,
     starred_ids: Vec<GmailThreadId>,
     sent_ids: Vec<GmailThreadId>,
-) -> Vec<GmailThreadId> {
-    let inbox_set: HashSet<&GmailThreadId> = inbox_ids.iter().collect();
+) -> (Vec<GmailThreadId>, HashSet<GmailThreadId>) {
     let mut secondary_scope = Vec::new();
     let mut seen = HashSet::new();
     for id in draft_threads.into_iter().chain(starred_ids).chain(sent_ids) {
@@ -230,7 +239,7 @@ fn collect_secondary_scope(
             secondary_scope.push(id);
         }
     }
-    secondary_scope
+    (secondary_scope, seen)
 }
 
 async fn run_connect_sync(
@@ -256,19 +265,20 @@ async fn run_connect_sync(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    enqueue_missing_bodies(slot, &inbox_ids, FetchPriority::ConnectSecondary).await;
+    let inbox_set: HashSet<GmailThreadId> = inbox_ids.into_iter().collect();
+    let inbox_set = enqueue_missing_bodies(slot, inbox_set, FetchPriority::ConnectSecondary).await;
 
     let draft_threads = reconcile_drafts_with_gmail(slot, gmail, GmailPriority::P4).await?;
     let (starred_ids, sent_ids) =
         list_starred_and_recent_sent_thread_ids(gmail, GmailPriority::P5).await?;
-    let secondary_scope = collect_secondary_scope(&inbox_ids, draft_threads, starred_ids, sent_ids);
+    let (secondary_ordered, secondary_set) =
+        collect_secondary_scope(&inbox_set, draft_threads, starred_ids, sent_ids);
 
     fetch_batch_required(
         slot,
-        secondary_scope
-            .iter()
-            .filter(|id| !known.contains(*id))
-            .cloned(),
+        secondary_ordered
+            .into_iter()
+            .filter(|id| !known.contains(id)),
         FetchPriority::ConnectSecondary,
         cancel,
     )
@@ -276,7 +286,7 @@ async fn run_connect_sync(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    enqueue_missing_bodies(slot, &secondary_scope, FetchPriority::ConnectSecondary).await;
+    let _ = enqueue_missing_bodies(slot, secondary_set, FetchPriority::ConnectSecondary).await;
 
     let acct = slot.account;
     slot.write_sync("mark account connected", move |tx, _| {
@@ -623,7 +633,7 @@ async fn run_full_resync(
     let inbox_ids = list_inbox_thread_ids(gmail, GmailPriority::P2).await?;
     let (starred_ids, sent_ids) =
         list_starred_and_recent_sent_thread_ids(gmail, GmailPriority::P2).await?;
-    let first_sync_scope: HashSet<GmailThreadId> = inbox_ids
+    let mut first_sync_scope: HashSet<GmailThreadId> = inbox_ids
         .into_iter()
         .chain(starred_ids)
         .chain(sent_ids)
@@ -694,13 +704,9 @@ async fn run_full_resync(
         return Ok(());
     }
 
-    let body_scope: Vec<GmailThreadId> = first_sync_scope
-        .into_iter()
-        .chain(to_fetch)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let queued_full = enqueue_missing_bodies(slot, &body_scope, FetchPriority::SyncNew).await;
+    first_sync_scope.extend(to_fetch);
+    let queued_full =
+        enqueue_missing_bodies_tracked(slot, first_sync_scope, FetchPriority::SyncNew).await;
 
     for gtid in reconcile_drafts_with_gmail(slot, gmail, GmailPriority::P2).await? {
         if !queued_full.contains(&gtid) {

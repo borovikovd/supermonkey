@@ -438,7 +438,7 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
                 val.into_owned(),
                 prefix,
             ))),
-            "label" => Some(Expr::Term(Term::Label(val.into_owned()))),
+            "label" => Some(Expr::Term(Term::label(val.into_owned()))),
             "is" => Some(self.parse_is(&val, start)),
             "in" => Some(self.parse_in(val, start)),
             "has" => Some(self.parse_has(&val, start)),
@@ -486,7 +486,7 @@ impl<'a, Tz: TimeZone> Parser<'a, Tz> {
             "draft" | "drafts" => Expr::Term(Term::Flag(Flag::InDrafts)),
             "anywhere" => Expr::Term(Term::Flag(Flag::InAnywhere)),
             "snoozed" => Expr::Term(Term::Flag(Flag::IsSnoozed)),
-            _ => Expr::Term(Term::Label(val.into_owned())),
+            _ => Expr::Term(Term::label(val.into_owned())),
         }
     }
 

@@ -36,6 +36,7 @@ struct ActiveListing {
     cancel: CancellationToken,
     more: Arc<Notify>,
     state: ListingState,
+    seen_hits: HashSet<ThreadId>,
 }
 
 #[derive(Clone)]
@@ -119,6 +120,7 @@ impl ListingManager {
                     cancel: cancel.clone(),
                     more: Arc::clone(&more),
                     state: ListingState::default(),
+                    seen_hits: HashSet::new(),
                 },
             );
         }
@@ -173,16 +175,15 @@ enum RemoteQuery {
     View(GmailListing),
 }
 
-fn update_listing(inner: &ListingInner, key: &ListQuery, account: AccountId, state: ListingState) {
+fn mutate_listing(
+    inner: &ListingInner,
+    key: &ListQuery,
+    account: AccountId,
+    update: impl FnOnce(&mut ActiveListing) -> bool,
+) {
     let changed = {
         let mut map = inner.active.lock();
-        if let Some(entry) = map.get_mut(key) {
-            let diff = entry.state != state;
-            entry.state = state;
-            diff
-        } else {
-            false
-        }
+        map.get_mut(key).is_some_and(update)
     };
     if changed {
         let _rev = inner.notifier.emit(DbChanged {
@@ -190,6 +191,21 @@ fn update_listing(inner: &ListingInner, key: &ListQuery, account: AccountId, sta
             ..DbChanged::default()
         });
     }
+}
+
+fn set_listing_flags(
+    inner: &ListingInner,
+    key: &ListQuery,
+    account: AccountId,
+    searching: bool,
+    more: bool,
+) {
+    mutate_listing(inner, key, account, |entry| {
+        let diff = entry.state.searching != searching || entry.state.more != more;
+        entry.state.searching = searching;
+        entry.state.more = more;
+        diff
+    });
 }
 
 #[expect(
@@ -215,7 +231,7 @@ async fn run_listing(
             }
             let gmail_q = gmail_query(query);
             if gmail_q.trim().is_empty() {
-                update_listing(&inner, &key, account, ListingState::default());
+                set_listing_flags(&inner, &key, account, false, false);
                 return;
             }
             let parsed = Query::parse_search(query, &inner.clock.local_now());
@@ -231,8 +247,6 @@ async fn run_listing(
     };
 
     let mut page_token: Option<PageToken> = None;
-    let mut remote_hits: Vec<ThreadId> = Vec::new();
-    let mut seen_hits: HashSet<ThreadId> = HashSet::new();
     let mut online_rx = inner.network.subscribe();
     let mut backoff = Backoff::new();
 
@@ -241,16 +255,7 @@ async fn run_listing(
             return;
         }
         if !inner.network.is_online() {
-            update_listing(
-                &inner,
-                &key,
-                account,
-                ListingState {
-                    remote_hits: remote_hits.clone(),
-                    searching: false,
-                    more: page_token.is_some(),
-                },
-            );
+            set_listing_flags(&inner, &key, account, false, page_token.is_some());
             if !wait_for_online(&mut online_rx, &cancel).await {
                 return;
             }
@@ -261,30 +266,12 @@ async fn run_listing(
             return;
         };
         let Some((grant_gen, gmail)) = slot.gmail() else {
-            update_listing(
-                &inner,
-                &key,
-                account,
-                ListingState {
-                    remote_hits,
-                    searching: false,
-                    more: false,
-                },
-            );
+            set_listing_flags(&inner, &key, account, false, false);
             return;
         };
 
         let busy = inner.activity.enter();
-        update_listing(
-            &inner,
-            &key,
-            account,
-            ListingState {
-                remote_hits: remote_hits.clone(),
-                searching: true,
-                more: page_token.is_some(),
-            },
-        );
+        set_listing_flags(&inner, &key, account, true, page_token.is_some());
 
         let Some(loaded) = cancel
             .run_until_cancelled(load_listing_page(
@@ -306,16 +293,7 @@ async fn run_listing(
             }
             Err(err) if err.outcome == Outcome::Offline || !inner.network.is_online() => {
                 inner.network.lost_if_unreachable(&err);
-                update_listing(
-                    &inner,
-                    &key,
-                    account,
-                    ListingState {
-                        remote_hits: remote_hits.clone(),
-                        searching: false,
-                        more: page_token.is_some(),
-                    },
-                );
+                set_listing_flags(&inner, &key, account, false, page_token.is_some());
                 drop(busy);
                 if !wait_for_online(&mut online_rx, &cancel).await {
                     return;
@@ -333,54 +311,31 @@ async fn run_listing(
                 continue;
             }
             Err(_) => {
-                update_listing(
-                    &inner,
-                    &key,
-                    account,
-                    ListingState {
-                        remote_hits,
-                        searching: false,
-                        more: page_token.is_some(),
-                    },
-                );
+                set_listing_flags(&inner, &key, account, false, page_token.is_some());
                 return;
             }
         };
         backoff.reset();
 
-        for tid in page.hits {
-            if seen_hits.insert(tid) {
-                remote_hits.push(tid);
-            }
-        }
-
         page_token = page.next;
         let has_more = page_token.is_some();
+        let new_hits = page.hits;
+        mutate_listing(&inner, &key, account, |entry| {
+            let mut diff = entry.state.searching || entry.state.more != has_more;
+            entry.state.searching = false;
+            entry.state.more = has_more;
+            for tid in new_hits {
+                if entry.seen_hits.insert(tid) {
+                    entry.state.remote_hits.push(tid);
+                    diff = true;
+                }
+            }
+            diff
+        });
+        drop(busy);
         if !has_more {
-            update_listing(
-                &inner,
-                &key,
-                account,
-                ListingState {
-                    remote_hits,
-                    searching: false,
-                    more: false,
-                },
-            );
-            drop(busy);
             return;
         }
-        update_listing(
-            &inner,
-            &key,
-            account,
-            ListingState {
-                remote_hits: remote_hits.clone(),
-                searching: false,
-                more: true,
-            },
-        );
-        drop(busy);
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -472,23 +427,26 @@ async fn fetch_listing_page(
 async fn resolve_or_fetch_hit(
     slot: &AccountSlot,
     gmail: &Gmail,
-    gtid: &GmailThreadId,
+    gtid: GmailThreadId,
 ) -> Result<Option<ThreadId>, GmailError> {
     let acct = slot.account;
-    let lookup = gtid.clone();
-    if let Some(tid) = slot
+    let Ok((gtid, found)) = slot
         .pool
-        .read(move |db| db.thread_by_gmail(acct, &lookup))
+        .read(move |db| {
+            let found = db.thread_by_gmail(acct, &gtid)?;
+            Ok::<_, crate::db::StoreError>((gtid, found))
+        })
         .await
-        .ok()
-        .flatten()
-    {
+    else {
+        return Ok(None);
+    };
+    if let Some(tid) = found {
         return Ok(Some(tid));
     }
     fetch_and_ingest_thread(
         slot,
         gmail,
-        gtid,
+        &gtid,
         IngestOpts {
             format: Format::Metadata,
             priority: GmailPriority::P3,
@@ -514,7 +472,7 @@ async fn load_listing_page(
     let page = fetch_listing_page(gmail, &slot.pool, slot.account, query, page_token).await?;
     let mut hits = Vec::with_capacity(page.threads.len());
     for tref in page.threads {
-        match resolve_or_fetch_hit(slot, gmail, &tref.id).await {
+        match resolve_or_fetch_hit(slot, gmail, tref.id).await {
             Ok(Some(tid)) => hits.push(tid),
             Err(err) if err.is_transient() || err.is_auth_failed() => {
                 return Err(err);

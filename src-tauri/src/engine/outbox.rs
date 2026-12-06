@@ -1,7 +1,6 @@
 use crate::db::{NewNotice, NewOp, OutboxItem, StoreError, WriteTx};
 use crate::model::{
-    AccountId, GmailDraftId, GmailMessageId, GmailThreadId, NoticeKind, OpKind, OutboxId,
-    OutboxState, SystemLabel,
+    AccountId, GmailDraftId, GmailMessageId, NoticeKind, OpKind, OutboxId, OutboxState, SystemLabel,
 };
 
 use super::actions::schedule_draft_upsert;
@@ -15,15 +14,9 @@ pub(crate) enum OutboxEvent {
     UndoRequested,
     ToastClosed,
     DraftWritten(GmailDraftId),
-    DraftWriteFailed {
-        transient: bool,
-        message: String,
-    },
+    DraftWriteFailed { transient: bool, message: String },
     AuthFailed,
-    SendSucceeded {
-        message_id: GmailMessageId,
-        thread_id: GmailThreadId,
-    },
+    SendSucceeded { message_id: GmailMessageId },
     SendRejected(String),
     SendUncertain,
     ProbeDraftPresent,
@@ -69,10 +62,7 @@ pub(crate) fn step(item: &mut OutboxItem, event: OutboxEvent) -> OutboxCommand {
             step_draft_write_failed(item, transient, message)
         }
         OutboxEvent::AuthFailed => step_auth_failed(item),
-        OutboxEvent::SendSucceeded {
-            message_id,
-            thread_id: _,
-        } => step_send_succeeded(item, message_id),
+        OutboxEvent::SendSucceeded { message_id } => step_send_succeeded(item, message_id),
         OutboxEvent::SendRejected(message) => OutboxCommand::CancelToDraft {
             notice: Some(OutboxNotice::Failed(message)),
         },
@@ -389,10 +379,6 @@ mod tests {
         GmailMessageId("m1".to_owned())
     }
 
-    fn tid() -> GmailThreadId {
-        GmailThreadId("t1".to_owned())
-    }
-
     fn did() -> GmailDraftId {
         GmailDraftId("d1".to_owned())
     }
@@ -456,13 +442,7 @@ mod tests {
 
         let mut a = held.clone();
         assert_eq!(
-            step(
-                &mut a,
-                OutboxEvent::SendSucceeded {
-                    message_id: mid(),
-                    thread_id: tid(),
-                }
-            ),
+            step(&mut a, OutboxEvent::SendSucceeded { message_id: mid() }),
             OutboxCommand::TrashSentAndDelete { message_id: mid() }
         );
 

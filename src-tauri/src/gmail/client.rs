@@ -6,7 +6,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -95,11 +94,11 @@ impl Gmail {
     }
 
     pub async fn create_label(&self, name: &str, p: Priority) -> Result<Label, GmailError> {
-        let body = json!({
-            "name": name,
-            "labelListVisibility": "labelShow",
-            "messageListVisibility": "show",
-        });
+        let body = CreateLabelRef {
+            name,
+            label_list_visibility: "labelShow",
+            message_list_visibility: "show",
+        };
         self.post_json(&["labels"], &body, p, COST_LABEL_CREATE)
             .await
     }
@@ -112,13 +111,13 @@ impl Gmail {
     }
 
     pub async fn create_trash_filter(&self, from: &str, p: Priority) -> Result<Filter, GmailError> {
-        let body = json!({
-            "criteria": { "from": from },
-            "action": {
-                "addLabelIds": [SystemLabel::Trash.id()],
-                "removeLabelIds": [SystemLabel::Inbox.id()],
+        let body = CreateTrashFilterRef {
+            criteria: FilterCriteriaRef { from },
+            action: FilterActionRef {
+                add_label_ids: [SystemLabel::Trash.id()],
+                remove_label_ids: [SystemLabel::Inbox.id()],
             },
-        });
+        };
         self.post_json(&["settings", "filters"], &body, p, COST_FILTER_WRITE)
             .await
     }
@@ -223,7 +222,11 @@ impl Gmail {
         remove: &[LabelId],
         p: Priority,
     ) -> Result<(), GmailError> {
-        let payload = json!({ "ids": ids, "addLabelIds": add, "removeLabelIds": remove });
+        let payload = BatchModifyRef {
+            ids,
+            add_label_ids: add,
+            remove_label_ids: remove,
+        };
         self.send_empty(
             &Req {
                 method: Method::POST,
@@ -261,7 +264,11 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Message, GmailError> {
-        let body = raw_message_json(raw, thread_id);
+        let encoded = URL_SAFE_NO_PAD.encode(raw);
+        let body = RawMessageRef {
+            raw: &encoded,
+            thread_id,
+        };
         self.post_json(&["messages", "send"], &body, p, COST_SEND)
             .await
     }
@@ -325,7 +332,13 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Draft, GmailError> {
-        let body = json!({ "message": raw_message_json(raw, thread_id) });
+        let encoded = URL_SAFE_NO_PAD.encode(raw);
+        let body = CreateDraftRef {
+            message: RawMessageRef {
+                raw: &encoded,
+                thread_id,
+            },
+        };
         self.post_json(&["drafts"], &body, p, COST_DRAFT_CREATE)
             .await
     }
@@ -337,7 +350,14 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Draft, GmailError> {
-        let body = json!({ "id": id, "message": raw_message_json(raw, thread_id) });
+        let encoded = URL_SAFE_NO_PAD.encode(raw);
+        let body = UpdateDraftRef {
+            id,
+            message: RawMessageRef {
+                raw: &encoded,
+                thread_id,
+            },
+        };
         self.json(
             &Req {
                 method: Method::PUT,
@@ -352,7 +372,7 @@ impl Gmail {
     }
 
     pub async fn send_draft(&self, id: &GmailDraftId, p: Priority) -> Result<Message, GmailError> {
-        let body = json!({ "id": id });
+        let body = SendDraftRef { id };
         self.post_json(&["drafts", "send"], &body, p, COST_SEND)
             .await
     }
@@ -427,7 +447,7 @@ impl Gmail {
         body: Option<&B>,
     ) -> Result<T, GmailError> {
         let resp = self.send(req, body).await?;
-        serde_json::from_str(&resp.body)
+        serde_json::from_slice(&resp.body)
             .map_err(|e| GmailError::new(Outcome::NoResponse, format!("bad Gmail JSON: {e}")))
     }
 
@@ -467,14 +487,11 @@ impl Gmail {
     ) -> Result<ReadResponse, GmailError> {
         let url = self.endpoint(req.segments)?;
         let token = self.tokens.access_token().await.map_err(not_sent)?;
-        let encoded = body
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|e| GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string()))?;
+        let encoded = encode_body(body)?;
 
         let permit = self.scheduler.acquire(req.priority, req.cost).await;
         let first = self
-            .dispatch_once(req, url.clone(), encoded.clone(), token.expose())
+            .dispatch_once(req, url, encoded, token.expose())
             .await?;
         drop(permit);
 
@@ -484,9 +501,11 @@ impl Gmail {
                 .refresh_after_401(token.expose())
                 .await
                 .map_err(not_sent)?;
+            let retry_url = self.endpoint(req.segments)?;
+            let retry_encoded = encode_body(body)?;
             let _retry_permit = self.scheduler.acquire(req.priority, req.cost).await;
             let second = self
-                .dispatch_once(req, url, encoded, refreshed.expose())
+                .dispatch_once(req, retry_url, retry_encoded, refreshed.expose())
                 .await?;
             return if second.status.is_success() {
                 Ok(second)
@@ -523,12 +542,68 @@ impl Gmail {
     }
 }
 
-fn raw_message_json(raw: &[u8], thread_id: Option<&GmailThreadId>) -> Value {
-    let encoded = URL_SAFE_NO_PAD.encode(raw);
-    match thread_id {
-        Some(tid) => json!({ "raw": encoded, "threadId": tid }),
-        None => json!({ "raw": encoded }),
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLabelRef<'a> {
+    name: &'a str,
+    label_list_visibility: &'static str,
+    message_list_visibility: &'static str,
+}
+
+#[derive(Serialize)]
+struct FilterCriteriaRef<'a> {
+    from: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FilterActionRef {
+    add_label_ids: [&'static str; 1],
+    remove_label_ids: [&'static str; 1],
+}
+
+#[derive(Serialize)]
+struct CreateTrashFilterRef<'a> {
+    criteria: FilterCriteriaRef<'a>,
+    action: FilterActionRef,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchModifyRef<'a> {
+    ids: &'a [GmailMessageId],
+    add_label_ids: &'a [LabelId],
+    remove_label_ids: &'a [LabelId],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMessageRef<'a> {
+    raw: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<&'a GmailThreadId>,
+}
+
+#[derive(Serialize)]
+struct CreateDraftRef<'a> {
+    message: RawMessageRef<'a>,
+}
+
+#[derive(Serialize)]
+struct UpdateDraftRef<'a> {
+    id: &'a GmailDraftId,
+    message: RawMessageRef<'a>,
+}
+
+#[derive(Serialize)]
+struct SendDraftRef<'a> {
+    id: &'a GmailDraftId,
+}
+
+fn encode_body<B: Serialize>(body: Option<&B>) -> Result<Option<Vec<u8>>, GmailError> {
+    body.map(serde_json::to_vec)
+        .transpose()
+        .map_err(|e| GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string()))
 }
 
 fn not_sent(err: GmailError) -> GmailError {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
@@ -34,8 +35,13 @@ impl Addr {
     }
 
     #[must_use]
-    pub fn key(&self) -> String {
-        self.email.trim().to_ascii_lowercase()
+    pub fn key(&self) -> Cow<'_, str> {
+        let trimmed = self.email.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        }
     }
 
     #[must_use]
@@ -189,11 +195,11 @@ impl SystemLabel {
     }
 
     #[must_use]
-    pub fn is_non_personal_category(id: &str) -> bool {
-        matches!(
-            id.to_ascii_uppercase().as_str(),
-            "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_UPDATES" | "CATEGORY_FORUMS"
-        )
+    pub const fn is_non_personal_category(id: &str) -> bool {
+        id.eq_ignore_ascii_case("CATEGORY_PROMOTIONS")
+            || id.eq_ignore_ascii_case("CATEGORY_SOCIAL")
+            || id.eq_ignore_ascii_case("CATEGORY_UPDATES")
+            || id.eq_ignore_ascii_case("CATEGORY_FORUMS")
     }
 }
 

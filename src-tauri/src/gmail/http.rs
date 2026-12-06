@@ -195,7 +195,7 @@ impl GmailError {
 pub(super) struct ReadResponse {
     pub(super) status: StatusCode,
     pub(super) retry_after: Option<Duration>,
-    pub(super) body: String,
+    pub(super) body: Vec<u8>,
 }
 
 impl ReadResponse {
@@ -208,8 +208,9 @@ impl ReadResponse {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
         let body = response
-            .text()
+            .bytes()
             .await
+            .map(Vec::from)
             .map_err(|e| GmailError::from_transport(&e))?;
         Ok(Self {
             status,
@@ -225,25 +226,18 @@ impl ReadResponse {
         } else {
             message
         };
-        let rate_limited = || {
-            GmailError::new(
-                Outcome::RateLimited {
-                    retry_after: self.retry_after,
-                },
-                msg.clone(),
-            )
-        };
+        let retry_after = self.retry_after;
         match self.status.as_u16() {
             401 => GmailError::new(Outcome::Unauthorized, msg),
             404 => GmailError::new(Outcome::NotFound, msg),
             409 => GmailError::new(Outcome::Conflict, msg),
-            429 => rate_limited(),
+            429 => GmailError::new(Outcome::RateLimited { retry_after }, msg),
             403 if matches!(
                 reason.as_deref(),
                 Some("rateLimitExceeded" | "userRateLimitExceeded" | "backendError")
             ) =>
             {
-                rate_limited()
+                GmailError::new(Outcome::RateLimited { retry_after }, msg)
             }
             code @ 500..=599 => GmailError::new(Outcome::ServerError { status: code }, msg),
             code => GmailError::new(
@@ -275,8 +269,8 @@ struct GoogleErrorItem {
     reason: Option<String>,
 }
 
-fn parse_google_error(body: &str) -> (Option<String>, String) {
-    let Ok(Some(err)) = serde_json::from_str::<GoogleErrorEnvelope>(body).map(|e| e.error) else {
+fn parse_google_error(body: &[u8]) -> (Option<String>, String) {
+    let Ok(Some(err)) = serde_json::from_slice::<GoogleErrorEnvelope>(body).map(|e| e.error) else {
         return (None, String::new());
     };
     let reason = err.errors.into_iter().find_map(|i| i.reason);

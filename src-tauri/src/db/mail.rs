@@ -267,7 +267,12 @@ impl MessageBodyRecord {
     }
 }
 
-pub(super) const MESSAGE_FACTS_COLS: &str = "id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, message_id_hdr, in_reply_to, references_hdr, is_list, is_draft, has_attachments, label_ids";
+macro_rules! message_facts_cols {
+    () => {
+        "id, gmail_id, internal_date, from_name, from_email, to_addrs, cc_addrs, subject, snippet, message_id_hdr, in_reply_to, references_hdr, is_list, is_draft, has_attachments, label_ids"
+    };
+}
+pub(super) use message_facts_cols;
 
 pub(super) fn message_facts_from_row(r: &Row<'_>) -> rusqlite::Result<MessageFacts> {
     Ok(MessageFacts {
@@ -311,6 +316,27 @@ impl Db<'_> {
         };
         row.labels = self.thread_labels_for(id)?;
         Ok(Some(row))
+    }
+
+    pub fn thread_account(self, id: ThreadId) -> Result<Option<AccountId>, StoreError> {
+        self.optional(
+            "SELECT account_id FROM threads WHERE id = ?1",
+            [id],
+            "read thread account",
+            |r| r.get(0),
+        )
+    }
+
+    pub fn thread_account_and_snooze(
+        self,
+        id: ThreadId,
+    ) -> Result<Option<(AccountId, Option<Millis>)>, StoreError> {
+        self.optional(
+            "SELECT account_id, snooze_until FROM threads WHERE id = ?1",
+            [id],
+            "read thread account and snooze",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     pub fn thread_rows(self, ids: &[ThreadId]) -> Result<Vec<ThreadRow>, StoreError> {
@@ -548,28 +574,30 @@ impl Db<'_> {
     }
 
     pub fn all_live_attachment_paths(self) -> Result<HashSet<String>, StoreError> {
-        let mut live: HashSet<String> = self
-            .all(
-                "SELECT local_path FROM attachments WHERE local_path IS NOT NULL",
-                [],
-                "list all live attachment paths",
-                |r| r.get::<_, String>(0),
-            )?
-            .into_iter()
-            .collect();
-        let draft_atts: Vec<Vec<super::DraftAttachmentItem>> = self.all(
+        let mut live = HashSet::new();
+        self.visit(
+            "SELECT local_path FROM attachments WHERE local_path IS NOT NULL",
+            [],
+            "list all live attachment paths",
+            |r| {
+                live.insert(r.get::<_, String>(0)?);
+                Ok(())
+            },
+        )?;
+        self.visit(
             "SELECT attachments FROM drafts",
             [],
             "list draft attachment paths",
-            |r| json_col(r, 0),
-        )?;
-        for list in draft_atts {
-            for att in list {
-                if let Some(path) = att.path {
-                    live.insert(path);
+            |r| {
+                let list: Vec<super::DraftAttachmentItem> = json_col(r, 0)?;
+                for att in list {
+                    if let Some(path) = att.path {
+                        live.insert(path);
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         Ok(live)
     }
 
@@ -586,12 +614,15 @@ impl Db<'_> {
         )
     }
 
-    pub fn due_snoozes(self, now: Millis) -> Result<Vec<(AccountId, ThreadId)>, StoreError> {
+    pub fn due_snoozes(
+        self,
+        now: Millis,
+    ) -> Result<Vec<(AccountId, ThreadId, Millis)>, StoreError> {
         self.all(
-            "SELECT account_id, id FROM threads WHERE snooze_until IS NOT NULL AND snooze_until <= ?1",
+            "SELECT account_id, id, snooze_until FROM threads WHERE snooze_until IS NOT NULL AND snooze_until <= ?1",
             [now],
             "find due snoozes",
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
     }
 
@@ -637,20 +668,30 @@ impl Db<'_> {
             return Ok(HashSet::new());
         }
         let encoded = id_list(ids)?;
-        let rows = self.all(
+        let mut out = HashSet::new();
+        self.visit(
             "SELECT DISTINCT thread_id FROM messages WHERE is_draft = 0 AND has_body = 0 AND thread_id IN (SELECT value FROM json_each(?1))",
             [encoded],
             "find threads needing bodies",
-            |r| r.get::<_, ThreadId>(0),
+            |r| {
+                out.insert(r.get::<_, ThreadId>(0)?);
+                Ok(())
+            },
         )?;
-        Ok(rows.into_iter().collect())
+        Ok(out)
     }
 
     fn load_message_facts(self, tid: ThreadId) -> Result<Vec<MessageFacts>, StoreError> {
-        let sql = format!(
-            "SELECT {MESSAGE_FACTS_COLS} FROM messages WHERE thread_id = ?1 ORDER BY internal_date, id"
-        );
-        self.all(&sql, [tid], "load message facts", message_facts_from_row)
+        self.all(
+            concat!(
+                "SELECT ",
+                message_facts_cols!(),
+                " FROM messages WHERE thread_id = ?1 ORDER BY internal_date, id"
+            ),
+            [tid],
+            "load message facts",
+            message_facts_from_row,
+        )
     }
 
     fn thread_labels_for(self, id: ThreadId) -> Result<Vec<LabelId>, StoreError> {
@@ -667,16 +708,19 @@ impl Db<'_> {
         rows: &mut [ThreadRow],
         ids_json: &str,
     ) -> Result<(), StoreError> {
-        let pairs = self.all(
+        let mut grouped: HashMap<ThreadId, Vec<LabelId>> = HashMap::new();
+        self.visit(
             "SELECT thread_id, label_id FROM thread_labels WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY label_id",
             [ids_json],
             "batch read thread labels",
-            |r| Ok((r.get::<_, ThreadId>(0)?, r.get::<_, LabelId>(1)?)),
+            |r| {
+                grouped
+                    .entry(r.get::<_, ThreadId>(0)?)
+                    .or_default()
+                    .push(r.get::<_, LabelId>(1)?);
+                Ok(())
+            },
         )?;
-        let mut grouped: HashMap<ThreadId, Vec<LabelId>> = HashMap::new();
-        for (tid, lid) in pairs {
-            grouped.entry(tid).or_default().push(lid);
-        }
         for row in rows {
             if let Some(labels) = grouped.remove(&row.id) {
                 row.labels = labels;
@@ -694,7 +738,8 @@ impl Db<'_> {
         }
         let ids: Vec<MessageId> = msgs.iter().map(|m| m.id).collect();
         let encoded = id_list(&ids)?;
-        let atts = self.all(
+        let mut grouped: HashMap<MessageId, Vec<AttachmentRecord>> = HashMap::new();
+        self.visit(
             concat!(
                 "SELECT ",
                 att_cols!(),
@@ -702,12 +747,12 @@ impl Db<'_> {
             ),
             [encoded],
             "batch read attachments",
-            AttachmentRecord::from_row,
+            |r| {
+                let att = AttachmentRecord::from_row(r)?;
+                grouped.entry(att.message).or_default().push(att);
+                Ok(())
+            },
         )?;
-        let mut grouped: HashMap<MessageId, Vec<AttachmentRecord>> = HashMap::new();
-        for att in atts {
-            grouped.entry(att.message).or_default().push(att);
-        }
         Ok(grouped)
     }
 }
@@ -860,28 +905,34 @@ impl WriteTx<'_> {
         msg_id: MessageId,
         attachments: &[NewAttachment],
     ) -> Result<(), StoreError> {
-        let existing: HashMap<String, Option<String>> = self
-            .read()
-            .attachments_for_message(msg_id)?
-            .into_iter()
-            .map(|a| (a.part_id, a.local_path))
-            .collect();
-        let keep: HashSet<&str> = attachments.iter().map(|a| a.part_id.as_str()).collect();
-        let mut removed_paths = Vec::new();
-        for (old_part, old_path) in &existing {
-            if !keep.contains(old_part.as_str()) {
-                self.read().execute(
-                    "DELETE FROM attachments WHERE message_id = ?1 AND part_id = ?2",
-                    params![msg_id, old_part],
-                    "delete removed attachment",
-                )?;
-                if let Some(path) = old_path {
-                    removed_paths.push(path.clone());
+        let mut existing: HashMap<String, Option<String>> = HashMap::new();
+        self.read().visit(
+            "SELECT part_id, local_path FROM attachments WHERE message_id = ?1",
+            [msg_id],
+            "list existing attachment paths",
+            |r| {
+                existing.insert(r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?);
+                Ok(())
+            },
+        )?;
+        if !existing.is_empty() {
+            let keep: HashSet<&str> = attachments.iter().map(|a| a.part_id.as_str()).collect();
+            let mut removed_paths = Vec::new();
+            for (old_part, old_path) in &mut existing {
+                if !keep.contains(old_part.as_str()) {
+                    self.read().execute(
+                        "DELETE FROM attachments WHERE message_id = ?1 AND part_id = ?2",
+                        params![msg_id, old_part],
+                        "delete removed attachment",
+                    )?;
+                    if let Some(path) = old_path.take() {
+                        removed_paths.push(path);
+                    }
                 }
             }
-        }
-        if !removed_paths.is_empty() {
-            self.record().removed_attachment_files.extend(removed_paths);
+            if !removed_paths.is_empty() {
+                self.record().removed_attachment_files.extend(removed_paths);
+            }
         }
         for att in attachments {
             let local_path = att
@@ -934,28 +985,47 @@ impl WriteTx<'_> {
         msg_id: MessageId,
         labels: &LabelSet,
     ) -> Result<Option<ThreadId>, StoreError> {
-        let Some(msg) = self.read().message(msg_id)? else {
+        let Some((account, thread, is_draft, current_labels)) = self.read().optional(
+            "SELECT account_id, thread_id, is_draft, label_ids FROM messages WHERE id = ?1",
+            [msg_id],
+            "read message labels",
+            |r| {
+                Ok((
+                    r.get::<_, AccountId>(0)?,
+                    r.get::<_, ThreadId>(1)?,
+                    r.get::<_, bool>(2)?,
+                    json_col::<LabelSet>(r, 3)?,
+                ))
+            },
+        )?
+        else {
             return Ok(None);
         };
-        if msg.labels == *labels {
-            return Ok(Some(msg.thread));
+        if current_labels == *labels {
+            return Ok(Some(thread));
         }
         let rev = self.stamp();
         let is_live =
-            !msg.is_draft && !labels.has(SystemLabel::Trash) && !labels.has(SystemLabel::Spam);
+            !is_draft && !labels.has(SystemLabel::Trash) && !labels.has(SystemLabel::Spam);
         let encoded = to_json(labels)?;
         self.read().execute(
             "UPDATE messages SET label_ids = ?2, is_live = ?3, rev = ?4 WHERE id = ?1",
             params![msg_id, encoded, is_live, rev],
             "set message labels",
         )?;
-        self.record().thread(msg.account, msg.thread);
-        self.touch(Some(msg.account), Table::Messages);
-        Ok(Some(msg.thread))
+        self.record().thread(account, thread);
+        self.touch(Some(account), Table::Messages);
+        Ok(Some(thread))
     }
 
     pub fn delete_message(&mut self, msg_id: MessageId) -> Result<Option<ThreadId>, StoreError> {
-        let Some(msg) = self.read().message(msg_id)? else {
+        let Some((account, thread)) = self.read().optional(
+            "SELECT account_id, thread_id FROM messages WHERE id = ?1",
+            [msg_id],
+            "read message ownership",
+            |r| Ok((r.get::<_, AccountId>(0)?, r.get::<_, ThreadId>(1)?)),
+        )?
+        else {
             return Ok(None);
         };
         let rev = self.stamp();
@@ -990,15 +1060,15 @@ impl WriteTx<'_> {
                 params![did, rev],
                 "stamp unlinked draft",
             )?;
-            self.record().draft(msg.account, did);
+            self.record().draft(account, did);
         }
-        self.touch(Some(msg.account), Table::Messages);
-        self.derive_thread(msg.thread)?;
-        Ok(Some(msg.thread))
+        self.touch(Some(account), Table::Messages);
+        self.derive_thread(thread)?;
+        Ok(Some(thread))
     }
 
     pub fn delete_thread(&mut self, id: ThreadId) -> Result<(), StoreError> {
-        let Some(row) = self.read().thread_row(id)? else {
+        let Some(account) = self.read().thread_account(id)? else {
             return Ok(());
         };
         let rev = self.stamp();
@@ -1030,10 +1100,10 @@ impl WriteTx<'_> {
                 params![did, rev],
                 "stamp draft after thread delete",
             )?;
-            self.record().draft(row.account, did);
+            self.record().draft(account, did);
         }
-        self.record().thread(row.account, id);
-        self.touch(Some(row.account), Table::Messages);
+        self.record().thread(account, id);
+        self.touch(Some(account), Table::Messages);
         Ok(())
     }
 
@@ -1042,10 +1112,10 @@ impl WriteTx<'_> {
         id: ThreadId,
         snooze_until: Option<Millis>,
     ) -> Result<(), StoreError> {
-        let Some(row) = self.read().thread_row(id)? else {
+        let Some((account, current_snooze)) = self.read().thread_account_and_snooze(id)? else {
             return Ok(());
         };
-        if row.snooze_until == snooze_until {
+        if current_snooze == snooze_until {
             return Ok(());
         }
         let rev = self.stamp();
@@ -1054,7 +1124,7 @@ impl WriteTx<'_> {
             params![id, snooze_until, rev],
             "update thread snooze",
         )?;
-        self.record().thread(row.account, id);
+        self.record().thread(account, id);
         Ok(())
     }
 
@@ -1098,7 +1168,7 @@ impl WriteTx<'_> {
     }
 
     pub fn derive_thread(&mut self, id: ThreadId) -> Result<(), StoreError> {
-        let Some(row) = self.read().thread_row(id)? else {
+        let Some(account) = self.read().thread_account(id)? else {
             return Ok(());
         };
         let facts = self.read().load_message_facts(id)?;
@@ -1110,7 +1180,7 @@ impl WriteTx<'_> {
             return self.delete_thread(id);
         };
         let split_id = if digest.in_inbox() {
-            self.route_thread(row.account, &thread)?
+            self.route_thread(account, &thread, Some(&digest.labels))?
         } else {
             None
         };
@@ -1142,11 +1212,11 @@ impl WriteTx<'_> {
         for label in &digest.labels {
             self.read().execute(
                 "INSERT INTO thread_labels (thread_id, account_id, label_id) VALUES (?1, ?2, ?3)",
-                params![id, row.account, label],
+                params![id, account, label],
                 "insert thread label",
             )?;
         }
-        self.record().thread(row.account, id);
+        self.record().thread(account, id);
         Ok(())
     }
 
@@ -1160,7 +1230,7 @@ impl WriteTx<'_> {
         for (tid, old_split) in inbox {
             let facts = self.read().load_message_facts(tid)?;
             let thread = Thread::new(facts);
-            let new_split = self.route_thread(account, &thread)?;
+            let new_split = self.route_thread(account, &thread, None)?;
             if new_split != old_split {
                 let rev = self.stamp();
                 self.read().execute(
@@ -1178,6 +1248,7 @@ impl WriteTx<'_> {
         &mut self,
         account: AccountId,
         thread: &Thread,
+        labels: Option<&LabelSet>,
     ) -> Result<Option<SplitId>, StoreError> {
         if !self.routing.contains_key(&account) {
             let db = self.read();
@@ -1196,10 +1267,12 @@ impl WriteTx<'_> {
                 },
             );
         }
-        Ok(self
-            .routing
-            .get(&account)
-            .and_then(|c| c.router.route(thread, &c.identity, &c.user_labels)))
+        Ok(self.routing.get(&account).and_then(|c| match labels {
+            Some(ls) => c
+                .router
+                .route_with_labels(thread, ls, &c.identity, &c.user_labels),
+            None => c.router.route(thread, &c.identity, &c.user_labels),
+        }))
     }
 }
 

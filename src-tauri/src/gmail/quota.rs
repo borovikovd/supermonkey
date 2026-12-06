@@ -100,10 +100,10 @@ pub(super) const fn cost_thread_get(format: Format) -> Units {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Scheduler {
     config: QuotaConfig,
-    accounts: Arc<Mutex<HashMap<String, Arc<AccountScheduler>>>>,
+    accounts: Mutex<HashMap<String, Arc<AccountScheduler>>>,
 }
 
 impl Scheduler {
@@ -111,7 +111,7 @@ impl Scheduler {
     pub fn new(config: QuotaConfig) -> Self {
         Self {
             config,
-            accounts: Arc::new(Mutex::new(HashMap::new())),
+            accounts: Mutex::new(HashMap::new()),
         }
     }
 

@@ -236,15 +236,8 @@ async fn prepare_wire_thread(
                     && let Some(bytes) = p.inline_data
                     && let Some(dir) = attachments_dir
                 {
-                    save_inline_attachment(
-                        dir.to_path_buf(),
-                        msg.id.clone(),
-                        p.id.clone(),
-                        p.filename.clone(),
-                        bytes,
-                        now,
-                    )
-                    .await
+                    let path = inline_attachment_path(dir, &msg.id, &p.id, &p.filename);
+                    save_inline_attachment(path, bytes, now).await
                 } else {
                     None
                 };
@@ -342,12 +335,6 @@ fn commit_ingested_thread(
         return Ok(IngestResult::default());
     };
     let identity = acct.into_identity();
-    let all_identities: Vec<Identity> = tx
-        .read()
-        .accounts()?
-        .into_iter()
-        .map(AccountRecord::into_identity)
-        .collect();
 
     let existing_tid = tx.read().thread_by_gmail(account, args.gmail_tid)?;
     let before_row = existing_tid
@@ -384,21 +371,34 @@ fn commit_ingested_thread(
         });
     }
 
-    let (gmail_to_local, known_locals) = load_label_maps(tx, account)?;
+    let (remapped, known_locals) = load_label_maps(tx, account)?;
     let mut unknown_labels = false;
     for item in &mut prepared {
-        let mut mapped = LabelSet::new();
-        for gid in std::mem::take(&mut item.new_msg.labels) {
-            if let Some(local) = gmail_to_local.get(&gid) {
-                mapped.insert(local.clone());
-            } else {
-                if !SystemLabel::is_system_id(gid.as_str()) && !known_locals.contains(&gid) {
-                    unknown_labels = true;
+        let needs_remap = !remapped.is_empty()
+            && item
+                .new_msg
+                .labels
+                .iter()
+                .any(|gid| remapped.contains_key(gid));
+        if needs_remap {
+            let mut mapped = LabelSet::new();
+            for gid in std::mem::take(&mut item.new_msg.labels) {
+                if let Some(local) = remapped.get(&gid) {
+                    mapped.insert(local.clone());
+                } else {
+                    if !SystemLabel::is_system_id(gid.as_str()) && !known_locals.contains(&gid) {
+                        unknown_labels = true;
+                    }
+                    mapped.insert(gid);
                 }
-                mapped.insert(gid);
             }
+            item.new_msg.labels = mapped;
+        } else if !unknown_labels {
+            unknown_labels =
+                item.new_msg.labels.iter().any(|gid| {
+                    !SystemLabel::is_system_id(gid.as_str()) && !known_locals.contains(gid)
+                });
         }
-        item.new_msg.labels = mapped;
     }
 
     reapply_local_ops(
@@ -520,13 +520,26 @@ fn commit_ingested_thread(
             .as_ref()
             .map(|t| t.messages().iter().map(|m| &m.gmail_id).collect())
             .unwrap_or_default();
+        let mut all_identities: Option<Vec<Identity>> = None;
         for msg in after_thread.messages() {
             if !msg.is_live()
                 || !msg.has(SystemLabel::Inbox)
                 || !msg.has(SystemLabel::Unread)
                 || old_ids.contains(&msg.gmail_id)
-                || all_identities.iter().any(|id| id.is_mine(&msg.from.email))
             {
+                continue;
+            }
+            let identities = match all_identities.as_deref() {
+                Some(ids) => ids,
+                None => all_identities.insert(
+                    tx.read()
+                        .accounts()?
+                        .into_iter()
+                        .map(AccountRecord::into_identity)
+                        .collect(),
+                ),
+            };
+            if identities.iter().any(|id| id.is_mine(&msg.from.email)) {
                 continue;
             }
             alerts.push(NewMailAlert {
@@ -582,26 +595,29 @@ fn store_missing_bodies(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inline attachment writer takes destination directory, message/part identifiers, filename, bytes, and timestamp"
-)]
+fn inline_attachment_path(
+    dir: &Path,
+    msg_id: &GmailMessageId,
+    part_id: &str,
+    filename: &str,
+) -> std::path::PathBuf {
+    let clean_msg = sanitize_filename(&msg_id.0);
+    let clean_part = sanitize_filename(part_id);
+    let clean_name = sanitize_filename(filename);
+    dir.join(format!("inline-{clean_msg}-{clean_part}-{clean_name}"))
+}
+
 async fn save_inline_attachment(
-    dir: std::path::PathBuf,
-    msg_id: GmailMessageId,
-    part_id: String,
-    filename: String,
+    path: std::path::PathBuf,
     bytes: Vec<u8>,
     now: Millis,
 ) -> Option<String> {
     tokio::task::spawn_blocking(move || {
-        if std::fs::create_dir_all(&dir).is_err() {
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
             return None;
         }
-        let clean_msg = sanitize_filename(&msg_id.0);
-        let clean_part = sanitize_filename(&part_id);
-        let clean_name = sanitize_filename(&filename);
-        let path = dir.join(format!("inline-{clean_msg}-{clean_part}-{clean_name}"));
         if std::fs::write(&path, &bytes).is_err() {
             return None;
         }
@@ -618,17 +634,19 @@ fn load_label_maps(
     account: AccountId,
 ) -> Result<(HashMap<LabelId, LabelId>, HashSet<LabelId>), StoreError> {
     let labels = tx.read().labels(account)?;
-    let mut gmail_to_local = HashMap::with_capacity(labels.len());
+    let mut remapped = HashMap::new();
     let mut known_locals = HashSet::with_capacity(labels.len());
     for l in labels {
-        if let Some(gid) = l.gmail_id {
+        if let Some(gid) = l.gmail_id
+            && gid != l.id
+        {
             known_locals.insert(l.id.clone());
-            gmail_to_local.insert(gid, l.id);
+            remapped.insert(gid, l.id);
         } else {
             known_locals.insert(l.id);
         }
     }
-    Ok((gmail_to_local, known_locals))
+    Ok((remapped, known_locals))
 }
 
 #[expect(

@@ -200,6 +200,21 @@ impl Db<'_> {
         }
         Ok(out)
     }
+
+    pub(super) fn visit(
+        self,
+        sql: &str,
+        params: impl Params,
+        what: &'static str,
+        mut f: impl FnMut(&Row<'_>) -> rusqlite::Result<()>,
+    ) -> Result<(), StoreError> {
+        let mut stmt = self.0.prepare_cached(sql).map_err(StoreError::sql(what))?;
+        let mut rows = stmt.query(params).map_err(StoreError::sql(what))?;
+        while let Some(row) = rows.next().map_err(StoreError::sql(what))? {
+            f(row).map_err(StoreError::sql(what))?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String, StoreError> {

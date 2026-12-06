@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::query::{MatchTarget, Query, RuleError};
@@ -76,10 +77,17 @@ pub const fn split_position(kind: SplitKind, index: i32) -> i32 {
 }
 
 #[must_use]
-pub fn email_domain(email: &str) -> Option<String> {
+pub fn email_domain(email: &str) -> Option<Cow<'_, str>> {
     let (_, domain) = email.trim().rsplit_once('@')?;
-    let domain = domain.trim().to_ascii_lowercase();
-    (!domain.is_empty()).then_some(domain)
+    let domain = domain.trim();
+    if domain.is_empty() {
+        return None;
+    }
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(domain.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(domain))
+    }
 }
 
 #[must_use]
@@ -179,6 +187,18 @@ impl Router {
     }
 
     #[must_use]
+    pub fn route_with_labels(
+        &self,
+        thread: &Thread,
+        labels: &LabelSet,
+        identity: &Identity,
+        user_labels: &HashMap<LabelId, String>,
+    ) -> Option<SplitId> {
+        let message = thread.latest_from_someone_else(identity)?;
+        self.place_with_labels(message, labels, user_labels, Some(identity))
+    }
+
+    #[must_use]
     pub fn place(
         &self,
         message: &MessageFacts,
@@ -233,32 +253,45 @@ impl Router {
         labels: &LabelSet,
         user_labels: &HashMap<LabelId, String>,
     ) -> Option<SplitId> {
-        let sender = message.from.key();
-        if let Some(&split) = self.sender_pins.get(&sender)
+        if !self.sender_pins.is_empty() {
+            let sender = message.from.key();
+            if let Some(&split) = self.sender_pins.get(sender.as_ref())
+                && self.is_enabled(split)
+            {
+                return Some(split);
+            }
+        }
+        if !self.domain_pins.is_empty()
+            && let Some(domain) = email_domain(&message.from.email)
+            && let Some(&split) = self.domain_pins.get(domain.as_ref())
             && self.is_enabled(split)
         {
             return Some(split);
         }
-        if let Some(domain) = email_domain(&message.from.email)
-            && let Some(&split) = self.domain_pins.get(&domain)
-            && self.is_enabled(split)
-        {
-            return Some(split);
+        if self.label_pins.is_empty() {
+            return None;
         }
         labels
             .iter()
             .filter_map(|label| {
-                self.label_pins
-                    .get(&label.as_str().to_ascii_lowercase())
+                lookup_ascii_lower(&self.label_pins, label.as_str())
                     .or_else(|| {
                         user_labels
                             .get(label)
-                            .and_then(|name| self.label_pins.get(&name.trim().to_ascii_lowercase()))
+                            .and_then(|name| lookup_ascii_lower(&self.label_pins, name.trim()))
                     })
                     .copied()
             })
             .filter(|&split| self.is_enabled(split))
             .min_by_key(|split| self.order.get(split).copied().unwrap_or(usize::MAX))
+    }
+}
+
+fn lookup_ascii_lower<'a, V>(map: &'a HashMap<String, V>, raw: &str) -> Option<&'a V> {
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        map.get(&raw.to_ascii_lowercase())
+    } else {
+        map.get(raw)
     }
 }
 

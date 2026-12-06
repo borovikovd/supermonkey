@@ -192,12 +192,20 @@ impl ThreadChange {
 }
 
 fn return_to_inbox_removals(thread: &Thread) -> Vec<LabelId> {
-    let digest = thread.digest();
+    let mut in_trash = false;
+    let mut in_spam = false;
+    for msg in thread.messages() {
+        if msg.is_draft {
+            continue;
+        }
+        in_trash |= msg.has(SystemLabel::Trash);
+        in_spam |= msg.has(SystemLabel::Spam);
+    }
     let mut remove = Vec::new();
-    if digest.as_ref().is_some_and(super::ThreadDigest::in_trash) {
+    if in_trash {
         remove.push(SystemLabel::Trash.label_id());
     }
-    if digest.as_ref().is_some_and(super::ThreadDigest::in_spam) {
+    if in_spam {
         remove.push(SystemLabel::Spam.label_id());
     }
     remove

@@ -4,11 +4,13 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::{NewOp, Priority as StorePriority, ReadPool, StoreError, WriteTx, Writer};
-use crate::model::{AccountId, MessageChange, OpKind, SystemLabel, ThreadChange, ThreadId};
+use crate::model::{
+    AccountId, GmailMessageId, MessageChange, Millis, OpKind, SystemLabel, ThreadId,
+};
 
 use super::events::Effect;
 use super::runtime::{Activity, Clock, Kick, WaitOutcome};
-use super::writer_state::{ModifyOpPayload, WriterState};
+use super::writer_state::{ModifyOpPayloadRef, ThreadChangeRef, WriterState};
 
 pub(crate) async fn wake_due_snoozes(
     writer: &Writer<WriterState>,
@@ -19,8 +21,8 @@ pub(crate) async fn wake_due_snoozes(
         .call(StorePriority::Sync, move |tx, state| {
             let due = tx.read().due_snoozes(now)?;
             let woken = due.len();
-            for (account, tid) in due {
-                wake_thread_snooze(tx, state, account, tid)?;
+            for (account, tid, before) in due {
+                wake_thread_snooze(tx, state, account, tid, before)?;
             }
             if woken > 0 {
                 state.emit(Effect::RefreshBadge);
@@ -35,18 +37,14 @@ fn wake_thread_snooze(
     state: &mut WriterState,
     account: AccountId,
     tid: ThreadId,
+    before: Millis,
 ) -> Result<(), StoreError> {
     let inbox = SystemLabel::Inbox.label_id();
-    let msgs = tx.read().thread_messages(tid)?;
-    let mut gmail_msg_ids = Vec::new();
+    let thread = tx.read().thread_facts(tid)?;
     let mut changed_msgs = Vec::new();
-    for msg in msgs {
-        if !msg.is_draft
-            && !msg.labels.has(SystemLabel::Trash)
-            && !msg.labels.has(SystemLabel::Spam)
-            && !msg.labels.has(SystemLabel::Inbox)
-        {
-            let next = msg.labels.and(std::slice::from_ref(&inbox));
+    for msg in thread.messages() {
+        if msg.is_live() && !msg.has(SystemLabel::Inbox) {
+            let next = msg.labels.clone().and(std::slice::from_ref(&inbox));
             tx.set_message_labels(msg.id, &next)?;
             changed_msgs.push(MessageChange {
                 message: msg.id,
@@ -54,22 +52,22 @@ fn wake_thread_snooze(
                 added: vec![inbox.clone()],
                 removed: Vec::new(),
             });
-            gmail_msg_ids.push(msg.gmail_id);
         }
     }
-    let before = tx.read().thread_row(tid)?.and_then(|r| r.snooze_until);
     tx.set_thread_snooze(tid, None)?;
     tx.derive_thread(tid)?;
-    if !gmail_msg_ids.is_empty() {
-        let payload = ModifyOpPayload {
+    if !changed_msgs.is_empty() {
+        let gmail_msg_ids: Vec<&GmailMessageId> =
+            changed_msgs.iter().map(|m| &m.gmail_id).collect();
+        let payload = ModifyOpPayloadRef {
             thread: tid,
-            gmail_msg_ids,
-            add: vec![inbox],
-            remove: Vec::new(),
-            revert: ThreadChange {
+            gmail_msg_ids: &gmail_msg_ids,
+            add: std::slice::from_ref(&inbox),
+            remove: &[],
+            revert: ThreadChangeRef {
                 thread: tid,
-                messages: changed_msgs,
-                snooze_before: before,
+                messages: &changed_msgs,
+                snooze_before: Some(before),
                 snooze_after: None,
             },
         };
@@ -89,7 +87,7 @@ fn wake_thread_snooze(
     clippy::redundant_closure_for_method_calls,
     reason = "Db carries a lifetime so a closure is needed for ReadPool::read HRTB"
 )]
-pub(crate) async fn next_snooze(pool: &Arc<ReadPool>) -> Option<crate::model::Millis> {
+pub(crate) async fn next_snooze(pool: &Arc<ReadPool>) -> Option<Millis> {
     pool.read(|db| db.next_snooze()).await.ok().flatten()
 }
 
@@ -104,7 +102,7 @@ pub(crate) async fn run_snooze_loop(
     kick: Kick,
     activity: Activity,
     cancel: CancellationToken,
-    mut next: Option<crate::model::Millis>,
+    mut next: Option<Millis>,
 ) {
     loop {
         if cancel.is_cancelled() {

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -93,7 +94,7 @@ impl fmt::Debug for RefreshToken {
 
 #[derive(Clone)]
 pub struct AccessToken {
-    token: String,
+    token: Arc<str>,
     expires_at: Instant,
     margin: Duration,
 }
@@ -103,7 +104,7 @@ impl AccessToken {
     pub fn new(token: impl Into<String>, expires_in: Duration) -> Self {
         let margin = REFRESH_MARGIN.min(expires_in / 2);
         Self {
-            token: token.into(),
+            token: Arc::from(token.into()),
             expires_at: Instant::now() + expires_in,
             margin,
         }

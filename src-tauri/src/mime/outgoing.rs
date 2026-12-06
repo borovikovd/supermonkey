@@ -45,6 +45,7 @@ pub struct QuoteSource<'a> {
     pub subject: &'a str,
     pub date: Millis,
     pub html: &'a str,
+    pub quote_html: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -105,8 +106,9 @@ pub fn reply_quote_html(source: QuoteSource<'_>, offset: FixedOffset) -> String 
     let when = format_quote_date(source.date, offset);
     let who = format_quote_addr(source.from);
     let escaped_who = html_escape::encode_text(&who);
+    let tail = source.quote_html.unwrap_or("");
     format!(
-        "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On {when} {escaped_who} wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex\">{}</blockquote></div>",
+        "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On {when} {escaped_who} wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex\">{}{tail}</blockquote></div>",
         source.html
     )
 }
@@ -126,8 +128,9 @@ pub fn forward_quote_html(source: QuoteSource<'_>, offset: FixedOffset) -> Strin
         let cc = html_escape::encode_text(&cc_raw);
         format!("Cc: {cc}<br>")
     };
+    let tail = source.quote_html.unwrap_or("");
     format!(
-        "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>From: {from}<br>Date: {when}<br>Subject: {subject}<br>To: {to}<br>{cc_line}</div><br><br>{}</div>",
+        "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>From: {from}<br>Date: {when}<br>Subject: {subject}<br>To: {to}<br>{cc_line}</div><br><br>{}{tail}</div>",
         source.html
     )
 }

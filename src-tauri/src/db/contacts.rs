@@ -137,7 +137,7 @@ fn upsert_contact(db: Db<'_>, delta: ContactDelta<'_>) -> Result<(), StoreError>
            last_contact = MAX(contacts.last_contact, excluded.last_contact)",
         params![
             delta.account,
-            key,
+            key.as_ref(),
             name,
             delta.sent,
             delta.recv,

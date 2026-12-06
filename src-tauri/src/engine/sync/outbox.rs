@@ -160,9 +160,9 @@ async fn upload_outbox_draft(
     outbox_id: OutboxId,
     draft: crate::db::DraftRecord,
 ) -> Result<GmailDraftId, OpOutcome> {
-    match write_draft_to_gmail(slot, gmail, &draft, GmailPriority::P1).await {
+    let local_draft = draft.id.clone();
+    match write_draft_to_gmail(slot, gmail, draft, GmailPriority::P1).await {
         Ok((remote_draft, remote_msg, remote_thread)) => {
-            let local_draft = draft.id;
             let draft_id_copy = remote_draft.clone();
             slot.write_sync("persist outbox gmail draft id", move |tx, state| {
                 if let Some(mut rec) = tx.read().draft(&local_draft)? {
@@ -261,7 +261,6 @@ async fn send_gmail_draft(
                 outbox_id,
                 OutboxEvent::SendSucceeded {
                     message_id: sent.id,
-                    thread_id: thread_id.clone(),
                 },
             )
             .await;

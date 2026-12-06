@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use parking_lot::Mutex;
 
 use crate::db::{Db, DraftAttachmentItem, Priority as StorePriority, WriteTx};
-use crate::model::contacts::{contact_matches, is_excluded, rank};
+use crate::model::contacts::{contact_matches_lower, is_excluded, rank};
 use crate::model::ipc::{
     AccountSummary, ActionOutcome, AppState, BlockResult, BlockedSenders, CommittedUndo,
     ContactSuggestion, ConversationData, DraftAttachment, DraftSave, DraftState, LaunchInfo,
@@ -30,7 +28,7 @@ use super::events::Effect;
 use super::files::MAX_ATTACHMENT_BYTES;
 use super::queries::{
     fetch_rows, project_account_summary, project_app_state, project_conversation, project_draft,
-    project_list,
+    project_draft_record, project_list,
 };
 use super::unwanted::{
     block_sender, list_blocked_senders, sender_threads, unblock_sender, unsubscribe_thread,
@@ -40,16 +38,16 @@ use super::{Core, CoreError};
 
 const MAX_AUTOCOMPLETE: usize = 6;
 
-struct DraftOpenGuard {
-    presence: Arc<Mutex<Presence>>,
+struct DraftOpenGuard<'a> {
+    presence: &'a Mutex<Presence>,
     draft: Option<DraftId>,
 }
 
-impl DraftOpenGuard {
-    fn enter(presence: &Arc<Mutex<Presence>>, draft: DraftId) -> Self {
+impl<'a> DraftOpenGuard<'a> {
+    fn enter(presence: &'a Mutex<Presence>, draft: DraftId) -> Self {
         presence.lock().open_draft(draft.clone());
         Self {
-            presence: Arc::clone(presence),
+            presence,
             draft: Some(draft),
         }
     }
@@ -59,7 +57,7 @@ impl DraftOpenGuard {
     }
 }
 
-impl Drop for DraftOpenGuard {
+impl Drop for DraftOpenGuard<'_> {
     fn drop(&mut self) {
         if let Some(draft) = self.draft.take() {
             self.presence.lock().close_draft(&draft);
@@ -148,11 +146,7 @@ impl Core {
         open: bool,
     ) -> Result<ConversationData, CoreError> {
         let (account, data) = self
-            .read_ui(move |db| {
-                let acct = db.thread_row(thread)?.map(|r| r.account);
-                let data = project_conversation(db, thread, trash_mode)?;
-                Ok((acct, data))
-            })
+            .read_ui(move |db| Ok(project_conversation(db, thread, trash_mode)?))
             .await?;
         self.presence.lock().watch_thread(thread, open);
         if let Some(acct) = account {
@@ -180,7 +174,7 @@ impl Core {
                     .as_ref()
                     .filter(|r| !r.in_outbox && has_carried_sources_needing_download(r))
                     .map(|r| r.account);
-                let state = project_draft(db, &lookup, rev)?;
+                let state = project_draft_record(rec, lookup, rev);
                 Ok(((needs_thread, needs_att), state))
             })
             .await?;
@@ -201,7 +195,7 @@ impl Core {
 
     pub async fn get_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
         let rev = self.notifier.latest_rev();
-        self.read_ui(move |db| Ok(project_draft(db, &draft, rev)?))
+        self.read_ui(move |db| Ok(project_draft(db, draft, rev)?))
             .await
     }
 
@@ -350,6 +344,7 @@ impl Core {
         let now = self.clock.now();
         self.read_ui(move |db| {
             let trimmed = query.trim();
+            let lower_needle = trimmed.to_lowercase();
             let Some(acct) = db.account(account)? else {
                 return Ok(Vec::new());
             };
@@ -360,7 +355,8 @@ impl Core {
                 if is_excluded(&stats, &identity) {
                     continue;
                 }
-                let Some(span) = contact_matches(&stats.name, &stats.email, trimmed) else {
+                let Some(span) = contact_matches_lower(&stats.name, &stats.email, &lower_needle)
+                else {
                     continue;
                 };
                 let r = rank(&stats, now);
@@ -552,7 +548,7 @@ mod tests {
 
     #[test]
     fn draft_open_guard_rolls_back_unless_disarmed() {
-        let presence = Arc::new(Mutex::new(Presence::default()));
+        let presence = Mutex::new(Presence::default());
         let first = DraftId("d-1".to_owned());
         {
             let _guard = DraftOpenGuard::enter(&presence, first.clone());

@@ -118,12 +118,11 @@ impl RawBody {
     }
 }
 
-pub(crate) fn collect_cid_refs(html: &str) -> HashSet<String> {
+pub(crate) fn collect_cid_refs(html: &str, out: &mut HashSet<String>) {
     static CID_ATTR: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r#"(?i)\bcid:([^\s"'<>)\]]+)"#).ok());
-    let mut out = HashSet::new();
     let Some(re) = CID_ATTR.as_ref() else {
-        return out;
+        return;
     };
     for cap in re.captures_iter(html) {
         if let Some(m) = cap.get(1)
@@ -132,7 +131,6 @@ pub(crate) fn collect_cid_refs(html: &str) -> HashSet<String> {
             out.insert(norm);
         }
     }
-    out
 }
 
 #[must_use]
@@ -370,19 +368,19 @@ fn decode_css_escapes(input: &str) -> Cow<'_, str> {
             out.push(ch);
             continue;
         }
-        let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            if let Some(d) = chars.next() {
-                hex.push(d);
+        let mut code = 0u32;
+        let mut digits = 0u8;
+        while digits < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
+            if let Some(d) = chars.next().and_then(|c| c.to_digit(16)) {
+                code = (code << 4) | d;
+                digits += 1;
             }
         }
-        if !hex.is_empty() {
+        if digits > 0 {
             if chars.peek().is_some_and(char::is_ascii_whitespace) {
                 chars.next();
             }
-            if let Ok(code) = u32::from_str_radix(&hex, 16)
-                && let Some(decoded) = char::from_u32(code)
-            {
+            if let Some(decoded) = char::from_u32(code) {
                 out.push(decoded);
             }
         } else if let Some(next) = chars.next() {
@@ -393,7 +391,19 @@ fn decode_css_escapes(input: &str) -> Cow<'_, str> {
 }
 
 fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+#[must_use]
+pub fn html_is_blank(html: &str) -> bool {
+    mail_parser::html_to_text(html).trim().is_empty()
 }
 
 #[must_use]
@@ -403,17 +413,40 @@ pub fn html_to_text(html: &str) -> String {
 
 #[must_use]
 pub fn html_to_plain(html: &str) -> String {
-    mail_parser::html_to_text(html)
-        .trim()
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let text = mail_parser::html_to_text(html);
+    let trimmed = text.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end());
+    }
+    out
 }
 
 #[must_use]
 pub fn snippet_text(html: &str) -> String {
-    html_to_text(html).chars().take(200).collect()
+    let text = mail_parser::html_to_text(html);
+    let mut out = String::with_capacity(200.min(text.len()));
+    let mut remaining = 200usize;
+    for word in text.split_whitespace() {
+        if remaining == 0 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        for ch in word.chars().take(remaining) {
+            out.push(ch);
+            remaining -= 1;
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -423,10 +456,11 @@ pub fn text_to_html(text: &str) -> String {
         Some(idx) => (&lines[..idx], Some(&lines[idx..])),
         None => (lines.as_slice(), None),
     };
-    let mut out = format_plain_lines(body_lines);
+    let mut out = String::with_capacity(text.len());
+    push_plain_lines(&mut out, body_lines);
     if let Some(q) = quote_lines {
         out.push_str("<div class=\"gmail_quote\">");
-        out.push_str(&format_plain_lines(q));
+        push_plain_lines(&mut out, q);
         out.push_str("</div>");
     }
     out
@@ -462,38 +496,35 @@ fn find_plain_quote_start(lines: &[&str]) -> Option<usize> {
     (start > 0).then_some(start)
 }
 
-fn format_plain_lines(lines: &[&str]) -> String {
-    let mut out = String::new();
+fn push_plain_lines(out: &mut String, lines: &[&str]) {
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push_str("<br>");
         }
-        out.push_str(&linkify_escaped(line));
+        push_linkified(out, line);
     }
-    out
 }
 
-fn linkify_escaped(line: &str) -> String {
+fn push_linkified(out: &mut String, line: &str) {
     static URL_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r#"https?://[^\s<>"]+"#).ok());
     let Some(re) = URL_RE.as_ref() else {
-        return html_escape::encode_text(line).into_owned();
+        html_escape::encode_text_to_string(line, out);
+        return;
     };
-    let mut out = String::with_capacity(line.len());
     let mut last = 0;
     for m in re.find_iter(line) {
-        out.push_str(&html_escape::encode_text(&line[last..m.start()]));
+        html_escape::encode_text_to_string(&line[last..m.start()], out);
         let url = m.as_str().trim_end_matches(['.', ',', ';', ')', '!', '?']);
         out.push_str("<a href=\"");
-        out.push_str(&html_escape::encode_double_quoted_attribute(url));
+        html_escape::encode_double_quoted_attribute_to_string(url, out);
         out.push_str("\">");
-        out.push_str(&html_escape::encode_text(url));
+        html_escape::encode_text_to_string(url, out);
         out.push_str("</a>");
-        out.push_str(&html_escape::encode_text(&m.as_str()[url.len()..]));
+        html_escape::encode_text_to_string(&m.as_str()[url.len()..], out);
         last = m.end();
     }
-    out.push_str(&html_escape::encode_text(&line[last..]));
-    out
+    html_escape::encode_text_to_string(&line[last..], out);
 }
 
 const GMAIL_QUOTE_PATTERN: &str =
@@ -521,11 +552,11 @@ pub fn split_quoted_history(html: &str) -> (&str, Option<&str>) {
         return (html, None);
     };
     let before = &html[..m.start()];
-    if html_to_text(before).is_empty() {
+    if html_is_blank(before) {
         return (html, None);
     }
     if let Some(end) = quoted_block_end(html, m.as_str(), m.end())
-        && !html_to_text(&html[end..]).is_empty()
+        && !html_is_blank(&html[end..])
     {
         return (html, None);
     }

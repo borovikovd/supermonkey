@@ -4,8 +4,9 @@ mod parse;
 mod unsubscribe;
 
 pub use html::{
-    Body, CidImages, DraftBody, RawBody, data_images_to_cid, html_to_plain, html_to_text,
-    sanitize_html, snippet_text, split_gmail_quote, split_quoted_history, text_to_html,
+    Body, CidImages, DraftBody, RawBody, data_images_to_cid, html_is_blank, html_to_plain,
+    html_to_text, sanitize_html, snippet_text, split_gmail_quote, split_quoted_history,
+    text_to_html,
 };
 pub use outgoing::{
     BuildError, InlinePart, OutAttachment, Outgoing, PlainMessage, QuoteSource, build_mime,

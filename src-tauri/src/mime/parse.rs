@@ -137,36 +137,55 @@ struct Candidate {
     part: Part,
 }
 
+fn take_part_mime(part: &mut WirePart) -> String {
+    if !part.mime_type.is_empty() {
+        let trimmed = part.mime_type.trim();
+        if trimmed.len() == part.mime_type.len()
+            && !trimmed.contains(';')
+            && !trimmed.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return std::mem::take(&mut part.mime_type);
+        }
+        return header_kind(&part.mime_type).into_owned();
+    }
+    find_header(&part.headers, "content-type").map_or_else(
+        || "text/plain".to_owned(),
+        |ct| header_kind(ct).into_owned(),
+    )
+}
+
 fn walk_part(mut part: WirePart, scope: usize, acc: &mut WalkAcc) {
-    let mime = header_kind(if part.mime_type.is_empty() {
+    let body_mime = match &*header_kind(if part.mime_type.is_empty() {
         find_header(&part.headers, "content-type").unwrap_or("text/plain")
     } else {
         &part.mime_type
-    });
-
-    if mime.starts_with("multipart/") {
-        for child in part.parts {
-            walk_part(child, scope, acc);
+    }) {
+        k if k.starts_with("multipart/") => {
+            for child in part.parts {
+                walk_part(child, scope, acc);
+            }
+            return;
         }
-        return;
-    }
-
-    if mime == "message/rfc822" && !part.parts.is_empty() {
-        let children = std::mem::take(&mut part.parts);
-        if part.body.attachment_id.is_some() {
-            let filename = resolve_filename(&mut part);
-            acc.candidates.push(Candidate {
-                scope,
-                part: build_part(part, mime, filename),
-            });
+        "message/rfc822" if !part.parts.is_empty() => {
+            let children = std::mem::take(&mut part.parts);
+            if part.body.attachment_id.is_some() {
+                let filename = resolve_filename(&mut part);
+                acc.candidates.push(Candidate {
+                    scope,
+                    part: build_part(part, "message/rfc822".to_owned(), filename),
+                });
+            }
+            let nested_scope = acc.nested_cids.len() + 1;
+            acc.nested_cids.push(HashSet::new());
+            for child in children {
+                walk_part(child, nested_scope, acc);
+            }
+            return;
         }
-        let nested_scope = acc.nested_cids.len() + 1;
-        acc.nested_cids.push(HashSet::new());
-        for child in children {
-            walk_part(child, nested_scope, acc);
-        }
-        return;
-    }
+        "text/plain" => Some("text/plain"),
+        "text/html" => Some("text/html"),
+        _ => None,
+    };
 
     let is_attachment_disp = find_header(&part.headers, "content-disposition")
         .is_some_and(|disp| header_kind(disp) == "attachment");
@@ -176,7 +195,8 @@ fn walk_part(mut part: WirePart, scope: usize, acc: &mut WalkAcc) {
     if !is_attachment_disp
         && filename.is_empty()
         && !has_att_id
-        && record_body(&part, &mime, scope, acc)
+        && let Some(mime) = body_mime
+        && record_body(&part, mime, scope, acc)
     {
         return;
     }
@@ -185,6 +205,7 @@ fn walk_part(mut part: WirePart, scope: usize, acc: &mut WalkAcc) {
         || is_attachment_disp
         || find_header(&part.headers, "content-id").is_some()
     {
+        let mime = body_mime.map_or_else(|| take_part_mime(&mut part), str::to_owned);
         acc.candidates.push(Candidate {
             scope,
             part: build_part(part, mime, filename),
@@ -203,12 +224,11 @@ fn record_body(part: &WirePart, mime: &str, scope: usize, acc: &mut WalkAcc) -> 
     }
     if mime == "text/html" {
         if let Some(html) = decode_part_text(part) {
-            let cids = collect_cid_refs(&html);
             if scope == 0 {
-                acc.own_cids.extend(cids);
+                collect_cid_refs(&html, &mut acc.own_cids);
                 acc.html_parts.push(html);
             } else if let Some(set) = acc.nested_cids.get_mut(scope - 1) {
-                set.extend(cids);
+                collect_cid_refs(&html, set);
             }
         }
         return true;
@@ -268,8 +288,8 @@ fn finish_walk(headers: MessageHeaders, acc: WalkAcc) -> ParsedMessage {
         }
         parts.push(cand.part);
     }
-    let text = (!acc.plain_parts.is_empty()).then(|| acc.plain_parts.join("\n"));
-    let html = (!acc.html_parts.is_empty()).then(|| acc.html_parts.join("\n"));
+    let text = join_parts(acc.plain_parts);
+    let html = join_parts(acc.html_parts);
     ParsedMessage {
         headers,
         raw_body: RawBody { html, text },
@@ -277,11 +297,20 @@ fn finish_walk(headers: MessageHeaders, acc: WalkAcc) -> ParsedMessage {
     }
 }
 
+fn join_parts(mut parts: Vec<String>) -> Option<String> {
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(parts.join("\n")),
+    }
+}
+
 fn extract_headers(headers: &mut [WireHeader]) -> MessageHeaders {
     let mut out = MessageHeaders::default();
     let mut has_list_hdr = false;
     for h in headers {
-        match h.name.to_ascii_lowercase().as_str() {
+        h.name.make_ascii_lowercase();
+        match h.name.as_str() {
             "from" => out.from.extend(parse_address_list(&h.value)),
             "to" => out.to.extend(parse_address_list(&h.value)),
             "cc" => out.cc.extend(parse_address_list(&h.value)),
@@ -305,13 +334,11 @@ fn extract_headers(headers: &mut [WireHeader]) -> MessageHeaders {
             "list-unsubscribe-post" => {
                 out.list_unsubscribe_post = Some(std::mem::take(&mut h.value));
             }
-            "precedence"
-                if matches!(
-                    h.value.trim().to_ascii_lowercase().as_str(),
-                    "bulk" | "list"
-                ) =>
-            {
-                has_list_hdr = true;
+            "precedence" => {
+                let v = h.value.trim();
+                if v.eq_ignore_ascii_case("bulk") || v.eq_ignore_ascii_case("list") {
+                    has_list_hdr = true;
+                }
             }
             name if name.eq_ignore_ascii_case(DRAFT_HEADER) => {
                 let trimmed = h.value.trim();
@@ -380,54 +407,55 @@ fn decode_part_text(part: &WirePart) -> Option<String> {
 }
 
 fn decode_text_bytes(bytes: Vec<u8>, charset: Option<&str>) -> String {
-    let bytes = if bytes.iter().any(|&b| b >= 0x80) {
+    let is_ascii = bytes.is_ascii();
+    let bytes = if is_ascii {
+        bytes
+    } else {
         match String::from_utf8(bytes) {
             Ok(text) => return text,
             Err(err) => err.into_bytes(),
         }
-    } else {
-        bytes
     };
     if let Some(label) = charset
         && let Some(enc) = Encoding::for_label(label.trim().as_bytes())
     {
-        if enc == encoding_rs::UTF_8 && !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            return match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(err) => enc.decode(&err.into_bytes()).0.into_owned(),
-            };
+        if is_ascii && enc.is_ascii_compatible() {
+            return String::from_utf8(bytes).unwrap_or_default();
         }
         return enc.decode(&bytes).0.into_owned();
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => encoding_rs::WINDOWS_1252
-            .decode(&err.into_bytes())
-            .0
-            .into_owned(),
+    if is_ascii {
+        String::from_utf8(bytes).unwrap_or_default()
+    } else {
+        encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned()
     }
 }
 
 #[must_use]
 pub fn decode_base64_lenient(input: &str) -> Vec<u8> {
-    let cleaned: Cow<'_, str> = if input.bytes().any(|b| b.is_ascii_whitespace()) {
-        Cow::Owned(input.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    let bytes = input.as_bytes();
+    let cleaned: Cow<'_, [u8]> = if bytes.iter().any(u8::is_ascii_whitespace) {
+        let mut buf = Vec::with_capacity(bytes.len());
+        buf.extend(bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+        Cow::Owned(buf)
     } else {
-        Cow::Borrowed(input)
+        Cow::Borrowed(bytes)
     };
-    URL_SAFE_LENIENT
-        .decode(cleaned.as_bytes())
-        .or_else(|_| STANDARD_LENIENT.decode(cleaned.as_bytes()))
-        .unwrap_or_default()
+    let engine = if cleaned.iter().any(|&b| b == b'+' || b == b'/') {
+        &STANDARD_LENIENT
+    } else {
+        &URL_SAFE_LENIENT
+    };
+    engine.decode(&*cleaned).unwrap_or_default()
 }
 
-pub(crate) fn header_kind(value: &str) -> String {
-    value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+pub(crate) fn header_kind(value: &str) -> Cow<'_, str> {
+    let base = value.split(';').next().unwrap_or("").trim();
+    if base.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(base.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(base)
+    }
 }
 
 pub(crate) fn header_param(header: &str, want: &str) -> Option<String> {

@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::db::{Db, DraftAttachmentItem, DraftRecord, MessageRecord, StoreError, WriteTx};
 use crate::mime::{
     OutAttachment, Outgoing, QuoteSource, build_mime, data_images_to_cid, forward_quote_html,
-    forward_subject, html_to_text, is_valid_email, reply_quote_html, reply_subject, snippet_text,
+    forward_subject, html_is_blank, is_valid_email, reply_quote_html, reply_subject, snippet_text,
     text_to_html,
 };
 use crate::model::ipc::{DraftAttachment, DraftFields};
@@ -20,11 +20,14 @@ use super::runtime::local_offset_at;
 
 #[must_use]
 pub(crate) fn is_blank_html(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("<img") {
+    if html
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<img"))
+    {
         return false;
     }
-    html_to_text(html).trim().is_empty()
+    html_is_blank(html)
 }
 
 #[derive(Debug, Clone)]
@@ -136,7 +139,7 @@ pub(crate) fn build_new_draft(
         } else {
             waits_for = Some(DraftWait::TargetBody);
             quote_html = (!target.snippet.trim().is_empty())
-                .then(|| format_quote(target, args.kind, &text_to_html(&target.snippet)));
+                .then(|| format_quote(target, args.kind, &text_to_html(&target.snippet), None));
         }
     }
 
@@ -219,7 +222,12 @@ fn build_threading_headers(
     }
 }
 
-fn format_quote(target: &MessageRecord, kind: DraftKind, html: &str) -> String {
+fn format_quote(
+    target: &MessageRecord,
+    kind: DraftKind,
+    html: &str,
+    quote_html: Option<&str>,
+) -> String {
     let offset = local_offset_at(target.date);
     let src = QuoteSource {
         from: &target.from,
@@ -228,6 +236,7 @@ fn format_quote(target: &MessageRecord, kind: DraftKind, html: &str) -> String {
         subject: &target.subject,
         date: target.date,
         html,
+        quote_html,
     };
     match kind {
         DraftKind::Forward => forward_quote_html(src, offset),
@@ -244,11 +253,8 @@ fn build_target_quote(
     let Some(body) = db.message_body(target.id)? else {
         return Ok(None);
     };
-    let full = match body.quote_html.as_deref() {
-        Some(q) if !q.is_empty() => format!("{}{q}", body.html),
-        _ => body.html,
-    };
-    Ok(Some(format_quote(target, kind, &full)))
+    let tail = body.quote_html.as_deref().filter(|q| !q.is_empty());
+    Ok(Some(format_quote(target, kind, &body.html, tail)))
 }
 
 fn carried_attachments_from_message(
@@ -278,10 +284,13 @@ pub(crate) fn complete_waiting_drafts_for_message(
     tx: &mut WriteTx<'_>,
     msg_id: MessageId,
 ) -> Result<Vec<DraftRecord>, StoreError> {
+    let waiting = tx.read().drafts_awaiting_body(msg_id)?;
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(target) = tx.read().message(msg_id)? else {
         return Ok(Vec::new());
     };
-    let waiting = tx.read().drafts_awaiting_body(msg_id)?;
     let mut ready_to_sync = Vec::new();
     for mut draft in waiting {
         if !draft.lifecycle.finish_wait(DraftWait::TargetBody) {
@@ -413,7 +422,7 @@ pub(crate) fn validate_sendable(draft: &DraftRecord) -> Result<(), String> {
 
 pub(crate) fn build_draft_mime(
     files: &DraftFiles,
-    draft: &DraftRecord,
+    draft: DraftRecord,
     identity: &Identity,
     now: Millis,
 ) -> Result<Vec<u8>, String> {
@@ -425,16 +434,16 @@ pub(crate) fn build_draft_mime(
         &default_from
     };
     let mut out_atts = Vec::with_capacity(draft.attachments.len());
-    for att in &draft.attachments {
-        let Some(path) = &att.path else {
+    for att in draft.attachments {
+        let Some(path) = att.path else {
             return Err(format!("attachment {} is not downloaded yet", att.filename));
         };
         let data = files
-            .read_attachment(&draft.id, path)
+            .read_attachment(&draft.id, &path)
             .map_err(|err| format!("attachment {} is missing ({err})", att.filename))?;
         out_atts.push(OutAttachment {
-            filename: att.filename.clone(),
-            mime_type: att.mime_type.clone(),
+            filename: att.filename,
+            mime_type: att.mime_type,
             data,
         });
     }

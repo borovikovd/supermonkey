@@ -126,15 +126,15 @@ impl Thread {
         for msg in &self.0 {
             if msg.is_live() {
                 for label in &msg.labels {
-                    if label.0 != SystemLabel::Draft.id() {
+                    if label.0 != SystemLabel::Draft.id() && !out.contains(label.as_str()) {
                         out.insert(label.clone());
                     }
                 }
             } else if !msg.is_draft {
-                if msg.has(SystemLabel::Trash) {
+                if msg.has(SystemLabel::Trash) && !out.has(SystemLabel::Trash) {
                     out.insert(SystemLabel::Trash.label_id());
                 }
-                if msg.has(SystemLabel::Spam) {
+                if msg.has(SystemLabel::Spam) && !out.has(SystemLabel::Spam) {
                     out.insert(SystemLabel::Spam.label_id());
                 }
             }
@@ -343,7 +343,8 @@ fn push_unique(
             continue;
         }
         let key = addr.key();
-        if !key.is_empty() && seen.insert(key) {
+        if !key.is_empty() && !seen.contains(key.as_ref()) {
+            seen.insert(key.into_owned());
             out.push(addr.clone());
         }
     }

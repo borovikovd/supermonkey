@@ -67,31 +67,38 @@ pub fn is_excluded(stats: &ContactStats, identity: &Identity) -> bool {
     is_noreply(&stats.email)
 }
 
+const NOREPLY_LOCALS: &[&str] = &[
+    "noreply",
+    "no-reply",
+    "no_reply",
+    "donotreply",
+    "do-not-reply",
+    "do_not_reply",
+    "mailer-daemon",
+    "postmaster",
+    "notifications",
+    "notification",
+    "bounce",
+    "bounces",
+];
+
+const NOREPLY_PREFIXES: &[&str] = &["noreply+", "no-reply+", "donotreply+", "do-not-reply+"];
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 #[must_use]
 pub fn is_noreply(email: &str) -> bool {
-    let local = email
-        .trim()
-        .split_once('@')
-        .map_or(email, |(l, _)| l)
-        .to_ascii_lowercase();
-    matches!(
-        local.as_str(),
-        "noreply"
-            | "no-reply"
-            | "no_reply"
-            | "donotreply"
-            | "do-not-reply"
-            | "do_not_reply"
-            | "mailer-daemon"
-            | "postmaster"
-            | "notifications"
-            | "notification"
-            | "bounce"
-            | "bounces"
-    ) || local.starts_with("noreply+")
-        || local.starts_with("no-reply+")
-        || local.starts_with("donotreply+")
-        || local.starts_with("do-not-reply+")
+    let trimmed = email.trim();
+    let local = trimmed.split_once('@').map_or(trimmed, |(l, _)| l);
+    NOREPLY_LOCALS.iter().any(|s| local.eq_ignore_ascii_case(s))
+        || NOREPLY_PREFIXES
+            .iter()
+            .any(|p| starts_with_ignore_ascii_case(local, p))
 }
 
 #[must_use]
@@ -118,17 +125,22 @@ pub fn rank(stats: &ContactStats, now: Millis) -> ContactRank {
 #[must_use]
 pub fn contact_matches(name: &str, email: &str, query: &str) -> Option<MatchSpan> {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    contact_matches_lower(name, email, &needle)
+}
+
+#[must_use]
+pub fn contact_matches_lower(name: &str, email: &str, lower_needle: &str) -> Option<MatchSpan> {
+    if lower_needle.is_empty() {
         return None;
     }
-    if let Some((start, end)) = match_word_start(name, &needle) {
+    if let Some((start, end)) = match_word_start(name, lower_needle) {
         return Some(MatchSpan {
             field: MatchField::Name,
             start,
             end,
         });
     }
-    if let Some((start, end)) = match_email(email, &needle) {
+    if let Some((start, end)) = match_email(email, lower_needle) {
         return Some(MatchSpan {
             field: MatchField::Email,
             start,

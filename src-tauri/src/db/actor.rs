@@ -53,7 +53,7 @@ impl<T, E: From<StoreError>> Future for Pending<T, E> {
 }
 
 type JobFn<S> = dyn FnOnce(&mut Runner<S>) + Send;
-type CommitFn<S> = dyn FnMut(&mut S, Db<'_>, &Commit) + Send;
+type CommitFn<S> = dyn FnMut(&mut S, Db<'_>, Commit) + Send;
 
 enum Entry<S> {
     Job(Box<JobFn<S>>),
@@ -180,7 +180,7 @@ impl OpenedWriter {
         self,
         path: &Path,
         state: S,
-        on_commit: impl FnMut(&mut S, Db<'_>, &Commit) + Send + 'static,
+        on_commit: impl FnMut(&mut S, Db<'_>, Commit) + Send + 'static,
         on_rollback: impl FnMut(&mut S) + Send + 'static,
     ) -> Result<Writer<S>, StoreError> {
         let shared = Arc::new(Shared {
@@ -221,7 +221,7 @@ impl<S: Send + 'static> Writer<S> {
     pub fn start(
         path: &Path,
         state: S,
-        on_commit: impl FnMut(&mut S, Db<'_>, &Commit) + Send + 'static,
+        on_commit: impl FnMut(&mut S, Db<'_>, Commit) + Send + 'static,
         on_rollback: impl FnMut(&mut S) + Send + 'static,
     ) -> Result<Self, StoreError> {
         OpenedWriter::open(path)?.start(path, state, on_commit, on_rollback)
@@ -312,7 +312,7 @@ impl<S> Runner<S> {
             rev: *rev,
             changes: finished.changes,
         };
-        committed(on_commit.as_mut(), state, conn, &commit);
+        committed(on_commit.as_mut(), state, conn, commit);
         Ok((committed_rev, value))
     }
 }
@@ -363,14 +363,15 @@ fn commit_tx(
 }
 
 fn committed<S>(
-    on_commit: &mut dyn FnMut(&mut S, Db<'_>, &Commit),
+    on_commit: &mut dyn FnMut(&mut S, Db<'_>, Commit),
     state: &mut S,
     conn: &Connection,
-    commit: &Commit,
+    commit: Commit,
 ) {
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| on_commit(state, Db(conn), commit))) {
+    let rev = commit.rev.0;
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(move || on_commit(state, Db(conn), commit))) {
         let message = panic_message(panic);
-        tracing::error!(%message, rev = commit.rev.0, "on_commit panicked");
+        tracing::error!(%message, rev, "on_commit panicked");
     }
 }
 

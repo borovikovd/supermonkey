@@ -56,7 +56,10 @@ pub enum Term {
         prefix: bool,
     },
     Me(Field),
-    Label(String),
+    Label {
+        value: String,
+        normalized: String,
+    },
     Flag(Flag),
     Category(String),
     After(Millis),
@@ -72,6 +75,11 @@ impl Term {
             lower,
             prefix,
         }
+    }
+
+    pub(super) fn label(value: String) -> Self {
+        let normalized = eval::normalize_label(&value);
+        Self::Label { value, normalized }
     }
 }
 

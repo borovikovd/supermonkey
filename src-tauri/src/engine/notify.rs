@@ -48,7 +48,7 @@ impl NotificationTracker {
         &self,
         account: AccountId,
         email: String,
-        items: Vec<NewMailAlert>,
+        mut items: Vec<NewMailAlert>,
         open_threads: &HashSet<ThreadId>,
         muted: bool,
         clock: &Clock,
@@ -57,29 +57,27 @@ impl NotificationTracker {
         if muted || items.is_empty() {
             return;
         }
-        let focused = self.state.lock().focused;
-        let visible: Vec<NewMailAlert> = items
-            .into_iter()
-            .filter(|i| !(focused && open_threads.contains(&i.thread_id)))
-            .collect();
-        if visible.is_empty() {
+        if self.state.lock().focused {
+            items.retain(|i| !open_threads.contains(&i.thread_id));
+        }
+        if items.is_empty() {
             return;
         }
-        if visible.len() > 3 {
+        if items.len() > 3 {
             let body = format!("New mail in {email}");
             platform.notify(Notification {
                 account: email,
                 thread: None,
-                title: format!("{} new messages", visible.len()),
+                title: format!("{} new messages", items.len()),
                 body,
             });
             self.record_alert_if_unfocused(clock.now(), account, None);
             return;
         }
         let mut last_tid = None;
-        let last_idx = visible.len() - 1;
+        let last_idx = items.len() - 1;
         let mut email = Some(email);
-        for (idx, item) in visible.into_iter().enumerate() {
+        for (idx, item) in items.into_iter().enumerate() {
             let acct_email = if idx == last_idx {
                 email.take().unwrap_or_default()
             } else {
@@ -135,9 +133,9 @@ pub(crate) async fn refresh_badge(pool: &Arc<ReadPool>, platform: &dyn Platform)
     let total = pool
         .read(|db| {
             let mut sum = 0u32;
-            for acct in db.accounts()? {
-                if !db.setting_is_on(Some(acct.id), SettingKey::Muted)? {
-                    sum = sum.saturating_add(db.inbox_unread(acct.id)?);
+            for acct_id in db.account_ids()? {
+                if !db.setting_is_on(Some(acct_id), SettingKey::Muted)? {
+                    sum = sum.saturating_add(db.inbox_unread(acct_id)?);
                 }
             }
             Ok::<_, StoreError>(sum)
