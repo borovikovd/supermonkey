@@ -22,6 +22,9 @@ async function snoozeHighlighted(app: App): Promise<void> {
   await expect(app.palette).toHaveCount(0);
 }
 
+const THREAD_ACTION =
+  /\/invoke\/(mark_done|return_to_inbox|trash_threads|spam_threads|snooze_threads|mark_read|mark_read_on_open|mark_unread|star_threads|unstar_threads|add_label|remove_label|remove_from_view)$/;
+
 async function leavesAtOnce(
   app: App,
   row: string,
@@ -29,7 +32,7 @@ async function leavesAtOnce(
   action: () => Promise<void>,
 ): Promise<void> {
   await app.highlight(row);
-  const release = await app.park("modify_threads");
+  const release = await app.park(THREAD_ACTION);
   await action();
   await expect(app.row(row), `${row} leaves ${where} at once`).toHaveCount(0);
   await release();

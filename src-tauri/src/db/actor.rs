@@ -235,6 +235,20 @@ impl<S: Send + 'static> Writer<S> {
     {
         let (tx, rx) = oneshot::channel();
         let entry = Entry::Job(Box::new(move |runner: &mut Runner<S>| {
+            drop(tx.send(runner.transact(job).map(|(_, v)| v)));
+        }));
+        let _ = self.handle.shared.push(priority, entry);
+        Pending { rx }
+    }
+
+    pub fn call_with_rev<T, E, F>(&self, priority: Priority, job: F) -> Pending<(Rev, T), E>
+    where
+        T: Send + 'static,
+        E: From<StoreError> + Send + 'static,
+        F: FnOnce(&mut WriteTx<'_>, &mut S) -> Result<T, E> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let entry = Entry::Job(Box::new(move |runner: &mut Runner<S>| {
             drop(tx.send(runner.transact(job)));
         }));
         let _ = self.handle.shared.push(priority, entry);
@@ -261,7 +275,7 @@ impl<S> Runner<S> {
     fn transact<T, E: From<StoreError>>(
         &mut self,
         job: impl FnOnce(&mut WriteTx<'_>, &mut S) -> Result<T, E>,
-    ) -> Result<T, E> {
+    ) -> Result<(Rev, T), E> {
         let Self {
             conn,
             rev,
@@ -288,15 +302,18 @@ impl<S> Runner<S> {
             rolled_back(on_rollback.as_mut(), state);
             return Err(err.into());
         }
-        if finished.wrote {
+        let committed_rev = if finished.wrote {
             *rev = next;
-        }
+            next
+        } else {
+            Rev(0)
+        };
         let commit = Commit {
             rev: *rev,
             changes: finished.changes,
         };
         committed(on_commit.as_mut(), state, conn, &commit);
-        Ok(value)
+        Ok((committed_rev, value))
     }
 }
 

@@ -7,28 +7,39 @@ import type {
   ListQuery,
   ListRow,
   ListSnapshot,
-  ModifyAction,
+  View,
 } from "../api/types";
-import { viewLabel } from "./views";
 
-export const NEED_LIST = 1;
-export const NEED_ACCT = 2;
-export const NEED_CONV = 4;
+export type ThreadOp =
+  | { action: "markDone" }
+  | { action: "returnToInbox" }
+  | { action: "trash" }
+  | { action: "spam" }
+  | { action: "snooze"; until: number }
+  | { action: "markRead" }
+  | { action: "markReadOnOpen" }
+  | { action: "markUnread" }
+  | { action: "star" }
+  | { action: "unstar" }
+  | { action: "addLabel"; label: string }
+  | { action: "removeLabel"; label: string }
+  | { action: "removeFromView"; view: View };
+
+export const isUndoableOp = (op: ThreadOp): boolean => op.action !== "markReadOnOpen";
 
 export type CachedList = ListSnapshot & { key: ListQuery; loaded: boolean };
 
 export type PendingOpInput =
-  | { kind: "modify"; account: number; action: ModifyAction }
+  | { kind: "thread"; account: number; threads: number[]; op: ThreadOp }
   | { kind: "undo"; account: number; entry: number }
-  | { kind: "dropDraft"; draft: string }
+  | { kind: "dropDraft"; account: number | null; draft: string; thread: number | null }
   | { kind: "sendDraft"; account: number; draft: string; thread: number | null }
   | { kind: "pin"; account: number };
 
 export type PendingOp = PendingOpInput & {
   id: number;
-  settledAt: number | null;
+  committedRev: number | null;
   realUndoId: number | null;
-  need: number;
 };
 
 export type Removal = { listKey: string; key: string; after: string | null };
@@ -91,57 +102,78 @@ export function dropUnheldRows(
   return next ?? rows;
 }
 
-function removesFrom(m: ModifyAction, key: ListQuery): boolean {
-  if (key.type === "search") return m.kind === "trash" || m.kind === "spam";
-  const v = key.view.kind;
-  switch (m.kind) {
-    case "done":
-      return v === "inbox" || v === "snoozed";
+const settledAt = (p: PendingOp, rev: number): boolean =>
+  p.committedRev !== null && rev >= p.committedRev;
+
+function removesFrom(op: ThreadOp, key: ListQuery): boolean {
+  if (key.type === "search") return op.action === "trash" || op.action === "spam";
+  const view = key.view;
+  switch (op.action) {
+    case "markDone":
+      return view.kind === "inbox" || view.kind === "snoozed";
     case "returnToInbox":
-      return v === "done" || v === "snoozed" || v === "trash" || v === "spam";
+      return (
+        view.kind === "done" ||
+        view.kind === "snoozed" ||
+        view.kind === "trash" ||
+        view.kind === "spam"
+      );
     case "snooze":
-      return v === "inbox" || v === "done";
+      return view.kind === "inbox" || view.kind === "done";
     case "trash":
-      return v !== "trash";
+      return view.kind !== "trash";
     case "spam":
-      return v !== "spam";
+      return view.kind !== "spam";
     case "unstar":
-      return v === "starred";
-    case "removeLabel": {
-      const label = viewLabel(key.view);
-      return label !== null && m.remove.includes(label);
-    }
-    case "label":
-    case "read":
+      return view.kind === "starred";
+    case "removeLabel":
+      return view.kind === "label" && view.label === op.label;
+    case "removeFromView":
+      return op.view.kind === "label"
+        ? view.kind === "label" && view.label === op.view.label
+        : view.kind === op.view.kind;
+    case "addLabel":
+    case "markRead":
+    case "markReadOnOpen":
+    case "markUnread":
     case "star":
-    case "unread":
       return false;
   }
 }
 
-function patchRow(row: ListRow, m: ModifyAction): ListRow {
-  const labels = new Set(row.labels);
-  for (const l of m.remove) labels.delete(l);
-  for (const l of m.add) labels.add(l);
-  const flag = (l: string, cur: boolean) =>
-    m.add.includes(l) ? true : m.remove.includes(l) ? false : cur;
-  let snoozeUntil = row.snoozeUntil;
-  if (m.snooze?.kind === "set") snoozeUntil = m.snooze.at;
-  else if (
-    m.snooze?.kind === "clear" ||
-    m.kind === "done" ||
-    m.kind === "trash" ||
-    m.kind === "spam"
-  ) {
-    snoozeUntil = null;
+function patchRow(row: ListRow, op: ThreadOp): ListRow {
+  switch (op.action) {
+    case "markDone":
+      return { ...row, unread: false, snoozeUntil: null };
+    case "returnToInbox":
+    case "trash":
+    case "spam":
+      return { ...row, snoozeUntil: null };
+    case "snooze":
+      return { ...row, snoozeUntil: op.until };
+    case "markRead":
+    case "markReadOnOpen":
+      return { ...row, unread: false };
+    case "markUnread":
+      return { ...row, unread: true };
+    case "star":
+      return { ...row, starred: true };
+    case "unstar":
+      return { ...row, starred: false };
+    case "addLabel":
+      return row.labels.includes(op.label) ? row : { ...row, labels: [...row.labels, op.label] };
+    case "removeLabel":
+      return row.labels.includes(op.label)
+        ? { ...row, labels: row.labels.filter((l) => l !== op.label) }
+        : row;
+    case "removeFromView":
+      if (op.view.kind === "starred") return { ...row, starred: false };
+      if (op.view.kind === "label" && row.labels.includes(op.view.label)) {
+        const drop = op.view.label;
+        return { ...row, labels: row.labels.filter((l) => l !== drop) };
+      }
+      return row;
   }
-  return {
-    ...row,
-    labels: [...labels],
-    unread: flag("UNREAD", row.unread),
-    starred: flag("STARRED", row.starred),
-    snoozeUntil,
-  };
 }
 
 export function applyListOverlay(
@@ -154,20 +186,19 @@ export function applyListOverlay(
   let ids = list.ids;
   let rows: Record<string, ListRow> | null = null;
   for (const p of pending) {
-    if ((p.need & NEED_LIST) === 0) continue;
-    if (p.kind === "modify") {
-      const m = p.action;
-      if (m.account !== list.key.account) continue;
-      for (const t of m.threads) {
+    if (list.loaded && settledAt(p, list.rev)) continue;
+    if (p.kind === "thread") {
+      if (p.account !== list.key.account) continue;
+      for (const t of p.threads) {
         const k = String(t);
         const row = (rows ?? baseRows)[k];
         if (row) {
           rows ??= { ...baseRows };
-          rows[k] = patchRow(row, m);
+          rows[k] = patchRow(row, p.op);
         }
       }
-      if (removesFrom(m, list.key)) {
-        const drop = new Set(m.threads.map(String));
+      if (removesFrom(p.op, list.key)) {
+        const drop = new Set(p.threads.map(String));
         ids = ids.filter((e) => !drop.has(e.key));
       }
     } else if (p.kind === "undo") {
@@ -183,6 +214,7 @@ export function applyListOverlay(
       }
     } else if (
       (p.kind === "dropDraft" || p.kind === "sendDraft") &&
+      (p.account === null || p.account === list.key.account) &&
       list.key.type === "view" &&
       list.key.view.kind === "drafts"
     ) {
@@ -206,7 +238,7 @@ export function applyConvOverlay(
   if (!data) return null;
   const dropped = new Set<string>();
   for (const p of pending) {
-    if ((p.kind === "dropDraft" || p.kind === "sendDraft") && (p.need & NEED_CONV) !== 0) {
+    if ((p.kind === "dropDraft" || p.kind === "sendDraft") && !settledAt(p, data.rev)) {
       dropped.add(p.draft);
     }
   }
@@ -219,16 +251,18 @@ export function viewConversation(s: QueryState, ck: string): ConversationData | 
 }
 
 export function undoTarget(s: QueryState, account: number): number | null {
-  const entries = (s.accounts[account]?.undo ?? []).map((e) => e.id);
+  const acct = s.accounts[account];
+  const entries = (acct?.undo ?? []).map((e) => e.id);
   const have = new Set(entries);
   for (const p of s.pending) {
-    if ((p.need & NEED_ACCT) === 0 || p.kind === "dropDraft" || p.account !== account) continue;
+    if (p.kind === "dropDraft" || p.account !== account) continue;
+    if (acct !== undefined && settledAt(p, acct.rev)) continue;
     if (p.kind === "undo") {
       const i = entries.indexOf(p.entry);
       if (i >= 0) entries.splice(i, 1);
       continue;
     }
-    if ((p.kind === "modify" && p.action.undoable) || p.kind === "pin" || p.kind === "sendDraft") {
+    if ((p.kind === "thread" && isUndoableOp(p.op)) || p.kind === "pin" || p.kind === "sendDraft") {
       const id = p.realUndoId ?? p.id;
       if (!have.has(id)) {
         entries.push(id);
@@ -239,12 +273,17 @@ export function undoTarget(s: QueryState, account: number): number | null {
   return entries.at(-1) ?? null;
 }
 
-export function recordRemovals(s: QueryState, action: ModifyAction): Removal[] {
-  if (!action.undoable) return [];
-  const drop = new Set(action.threads.map(String));
+export function recordRemovals(
+  s: QueryState,
+  account: number,
+  threads: readonly number[],
+  op: ThreadOp,
+): Removal[] {
+  if (!isUndoableOp(op)) return [];
+  const drop = new Set(threads.map(String));
   const out: Removal[] = [];
   for (const [lk, list] of Object.entries(s.lists)) {
-    if (!removesFrom(action, list.key)) continue;
+    if (list.key.account !== account || !removesFrom(op, list.key)) continue;
     let after: string | null = null;
     for (const e of viewList(s, lk).ids) {
       if (drop.has(e.key)) out.push({ listKey: lk, key: e.key, after });
@@ -259,6 +298,7 @@ export function trimRemovals(s: QueryState): QueryState {
   for (const p of s.pending) {
     live.add(p.id);
     if (p.realUndoId !== null) live.add(p.realUndoId);
+    if (p.kind === "undo") live.add(p.entry);
   }
   for (const acct of Object.values(s.accounts)) for (const u of acct.undo) live.add(u.id);
   if (!Object.keys(s.removals).some((k) => !live.has(Number(k)))) return s;

@@ -46,11 +46,10 @@ import {
   listQueryKey,
   undoTarget,
   useQueries,
-  viewLabel,
   viewList,
   type QueryState,
 } from "../state/queries";
-import { STATIC_VIEWS, type StaticViewCommand } from "../state/views";
+import { canRemoveFromView, STATIC_VIEWS, type StaticViewCommand } from "../state/views";
 import { reportSignIn, signInAgainOnScreen } from "../state/auth";
 import { bindingChips, bindingText, chordMatches, parseBinding, type Binding } from "./keymap";
 import { clearLink, cycleLink, openLink } from "./links";
@@ -367,7 +366,7 @@ const DEFS = {
     keys: "y",
     group: "Act",
     palette: true,
-    when: (c) => acts(c) && c.view !== null && c.view.kind !== "sent" && viewLabel(c.view) !== null,
+    when: (c) => acts(c) && c.view !== null && canRemoveFromView(c.view),
     run: (_c, _e, t) => removeViewLabel(t?.threads),
     meter: "e",
   },

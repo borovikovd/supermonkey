@@ -19,9 +19,6 @@ import {
 import type { DbChanged, ListQuery, ListRow, ListSnapshot } from "../api/types";
 import type { Where } from "./chrome";
 import {
-  NEED_ACCT,
-  NEED_CONV,
-  NEED_LIST,
   dropUnheldRows,
   emptyQueries,
   listQueryKey,
@@ -35,11 +32,11 @@ import {
   type PendingOpInput,
   type QueryState,
 } from "./optimistic";
-import { viewLabel } from "./views";
 
-export { listQueryKey, undoTarget, viewConversation, viewLabel, viewList, type QueryState };
+export { listQueryKey, undoTarget, viewConversation, viewList, type QueryState };
 
 export const EMPTY_LIST_SNAP: ListSnapshot = {
+  rev: 0,
   ids: [],
   rows: [],
   searching: false,
@@ -73,106 +70,6 @@ export function putRows(incoming: ListRow[]) {
 }
 
 let nextLocalOp = -1;
-let epoch = 0;
-
-function initialNeed(op: PendingOpInput): number {
-  if (op.kind === "dropDraft") return NEED_LIST | NEED_CONV;
-  if (op.kind === "sendDraft") return NEED_LIST | NEED_ACCT | NEED_CONV;
-  return NEED_LIST | NEED_ACCT;
-}
-
-export function addPendingOp(op: PendingOpInput): number {
-  const id = nextLocalOp--;
-  const full: PendingOp = { ...op, id, settledAt: null, realUndoId: null, need: initialNeed(op) };
-  useQueries.setState((s) => {
-    const removed = full.kind === "modify" ? recordRemovals(s, full.action) : [];
-    const removals = removed.length > 0 ? { ...s.removals, [id]: removed } : s.removals;
-    return { pending: [...s.pending, full], removals };
-  });
-  return id;
-}
-
-export function dropPendingOp(id: number) {
-  useQueries.setState((s) => {
-    const pending = s.pending.filter((p) => p.id !== id);
-    if (!(id in s.removals)) return { pending };
-    const { [id]: removed, ...removals } = s.removals;
-    const rows = dropUnheldRows(s.rows, { ...s, removals }, removed?.map((r) => r.key) ?? []);
-    return { pending, removals, rows };
-  });
-}
-
-function clearNeed(
-  pending: PendingOp[],
-  started: number,
-  bit: number,
-  account: number | null,
-): PendingOp[] {
-  const out: PendingOp[] = [];
-  for (const p of pending) {
-    if (p.settledAt === null || p.settledAt > started) {
-      out.push(p);
-      continue;
-    }
-    const match =
-      p.kind === "dropDraft"
-        ? bit !== NEED_ACCT
-        : p.kind === "sendDraft"
-          ? bit === NEED_CONV || p.account === account
-          : bit !== NEED_CONV && p.account === account;
-    if (!match) {
-      out.push(p);
-      continue;
-    }
-    const need = p.need & ~bit;
-    if (need !== 0) out.push({ ...p, need });
-  }
-  return out;
-}
-
-export function settlePendingOp(
-  id: number,
-  account: number | null,
-  realUndoId: number | null,
-  refreshConvs = false,
-) {
-  const at = ++epoch;
-  const lists = [...watchedLists].filter(
-    ([, e]) => account === null || e.query.account === account,
-  );
-  const convs = refreshConvs ? [...watchedConvs] : [];
-  const refreshAcct = account !== null && watchedAccounts.has(account);
-  const activeMask =
-    (lists.length > 0 ? NEED_LIST : 0) |
-    (refreshAcct ? NEED_ACCT : 0) |
-    (convs.length > 0 ? NEED_CONV : 0);
-  useQueries.setState((s) => {
-    let removals = s.removals;
-    if (realUndoId !== null && id in s.removals) {
-      const { [id]: list, ...rest } = s.removals;
-      removals = list ? { ...rest, [realUndoId]: list } : rest;
-    }
-    const pending: PendingOp[] = [];
-    for (const p of s.pending) {
-      if (p.id !== id) {
-        pending.push(
-          realUndoId !== null && p.kind === "undo" && p.entry === id
-            ? { ...p, entry: realUndoId }
-            : p,
-        );
-        continue;
-      }
-      const need = p.need & activeMask;
-      if (need !== 0) pending.push({ ...p, settledAt: at, realUndoId, need });
-    }
-    return trimRemovals({ ...s, pending, removals });
-  });
-  for (const [lk, entry] of lists) refreshList(lk, entry.query);
-  if (refreshAcct && account !== null) refreshAccount(account);
-  for (const [ck, entry] of convs) {
-    refreshConv(ck, entry.thread, entry.trashMode, entry.openRefs > 0);
-  }
-}
 
 const inFlight = new Map<string, (() => Promise<void>) | null>();
 
@@ -203,6 +100,74 @@ const pendingDraftWrites = new Map<string, Promise<void>>();
 const dirtyRowKeys = new Set<string>();
 const dirtyDraftRowKeys = new Set<string>();
 
+function isOpSettled(op: PendingOp, s: QueryState): boolean {
+  const rev = op.committedRev;
+  if (rev === null) return false;
+  if (rev === 0) return true;
+  if (op.kind !== "dropDraft" && watchedAccounts.has(op.account)) {
+    const acct = s.accounts[op.account];
+    if (!acct || acct.rev < rev) return false;
+  }
+  for (const [lk, entry] of watchedLists) {
+    if (op.account !== null && entry.query.account !== op.account) continue;
+    const list = s.lists[lk];
+    if (!list?.loaded || list.rev < rev) return false;
+  }
+  if ((op.kind === "dropDraft" || op.kind === "sendDraft") && op.thread !== null) {
+    for (const [ck, entry] of watchedConvs) {
+      if (entry.thread !== op.thread) continue;
+      const conv = s.conversations[ck];
+      if (!conv || conv.rev < rev) return false;
+    }
+  }
+  return true;
+}
+
+function pruneSettled(s: QueryState): QueryState {
+  const pending = s.pending.filter((p) => !isOpSettled(p, s));
+  return trimRemovals(pending.length === s.pending.length ? s : { ...s, pending });
+}
+
+export function addPendingOp(op: PendingOpInput): number {
+  const id = nextLocalOp--;
+  const full: PendingOp = { ...op, id, committedRev: null, realUndoId: null };
+  useQueries.setState((s) => {
+    const removed =
+      full.kind === "thread" ? recordRemovals(s, full.account, full.threads, full.op) : [];
+    const removals = removed.length > 0 ? { ...s.removals, [id]: removed } : s.removals;
+    return { pending: [...s.pending, full], removals };
+  });
+  return id;
+}
+
+export function dropPendingOp(id: number) {
+  useQueries.setState((s) => {
+    const pending = s.pending.filter((p) => p.id !== id);
+    if (!(id in s.removals)) return { pending };
+    const { [id]: removed, ...removals } = s.removals;
+    const rows = dropUnheldRows(s.rows, { ...s, removals }, removed?.map((r) => r.key) ?? []);
+    return { pending, removals, rows };
+  });
+}
+
+export function settlePendingOp(id: number, committedRev: number, realUndoId: number | null) {
+  useQueries.setState((s) => {
+    let removals = s.removals;
+    if (realUndoId !== null && id in s.removals) {
+      const { [id]: list, ...rest } = s.removals;
+      removals = list ? { ...rest, [realUndoId]: list } : rest;
+    }
+    const pending = s.pending.map((p) => {
+      if (p.id === id) return { ...p, committedRev, realUndoId };
+      if (realUndoId !== null && p.kind === "undo" && p.entry === id) {
+        return { ...p, entry: realUndoId };
+      }
+      return p;
+    });
+    return pruneSettled({ ...s, pending, removals });
+  });
+}
+
 const refreshApp = () =>
   coalesced("app", async () => {
     useQueries.setState({ app: await getAppState() });
@@ -210,25 +175,19 @@ const refreshApp = () =>
 
 function refreshAccount(account: number) {
   coalesced(`acct:${account}`, async () => {
-    const started = epoch;
     const summary = await getAccountSummary(account);
     if (!watchedAccounts.has(account)) return;
     useQueries.setState((s) => {
       const accounts = { ...s.accounts };
       if (summary) accounts[account] = summary;
       else delete accounts[account];
-      return trimRemovals({
-        ...s,
-        accounts,
-        pending: clearNeed(s.pending, started, NEED_ACCT, account),
-      });
+      return pruneSettled({ ...s, accounts });
     });
   });
 }
 
 function refreshList(lk: string, query: ListQuery) {
   coalesced(`list:${lk}`, async () => {
-    const started = epoch;
     const snap = await getList(query);
     if (!watchedLists.has(lk)) return;
     useQueries.setState((s) => {
@@ -244,20 +203,19 @@ function refreshList(lk: string, query: ListQuery) {
       };
       const rows = { ...s.rows };
       for (const r of snap.rows) mergeRow(rows, r);
-      const pending = clearNeed(s.pending, started, NEED_LIST, query.account);
+      const next = pruneSettled({ ...s, lists, rows });
       const nextRows = dropUnheldRows(
-        rows,
-        { lists, conversations: s.conversations, removals: s.removals },
+        next.rows,
+        { lists: next.lists, conversations: next.conversations, removals: next.removals },
         left,
       );
-      return trimRemovals({ ...s, lists, rows: nextRows, pending });
+      return { ...next, rows: nextRows };
     });
   });
 }
 
 function refreshConv(ck: string, thread: number, trashMode: boolean, open: boolean) {
   coalesced(`conv:${ck}`, async () => {
-    const started = epoch;
     const data = await getConversation(thread, trashMode, open);
     const cur = watchedConvs.get(ck);
     if (!cur) {
@@ -266,10 +224,9 @@ function refreshConv(ck: string, thread: number, trashMode: boolean, open: boole
     }
     if (open && cur.openRefs === 0) void closeConversation(thread, true).catch(() => {});
     if (!open && cur.prefetchRefs === 0) void closeConversation(thread, false).catch(() => {});
-    useQueries.setState((s) => ({
-      conversations: { ...s.conversations, [ck]: data },
-      pending: clearNeed(s.pending, started, NEED_CONV, null),
-    }));
+    useQueries.setState((s) =>
+      pruneSettled({ ...s, conversations: { ...s.conversations, [ck]: data } }),
+    );
   });
 }
 
@@ -364,11 +321,7 @@ export function unwatchAccount(account: number) {
   watchedAccounts.delete(account);
   useQueries.setState((s) => {
     const { [account]: _, ...accounts } = s.accounts;
-    return trimRemovals({
-      ...s,
-      accounts,
-      pending: clearNeed(s.pending, epoch, NEED_ACCT, account),
-    });
+    return pruneSettled({ ...s, accounts });
   });
 }
 
@@ -412,14 +365,13 @@ export function unwatchList(query: ListQuery) {
   useQueries.setState((s) => {
     const prev = s.lists[lk];
     const { [lk]: _, ...lists } = s.lists;
-    const hasMore = [...watchedLists.values()].some((e) => e.query.account === query.account);
-    const pending = hasMore ? s.pending : clearNeed(s.pending, epoch, NEED_LIST, query.account);
+    const next = pruneSettled({ ...s, lists });
     const rows = dropUnheldRows(
-      s.rows,
-      { lists, conversations: s.conversations, removals: s.removals },
+      next.rows,
+      { lists: next.lists, conversations: next.conversations, removals: next.removals },
       prev?.ids.map((e) => e.key) ?? [],
     );
-    return trimRemovals({ ...s, lists, rows, pending });
+    return { ...next, rows };
   });
 }
 
@@ -463,12 +415,13 @@ export function unwatchConversation(thread: number, trashMode: boolean, open: bo
   watchedConvs.delete(ck);
   useQueries.setState((s) => {
     const { [ck]: _, ...conversations } = s.conversations;
-    const pending =
-      watchedConvs.size > 0 ? s.pending : clearNeed(s.pending, epoch, NEED_CONV, null);
-    const rows = dropUnheldRows(s.rows, { lists: s.lists, conversations, removals: s.removals }, [
-      String(thread),
-    ]);
-    return { conversations, rows, pending };
+    const next = pruneSettled({ ...s, conversations });
+    const rows = dropUnheldRows(
+      next.rows,
+      { lists: next.lists, conversations: next.conversations, removals: next.removals },
+      [String(thread)],
+    );
+    return { ...next, rows };
   });
 }
 

@@ -41,7 +41,9 @@ describe("navigation markReadWhenLoaded trashMode isolation", () => {
   });
 
   test("opening a trashed thread ignores cached non-trash snapshot and marks read when trash snapshot arrives", () => {
-    vi.stubGlobal("fetch", () => Promise.resolve(new Response("null", { status: 200 })));
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(new Response(JSON.stringify({ rev: 2, undo: null }), { status: 200 })),
+    );
     const trashQuery = { type: "view" as const, account: 1, view: { kind: "trash" as const } };
     useChrome.getState().setAccount(1);
     useChrome.getState().showList({ kind: "view", view: { kind: "trash" } });
@@ -49,6 +51,7 @@ describe("navigation markReadWhenLoaded trashMode isolation", () => {
       ...emptyQueries(),
       lists: {
         [listQueryKey(trashQuery)]: {
+          rev: 1,
           key: trashQuery,
           loaded: true,
           ids: [{ key: "7", split: null }],
@@ -77,6 +80,6 @@ describe("navigation markReadWhenLoaded trashMode isolation", () => {
     }));
     const pending = useQueries.getState().pending;
     expect(pending).toHaveLength(1);
-    expect(pending[0]?.kind).toBe("modify");
+    expect(pending[0]?.kind).toBe("thread");
   });
 });

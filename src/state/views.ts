@@ -8,20 +8,20 @@ export type ViewMeta = {
   title: string;
   button?: string;
   key?: string;
-  label: string | null;
+  removable: boolean;
 };
 
 export const STATIC_VIEWS = [
-  { kind: "inbox", command: "g-inbox", title: "Inbox", button: "Inbox", label: "INBOX" },
-  { kind: "done", command: "g-done", title: "Done", button: "Done", key: "g e", label: null },
-  { kind: "allMail", command: "g-all", title: "All Mail", key: "g a", label: null },
+  { kind: "inbox", command: "g-inbox", title: "Inbox", button: "Inbox", removable: true },
+  { kind: "done", command: "g-done", title: "Done", button: "Done", key: "g e", removable: false },
+  { kind: "allMail", command: "g-all", title: "All Mail", key: "g a", removable: false },
   {
     kind: "snoozed",
     command: "g-snoozed",
     title: "Snoozed",
     button: "Snoozed",
     key: "g h",
-    label: null,
+    removable: false,
   },
   {
     kind: "starred",
@@ -29,19 +29,19 @@ export const STATIC_VIEWS = [
     title: "Starred",
     button: "Starred",
     key: "g s",
-    label: "STARRED",
+    removable: true,
   },
-  { kind: "sent", command: "g-sent", title: "Sent", button: "Sent", key: "g t", label: "SENT" },
+  { kind: "sent", command: "g-sent", title: "Sent", button: "Sent", key: "g t", removable: false },
   {
     kind: "drafts",
     command: "g-drafts",
     title: "Drafts",
     button: "Drafts",
     key: "g d",
-    label: null,
+    removable: false,
   },
-  { kind: "trash", command: "g-trash", title: "Trash", key: "g #", label: "TRASH" },
-  { kind: "spam", command: "g-spam", title: "Spam", key: "g !", label: "SPAM" },
+  { kind: "trash", command: "g-trash", title: "Trash", key: "g #", removable: true },
+  { kind: "spam", command: "g-spam", title: "Spam", key: "g !", removable: true },
 ] as const satisfies readonly ViewMeta[];
 
 export type StaticViewCommand = (typeof STATIC_VIEWS)[number]["command"];
@@ -51,5 +51,5 @@ const BY_KIND = new Map<StaticViewKind, ViewMeta>(STATIC_VIEWS.map((v) => [v.kin
 export const viewTitle = (view: View, labelName?: string): string =>
   view.kind === "label" ? (labelName ?? view.label) : (BY_KIND.get(view.kind)?.title ?? view.kind);
 
-export const viewLabel = (view: View): string | null =>
-  view.kind === "label" ? view.label : (BY_KIND.get(view.kind)?.label ?? null);
+export const canRemoveFromView = (view: View): boolean =>
+  view.kind === "label" || (BY_KIND.get(view.kind)?.removable ?? false);

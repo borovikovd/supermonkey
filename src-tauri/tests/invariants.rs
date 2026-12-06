@@ -775,8 +775,8 @@ fn ipc_command_parse_handles_adversarial_json_without_panicking_or_leaking() {
     let secret = "PRIVATE_USER_BODY_SECRET_999";
     let bad_commands: &[(&str, Value)] = &[
         (
-            "modify_threads",
-            json!({"action": {"account": "wrong", "note": secret}}),
+            "mark_done",
+            json!({"account": "wrong", "threads": [secret]}),
         ),
         ("nonexistent", json!({"body": secret})),
         ("fetch_rows", json!(null)),

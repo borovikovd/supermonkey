@@ -216,13 +216,96 @@ async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Val
             map_core(core.autocomplete(account, query).await)
         }
         Command::SnoozeOptions { text } => encode(core.snooze_options(&text)),
-        Command::ModifyThreads { action } => map_core(core.modify_threads(action).await),
+        Command::MarkDone { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkDone)
+                .await,
+        ),
+        Command::ReturnToInbox { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::ReturnToInbox)
+                .await,
+        ),
+        Command::TrashThreads { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::Trash)
+                .await,
+        ),
+        Command::SpamThreads { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::Spam)
+                .await,
+        ),
+        Command::SnoozeThreads {
+            account,
+            threads,
+            until,
+        } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::Snooze(until))
+                .await,
+        ),
+        Command::MarkRead { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkRead)
+                .await,
+        ),
+        Command::MarkReadOnOpen { account, thread } => map_core(
+            core.apply_thread_action(
+                account,
+                vec![thread],
+                crate::model::ThreadAction::MarkReadOnOpen,
+            )
+            .await,
+        ),
+        Command::MarkUnread { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkUnread)
+                .await,
+        ),
+        Command::StarThreads { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::Star)
+                .await,
+        ),
+        Command::UnstarThreads { account, threads } => map_core(
+            core.apply_thread_action(account, threads, crate::model::ThreadAction::Unstar)
+                .await,
+        ),
+        Command::AddLabel {
+            account,
+            threads,
+            label,
+        } => map_core(
+            core.apply_thread_action(
+                account,
+                threads,
+                crate::model::ThreadAction::AddLabel(label),
+            )
+            .await,
+        ),
+        Command::RemoveLabel {
+            account,
+            threads,
+            label,
+        } => map_core(
+            core.apply_thread_action(
+                account,
+                threads,
+                crate::model::ThreadAction::RemoveLabel(label),
+            )
+            .await,
+        ),
+        Command::RemoveFromView {
+            account,
+            threads,
+            view,
+        } => map_core(
+            core.apply_thread_action(
+                account,
+                threads,
+                crate::model::ThreadAction::RemoveFromView(view),
+            )
+            .await,
+        ),
         Command::CreateLabel {
             account,
             id,
             name,
-            apply,
-        } => map_core(core.create_label(account, id, name, apply).await),
+            threads,
+        } => map_core(core.create_label(account, id, name, threads).await),
         Command::Undo { account, entry } => map_core(core.undo(account, entry).await),
         Command::SaveDraft { draft, save } => map_core(core.save_draft(draft, save).await),
         Command::CloseComposer { draft } => map_core(core.close_composer(draft).await),

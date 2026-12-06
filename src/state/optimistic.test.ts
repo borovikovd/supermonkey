@@ -1,10 +1,7 @@
 import { expect, test } from "vite-plus/test";
 
-import type { ListQuery, ListRow, ModifyAction } from "../api/types";
+import type { AccountSummary, ListQuery, ListRow } from "../api/types";
 import {
-  NEED_ACCT,
-  NEED_CONV,
-  NEED_LIST,
   emptyQueries,
   listQueryKey,
   recordRemovals,
@@ -13,6 +10,7 @@ import {
   viewConversation,
   viewList,
   type QueryState,
+  type ThreadOp,
 } from "./optimistic";
 
 const row = (id: number, overrides: Partial<ListRow> = {}): ListRow => ({
@@ -28,7 +26,7 @@ const row = (id: number, overrides: Partial<ListRow> = {}): ListRow => ({
   starred: false,
   hasAttachments: false,
   messageCount: 1,
-  labels: ["INBOX", "UNREAD"],
+  labels: [],
   snoozeUntil: null,
   split: 1,
   rev: 1,
@@ -38,12 +36,34 @@ const row = (id: number, overrides: Partial<ListRow> = {}): ListRow => ({
 const inboxKey: ListQuery = { type: "view", account: 1, view: { kind: "inbox" } };
 const lk = listQueryKey(inboxKey);
 
-function seeded(): QueryState {
+const summary = (rev: number, undoIds: number[]): AccountSummary => ({
+  rev,
+  account: {
+    id: 1,
+    email: "a@test",
+    name: "A",
+    hue: "",
+    inboxUnread: 0,
+    muted: false,
+    needsSignin: false,
+    syncStatus: "idle",
+    sendAs: [],
+  },
+  labels: [],
+  splits: [],
+  undo: undoIds.map((id) => ({ id, outbox: null })),
+  outbox: [],
+  notices: [],
+  queuedOps: 0,
+});
+
+function seeded(rev = 1): QueryState {
   const base = emptyQueries();
   return {
     ...base,
     lists: {
       [lk]: {
+        rev,
         key: inboxKey,
         loaded: true,
         ids: [
@@ -64,31 +84,22 @@ function seeded(): QueryState {
   };
 }
 
-const archive = (threads: number[]): ModifyAction => ({
-  account: 1,
-  kind: "done",
-  threads,
-  add: [],
-  remove: ["INBOX", "UNREAD"],
-  snooze: null,
-  undoable: true,
-});
+const markDone: ThreadOp = { action: "markDone" };
 
 test("optimistic overlay hides archived rows and restores them on undo", () => {
   let state = seeded();
-  const a1 = archive([1]);
-  const r1 = recordRemovals(state, a1);
+  const r1 = recordRemovals(state, 1, [1], markDone);
   state = {
     ...state,
     pending: [
       {
         id: -1,
-        kind: "modify",
+        kind: "thread",
         account: 1,
-        action: a1,
-        settledAt: null,
+        threads: [1],
+        op: markDone,
+        committedRev: null,
         realUndoId: null,
-        need: NEED_LIST | NEED_ACCT,
       },
     ],
     removals: { [-1]: r1 },
@@ -96,20 +107,19 @@ test("optimistic overlay hides archived rows and restores them on undo", () => {
   expect(viewList(state, lk).ids.map((e) => e.key)).toEqual(["2", "3"]);
   expect(undoTarget(state, 1)).toBe(-1);
 
-  const a2 = archive([2]);
-  const r2 = recordRemovals(state, a2);
+  const r2 = recordRemovals(state, 1, [2], markDone);
   state = {
     ...state,
     pending: [
       ...state.pending,
       {
         id: -2,
-        kind: "modify",
+        kind: "thread",
         account: 1,
-        action: a2,
-        settledAt: null,
+        threads: [2],
+        op: markDone,
+        committedRev: null,
         realUndoId: null,
-        need: NEED_LIST | NEED_ACCT,
       },
     ],
     removals: { ...state.removals, [-2]: r2 },
@@ -126,14 +136,71 @@ test("optimistic overlay hides archived rows and restores them on undo", () => {
         kind: "undo",
         account: 1,
         entry: -2,
-        settledAt: null,
+        committedRev: null,
         realUndoId: null,
-        need: NEED_LIST | NEED_ACCT,
       },
     ],
   };
   expect(viewList(state, lk).ids.map((e) => e.key)).toEqual(["2", "3"]);
   expect(undoTarget(state, 1)).toBe(-1);
+});
+
+test("committed ops stop overlaying each snapshot once its rev reaches committedRev", () => {
+  const base = seeded(5);
+  const state: QueryState = {
+    ...base,
+    accounts: { 1: summary(4, []) },
+    pending: [
+      {
+        id: -1,
+        kind: "thread",
+        account: 1,
+        threads: [1],
+        op: markDone,
+        committedRev: 5,
+        realUndoId: 42,
+      },
+    ],
+  };
+  expect(viewList(state, lk).ids.map((e) => e.key)).toEqual(["1", "2", "3"]);
+  expect(undoTarget(state, 1)).toBe(42);
+
+  const afterAccount: QueryState = {
+    ...state,
+    accounts: { 1: summary(5, [42]) },
+  };
+  expect(undoTarget(afterAccount, 1)).toBe(42);
+});
+
+test("trimRemovals keeps undo target alive until pending undo settles", () => {
+  const base = seeded(5);
+  const existing = base.lists[lk];
+  if (!existing) throw new Error("missing seeded list");
+  const state: QueryState = {
+    ...base,
+    accounts: { 1: summary(6, []) },
+    lists: {
+      [lk]: {
+        ...existing,
+        rev: 5,
+        ids: [{ key: "2", split: 1 }],
+      },
+    },
+    pending: [
+      {
+        id: -2,
+        kind: "undo",
+        account: 1,
+        entry: 42,
+        committedRev: 6,
+        realUndoId: null,
+      },
+    ],
+    removals: { 42: [{ listKey: lk, key: "1", after: null }] },
+  };
+  const kept = trimRemovals(state);
+  expect(kept.removals[42]).toHaveLength(1);
+  expect(viewList(kept, lk).ids.map((e) => e.key)).toEqual(["1", "2"]);
 });
 
 test("trimRemovals evicts rows once neither lists nor undo entries hold them", () => {
@@ -161,28 +228,7 @@ test("undoTarget does not double-pop when a settled undo entry is already gone f
   const state: QueryState = {
     ...base,
     accounts: {
-      1: {
-        account: {
-          id: 1,
-          email: "a@test",
-          name: "A",
-          hue: "",
-          inboxUnread: 0,
-          muted: false,
-          needsSignin: false,
-          syncStatus: "idle",
-          sendAs: [],
-        },
-        labels: [],
-        splits: [],
-        undo: [
-          { id: 10, outbox: null },
-          { id: 11, outbox: null },
-        ],
-        outbox: [],
-        notices: [],
-        queuedOps: 0,
-      },
+      1: summary(6, [10, 11]),
     },
     pending: [
       {
@@ -190,16 +236,15 @@ test("undoTarget does not double-pop when a settled undo entry is already gone f
         kind: "undo",
         account: 1,
         entry: 12,
-        settledAt: 1,
+        committedRev: 6,
         realUndoId: null,
-        need: NEED_LIST | NEED_ACCT,
       },
     ],
   };
   expect(undoTarget(state, 1)).toBe(11);
 });
 
-test("viewConversation hides drafts with a pending dropDraft", () => {
+test("viewConversation hides drafts with a pending dropDraft until conversation rev catches up", () => {
   const base = emptyQueries();
   const state: QueryState = {
     ...base,
@@ -228,14 +273,23 @@ test("viewConversation hides drafts with a pending dropDraft", () => {
       {
         id: -1,
         kind: "dropDraft",
+        account: 1,
         draft: "d1",
-        settledAt: null,
+        thread: 5,
+        committedRev: 2,
         realUndoId: null,
-        need: NEED_LIST | NEED_CONV,
       },
     ],
   };
   expect(viewConversation(state, "5:0")?.drafts).toEqual([]);
+
+  const conv = state.conversations["5:0"];
+  if (!conv) throw new Error("missing conversation");
+  const caughtUp: QueryState = {
+    ...state,
+    conversations: { "5:0": { ...conv, rev: 2 } },
+  };
+  expect(viewConversation(caughtUp, "5:0")?.drafts).toHaveLength(1);
 });
 
 test("undoTarget returns a pending sendDraft before send_draft settles", () => {
@@ -249,9 +303,8 @@ test("undoTarget returns a pending sendDraft before send_draft settles", () => {
         account: 1,
         draft: "d1",
         thread: null,
-        settledAt: null,
+        committedRev: null,
         realUndoId: null,
-        need: NEED_LIST | NEED_ACCT | NEED_CONV,
       },
     ],
   };

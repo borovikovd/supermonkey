@@ -4,14 +4,11 @@ use crate::db::{
     Db, DraftAttachmentItem, DraftRecord, MessageRecord, NewOp, NewOutbox, StoreError, UndoAction,
     WriteTx,
 };
-use crate::model::ipc::{
-    DraftAttachment, DraftSave, ModifyAction, Setting, SnoozeChange, SplitInfo,
-};
+use crate::model::ipc::{DraftAttachment, DraftSave, Setting, SplitInfo};
 use crate::model::query::Query;
 use crate::model::{
-    AccountId, DraftId, GmailMessageId, LabelDelta, LabelId, Millis, OpKind, OutboxId, PinKind,
-    SnoozeEdit, Split, SplitId, SystemLabel, Thread, ThreadChange, ThreadModify, UndoEntryId,
-    plan_modify,
+    AccountId, DraftId, GmailMessageId, LabelId, Millis, OpKind, OutboxId, PinKind, Split, SplitId,
+    Thread, ThreadAction, ThreadChange, ThreadId, UndoEntryId,
 };
 
 use super::CoreError;
@@ -56,71 +53,58 @@ pub(crate) fn sweep_untouched_drafts(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "modify plans per-thread label and snooze deltas, queues ops, and records undo atomically"
+    reason = "thread action plans per-thread label and snooze deltas, queues ops, and records undo atomically"
 )]
-pub(crate) fn apply_modify(
+pub(crate) fn apply_thread_action(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
-    m: ModifyAction,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+    action: &ThreadAction,
 ) -> Result<Option<UndoEntryId>, CoreError> {
-    let _acct = require_account(tx.read(), m.account)?;
-    let delta = LabelDelta::new(m.add, m.remove).map_err(|e| CoreError::other(e.to_string()))?;
-    let snooze_edit = m.snooze.map(|s| match s {
-        SnoozeChange::Set(at) => SnoozeEdit::Set(at),
-        SnoozeChange::Clear => SnoozeEdit::Clear,
-    });
+    let _acct = require_account(tx.read(), account)?;
+    let undoable = action.is_undoable();
     let mut changes = Vec::new();
     let mut any_op = false;
 
-    for tid in m.threads {
+    for tid in threads {
         let Some(row) = tx.read().thread_row(tid)? else {
             continue;
         };
-        if row.account != m.account {
+        if row.account != account {
             continue;
         }
         let msgs = tx.read().thread_messages(tid)?;
         let thread = Thread::new(msgs.into_iter().map(MessageRecord::into_facts).collect());
-        let change = plan_modify(
-            ThreadModify {
-                thread_id: tid,
-                thread: &thread,
-                kind: m.kind,
-                snooze_before: row.snooze_until,
-                snooze_edit,
-            },
-            &delta,
-        );
-        if change.is_noop() {
+        let planned = action.plan(tid, &thread, row.snooze_until);
+        if planned.change.is_noop() {
             continue;
         }
 
         let by_id: HashMap<_, _> = thread.messages().iter().map(|msg| (msg.id, msg)).collect();
-        let mut changed_ids: Vec<&GmailMessageId> = Vec::with_capacity(change.messages.len());
-        for mc in &change.messages {
+        let mut changed_ids: Vec<&GmailMessageId> =
+            Vec::with_capacity(planned.change.messages.len());
+        for mc in &planned.change.messages {
             if let Some(msg) = by_id.get(&mc.message) {
                 let labels = mc.apply(&msg.labels);
                 tx.set_message_labels(msg.id, &labels)?;
                 changed_ids.push(&msg.gmail_id);
             }
         }
-        if change.snooze_after != change.snooze_before {
-            tx.set_thread_snooze(tid, change.snooze_after)?;
+        if planned.change.snooze_after != planned.change.snooze_before {
+            tx.set_thread_snooze(tid, planned.change.snooze_after)?;
         }
         tx.derive_thread(tid)?;
 
         let gmail_msg_ids: Vec<&GmailMessageId> = if changed_ids.is_empty() {
             Vec::new()
-        } else if delta.adds_unread_only() {
+        } else if planned.latest_only {
             changed_ids
         } else {
-            let includes_trashed = delta.remove().iter().any(|l| {
-                l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id()
-            });
             let scope_ids: Vec<&GmailMessageId> = thread
                 .messages()
                 .iter()
-                .filter(|msg| !msg.is_draft && (includes_trashed || msg.is_live()))
+                .filter(|msg| !msg.is_draft && (planned.includes_trashed || msg.is_live()))
                 .map(|msg| &msg.gmail_id)
                 .collect();
             if scope_ids.is_empty() {
@@ -134,17 +118,17 @@ pub(crate) fn apply_modify(
             let payload = ModifyOpPayloadRef {
                 thread: tid,
                 gmail_msg_ids: &gmail_msg_ids,
-                add: delta.add(),
-                remove: delta.remove(),
+                add: &planned.add,
+                remove: &planned.remove,
                 revert: ThreadChangeRef {
-                    thread: change.thread,
-                    messages: &change.messages,
-                    snooze_before: change.snooze_before,
-                    snooze_after: change.snooze_after,
+                    thread: planned.change.thread,
+                    messages: &planned.change.messages,
+                    snooze_before: planned.change.snooze_before,
+                    snooze_after: planned.change.snooze_after,
                 },
             };
             tx.queue_op(&NewOp {
-                account: m.account,
+                account,
                 kind: OpKind::Modify,
                 draft_id: None,
                 gmail_draft_id: None,
@@ -152,36 +136,31 @@ pub(crate) fn apply_modify(
             })?;
             any_op = true;
         }
-        if m.undoable {
-            changes.push(change);
+        if undoable {
+            changes.push(planned.change);
         }
     }
 
-    let undo_id = if m.undoable && !changes.is_empty() {
-        Some(tx.record_undo(m.account, None, &UndoAction::Mail { threads: changes })?)
+    let undo_id = if undoable && !changes.is_empty() {
+        Some(tx.record_undo(account, None, &UndoAction::Mail { threads: changes })?)
     } else {
         None
     };
     if any_op {
-        state.emit(Effect::KickOps(m.account));
+        state.emit(Effect::KickOps(account));
     }
     state.emit(Effect::KickSnooze);
     state.emit(Effect::RefreshBadge);
     Ok(undo_id)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "create label command unpacks command fields with writer transaction and state"
-)]
 pub(crate) fn apply_create_label(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
     account: AccountId,
     id: &LabelId,
     name: &str,
-    apply: Option<ModifyAction>,
-) -> Result<Option<UndoEntryId>, CoreError> {
+) -> Result<(), CoreError> {
     let _acct = require_account(tx.read(), account)?;
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -200,10 +179,7 @@ pub(crate) fn apply_create_label(
         },
     })?;
     state.emit(Effect::KickOps(account));
-    if let Some(modify) = apply {
-        return apply_modify(tx, state, modify);
-    }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) fn apply_undo(

@@ -1,51 +1,127 @@
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use super::{
-    GmailMessageId, LabelId, LabelSet, MessageId, Millis, ModifyKind, SystemLabel, Thread, ThreadId,
+    GmailMessageId, LabelId, LabelSet, MessageId, Millis, SystemLabel, Thread, ThreadId, View,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum ModifyError {
-    #[error("UNREAD can't be mixed with other label changes")]
-    UnreadMixed,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadAction {
+    MarkDone,
+    ReturnToInbox,
+    Trash,
+    Spam,
+    Snooze(Millis),
+    MarkRead,
+    MarkReadOnOpen,
+    MarkUnread,
+    Star,
+    Unstar,
+    AddLabel(LabelId),
+    RemoveLabel(LabelId),
+    RemoveFromView(View),
+}
+
+impl ThreadAction {
+    #[must_use]
+    pub const fn is_undoable(&self) -> bool {
+        !matches!(self, Self::MarkReadOnOpen)
+    }
+
+    const fn snooze_after(&self, before: Option<Millis>) -> Option<Millis> {
+        match self {
+            Self::MarkDone | Self::ReturnToInbox | Self::Trash | Self::Spam => None,
+            Self::Snooze(until) => Some(*until),
+            Self::MarkRead
+            | Self::MarkReadOnOpen
+            | Self::MarkUnread
+            | Self::Star
+            | Self::Unstar
+            | Self::AddLabel(_)
+            | Self::RemoveLabel(_)
+            | Self::RemoveFromView(_) => before,
+        }
+    }
+
+    fn label_delta(&self, thread: &Thread) -> (Vec<LabelId>, Vec<LabelId>) {
+        let lbl = SystemLabel::label_id;
+        match self {
+            Self::MarkDone => (
+                Vec::new(),
+                vec![lbl(SystemLabel::Inbox), lbl(SystemLabel::Unread)],
+            ),
+            Self::ReturnToInbox => (
+                vec![lbl(SystemLabel::Inbox)],
+                return_to_inbox_removals(thread),
+            ),
+            Self::Trash => (
+                vec![lbl(SystemLabel::Trash)],
+                vec![lbl(SystemLabel::Inbox), lbl(SystemLabel::Spam)],
+            ),
+            Self::Spam => (
+                vec![lbl(SystemLabel::Spam)],
+                vec![lbl(SystemLabel::Inbox), lbl(SystemLabel::Trash)],
+            ),
+            Self::Snooze(_) => (Vec::new(), vec![lbl(SystemLabel::Inbox)]),
+            Self::MarkRead | Self::MarkReadOnOpen => (Vec::new(), vec![lbl(SystemLabel::Unread)]),
+            Self::MarkUnread => (vec![lbl(SystemLabel::Unread)], Vec::new()),
+            Self::Star => (vec![lbl(SystemLabel::Starred)], Vec::new()),
+            Self::Unstar => (Vec::new(), vec![lbl(SystemLabel::Starred)]),
+            Self::AddLabel(label) => (vec![label.clone()], Vec::new()),
+            Self::RemoveLabel(label) => (Vec::new(), vec![label.clone()]),
+            Self::RemoveFromView(view) => {
+                (Vec::new(), view.removable_label().into_iter().collect())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn plan(
+        &self,
+        thread_id: ThreadId,
+        thread: &Thread,
+        snooze_before: Option<Millis>,
+    ) -> PlannedAction {
+        let (add, remove) = self.label_delta(thread);
+        let snooze_after = self.snooze_after(snooze_before);
+        let latest_only = matches!(self, Self::MarkUnread);
+
+        let mut messages = Vec::new();
+        if latest_only {
+            if let Some(target) = thread.latest_live() {
+                push_change(&mut messages, target, &add, &remove);
+            }
+        } else {
+            for msg in thread.messages().iter().filter(|m| !m.is_draft) {
+                push_change(&mut messages, msg, &add, &remove);
+            }
+        }
+
+        let includes_trashed = remove
+            .iter()
+            .any(|l| l.as_str() == SystemLabel::Trash.id() || l.as_str() == SystemLabel::Spam.id());
+
+        PlannedAction {
+            change: ThreadChange {
+                thread: thread_id,
+                messages,
+                snooze_before,
+                snooze_after,
+            },
+            add,
+            remove,
+            includes_trashed,
+            latest_only,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabelDelta {
-    add: Vec<LabelId>,
-    remove: Vec<LabelId>,
-}
-
-impl LabelDelta {
-    pub fn new(add: Vec<LabelId>, remove: Vec<LabelId>) -> Result<Self, ModifyError> {
-        let adds_unread = add.iter().any(|l| l.0 == SystemLabel::Unread.id());
-        let has_other = add
-            .iter()
-            .chain(&remove)
-            .any(|l| l.0 != SystemLabel::Unread.id());
-        if adds_unread && has_other {
-            return Err(ModifyError::UnreadMixed);
-        }
-        Ok(Self { add, remove })
-    }
-
-    #[must_use]
-    pub fn add(&self) -> &[LabelId] {
-        &self.add
-    }
-
-    #[must_use]
-    pub fn remove(&self) -> &[LabelId] {
-        &self.remove
-    }
-
-    #[must_use]
-    pub fn adds_unread_only(&self) -> bool {
-        self.remove.is_empty()
-            && !self.add.is_empty()
-            && self.add.iter().all(|l| l.0 == SystemLabel::Unread.id())
-    }
+pub struct PlannedAction {
+    pub change: ThreadChange,
+    pub add: Vec<LabelId>,
+    pub remove: Vec<LabelId>,
+    pub includes_trashed: bool,
+    pub latest_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,45 +162,6 @@ impl MessageChange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SnoozeEdit {
-    Set(Millis),
-    Clear,
-}
-
-#[must_use]
-pub const fn snooze_after(
-    kind: ModifyKind,
-    current: Option<Millis>,
-    edit: Option<SnoozeEdit>,
-) -> Option<Millis> {
-    match edit {
-        Some(SnoozeEdit::Set(at)) => Some(at),
-        Some(SnoozeEdit::Clear) => None,
-        None => match kind {
-            ModifyKind::Done | ModifyKind::ReturnToInbox | ModifyKind::Trash | ModifyKind::Spam => {
-                None
-            }
-            ModifyKind::Snooze
-            | ModifyKind::Star
-            | ModifyKind::Unstar
-            | ModifyKind::Read
-            | ModifyKind::Unread
-            | ModifyKind::Label
-            | ModifyKind::RemoveLabel => current,
-        },
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ThreadModify<'a> {
-    pub thread_id: ThreadId,
-    pub thread: &'a Thread,
-    pub kind: ModifyKind,
-    pub snooze_before: Option<Millis>,
-    pub snooze_edit: Option<SnoozeEdit>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadChange {
     pub thread: ThreadId,
@@ -154,38 +191,30 @@ impl ThreadChange {
     }
 }
 
-#[must_use]
-pub fn plan_modify(input: ThreadModify<'_>, delta: &LabelDelta) -> ThreadChange {
-    let snooze_next = snooze_after(input.kind, input.snooze_before, input.snooze_edit);
-    let mut messages = Vec::new();
-
-    if delta.adds_unread_only() {
-        if let Some(target) = input.thread.latest_live() {
-            push_change(&mut messages, target, delta);
-        }
-    } else {
-        for msg in input.thread.messages().iter().filter(|m| !m.is_draft) {
-            push_change(&mut messages, msg, delta);
-        }
+fn return_to_inbox_removals(thread: &Thread) -> Vec<LabelId> {
+    let digest = thread.digest();
+    let mut remove = Vec::new();
+    if digest.as_ref().is_some_and(super::ThreadDigest::in_trash) {
+        remove.push(SystemLabel::Trash.label_id());
     }
-
-    ThreadChange {
-        thread: input.thread_id,
-        messages,
-        snooze_before: input.snooze_before,
-        snooze_after: snooze_next,
+    if digest.as_ref().is_some_and(super::ThreadDigest::in_spam) {
+        remove.push(SystemLabel::Spam.label_id());
     }
+    remove
 }
 
-fn push_change(out: &mut Vec<MessageChange>, msg: &super::MessageFacts, delta: &LabelDelta) {
-    let added: Vec<LabelId> = delta
-        .add()
+fn push_change(
+    out: &mut Vec<MessageChange>,
+    msg: &super::MessageFacts,
+    add: &[LabelId],
+    remove: &[LabelId],
+) {
+    let added: Vec<LabelId> = add
         .iter()
         .filter(|l| !msg.labels.contains(l.as_str()))
         .cloned()
         .collect();
-    let removed: Vec<LabelId> = delta
-        .remove()
+    let removed: Vec<LabelId> = remove
         .iter()
         .filter(|l| msg.labels.contains(l.as_str()))
         .cloned()

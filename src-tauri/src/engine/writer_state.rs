@@ -393,6 +393,7 @@ const LIST_TABLES: &[Table] = &[
     Table::Accounts,
     Table::Drafts,
     Table::Outbox,
+    Table::Undo,
 ];
 
 fn changes_to_db_changed(changes: &Changes, unread_changed: bool) -> DbChanged {

@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::model::{
-    AccountId, Addr, AttachmentId, DraftId, DraftKind, LabelId, MessageId, Millis, ModifyKind,
-    NoticeId, NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId,
-    UndoEntryId, View,
+    AccountId, Addr, AttachmentId, DraftId, DraftKind, LabelId, MessageId, Millis, NoticeId,
+    NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId, UndoEntryId,
+    View,
 };
 
 const AVATAR_HUES: [&str; 6] = [
@@ -81,6 +81,7 @@ impl ListQuery {
     reason = "list snapshot carries independent UI status flags"
 )]
 pub struct ListSnapshot {
+    pub rev: Rev,
     pub ids: Vec<ListEntry>,
     pub rows: Vec<ListRow>,
     pub searching: bool,
@@ -134,6 +135,7 @@ pub struct SendAs {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AccountSummary {
+    pub rev: Rev,
     pub account: AccountInfo,
     pub labels: Vec<LabelInfo>,
     pub splits: Vec<SplitInfo>,
@@ -379,26 +381,28 @@ pub enum Setting {
     Muted { account: AccountId, on: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct ModifyAction {
-    pub account: AccountId,
-    pub kind: ModifyKind,
-    #[ts(type = "number[]")]
-    pub threads: Vec<ThreadId>,
-    pub add: Vec<LabelId>,
-    pub remove: Vec<LabelId>,
-    pub snooze: Option<SnoozeChange>,
-    pub undoable: bool,
+pub struct ActionOutcome {
+    pub rev: Rev,
+    pub undo: Option<UndoEntryId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", content = "at", rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub enum SnoozeChange {
-    Set(Millis),
-    Clear,
+pub struct CommittedUndo {
+    pub rev: Rev,
+    pub undo: UndoEntryId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UndoOutcome {
+    pub rev: Rev,
+    pub reopen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

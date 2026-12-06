@@ -1,25 +1,15 @@
 import { toast } from "sonner";
 
-import {
-  queueCreateLabel,
-  queueDiscardDraft,
-  queueModify,
-  queuePinSplit,
-  queueSendDraft,
-  queueUndo,
-  type CommandFailed,
-  type MutateCallbacks,
-} from "../api/client";
-import type { ModifyAction, PinKind } from "../api/types";
-import { undoTarget } from "./optimistic";
+import { mutate, type CommandFailed, type MutateCallbacks } from "../api/client";
+import type { ActionOutcome, CommittedUndo, PinKind, UndoOutcome } from "../api/types";
+import { undoTarget, type ThreadOp } from "./optimistic";
 import { addPendingOp, dropPendingOp, settlePendingOp, useQueries } from "./queries";
 
 function optimisticCallbacks<R>(
   id: number | null,
-  account: number | null,
+  revOf: (res: R) => number,
   opts: {
     undoId?: ((res: R) => number | null) | undefined;
-    refreshConvs?: boolean | undefined;
     onOk?: ((res: R) => void) | undefined;
     onErr?: ((err: CommandFailed) => void) | undefined;
   } = {},
@@ -27,7 +17,7 @@ function optimisticCallbacks<R>(
   return {
     onOk: (res) => {
       if (id !== null) {
-        settlePendingOp(id, account, opts.undoId ? opts.undoId(res) : null, opts.refreshConvs);
+        settlePendingOp(id, revOf(res), opts.undoId ? opts.undoId(res) : null);
       }
       opts.onOk?.(res);
     },
@@ -39,35 +29,75 @@ function optimisticCallbacks<R>(
   };
 }
 
-export const runModify = (action: ModifyAction) => {
-  const id = addPendingOp({ kind: "modify", account: action.account, action });
-  void queueModify(action, optimisticCallbacks(id, action.account, { undoId: (u) => u }));
+function dispatchThreadAction(
+  account: number,
+  threads: number[],
+  op: ThreadOp,
+  cb: MutateCallbacks<ActionOutcome>,
+) {
+  switch (op.action) {
+    case "markDone":
+      return mutate("mark_done", { account, threads }, cb);
+    case "returnToInbox":
+      return mutate("return_to_inbox", { account, threads }, cb);
+    case "trash":
+      return mutate("trash_threads", { account, threads }, cb);
+    case "spam":
+      return mutate("spam_threads", { account, threads }, cb);
+    case "snooze":
+      return mutate("snooze_threads", { account, threads, until: op.until }, cb);
+    case "markRead":
+      return mutate("mark_read", { account, threads }, cb);
+    case "markReadOnOpen": {
+      const thread = threads[0];
+      if (thread === undefined) return Promise.resolve();
+      return mutate("mark_read_on_open", { account, thread }, cb);
+    }
+    case "markUnread":
+      return mutate("mark_unread", { account, threads }, cb);
+    case "star":
+      return mutate("star_threads", { account, threads }, cb);
+    case "unstar":
+      return mutate("unstar_threads", { account, threads }, cb);
+    case "addLabel":
+      return mutate("add_label", { account, threads, label: op.label }, cb);
+    case "removeLabel":
+      return mutate("remove_label", { account, threads, label: op.label }, cb);
+    case "removeFromView":
+      return mutate("remove_from_view", { account, threads, view: op.view }, cb);
+  }
+}
+
+export const runThreadAction = (account: number, threads: number[], op: ThreadOp) => {
+  const id = addPendingOp({ kind: "thread", account, threads, op });
+  void dispatchThreadAction(
+    account,
+    threads,
+    op,
+    optimisticCallbacks<ActionOutcome>(id, (res) => res.rev, { undoId: (res) => res.undo }),
+  );
 };
 
-export const runCreateLabel = (
-  account: number,
-  labelId: string,
-  name: string,
-  apply: ModifyAction | null,
-) => {
-  const id = apply ? addPendingOp({ kind: "modify", account, action: apply }) : null;
-  void queueCreateLabel(
-    account,
-    labelId,
-    name,
-    apply,
-    optimisticCallbacks(id, account, { undoId: (u) => u }),
+export const runCreateLabel = (account: number, id: string, name: string, threads: number[]) => {
+  const pendingId =
+    threads.length > 0
+      ? addPendingOp({ kind: "thread", account, threads, op: { action: "addLabel", label: id } })
+      : null;
+  void mutate(
+    "create_label",
+    { account, id, name, threads },
+    optimisticCallbacks<ActionOutcome>(pendingId, (res) => res.rev, {
+      undoId: (res) => res.undo,
+    }),
   );
 };
 
 export const runPinSplit = (account: number, kind: PinKind, value: string, split: number) => {
   const id = addPendingOp({ kind: "pin", account });
-  void queuePinSplit(
-    account,
-    kind,
-    value,
-    split,
-    optimisticCallbacks(id, account, { undoId: (u) => u }),
+  void mutate(
+    "pin_split",
+    { account, kind, value, split },
+    optimisticCallbacks<CommittedUndo>(id, (res) => res.rev, { undoId: (res) => res.undo }),
   );
 };
 
@@ -78,7 +108,14 @@ export const runUndo = (
 ) => {
   const target = entry ?? undoTarget(useQueries.getState(), account);
   const id = target !== null ? addPendingOp({ kind: "undo", account, entry: target }) : null;
-  void queueUndo(account, entry, optimisticCallbacks(id, account, opts));
+  void mutate(
+    "undo",
+    { account, entry },
+    optimisticCallbacks<UndoOutcome>(id, (res) => res.rev, {
+      onOk: (res) => opts?.onOk?.(res.reopen),
+      onErr: opts?.onErr,
+    }),
+  );
 };
 
 export const runSendDraft = (
@@ -88,13 +125,18 @@ export const runSendDraft = (
   onErr?: (err: CommandFailed) => void,
 ) => {
   const id = addPendingOp({ kind: "sendDraft", account, draft, thread });
-  void queueSendDraft(
-    draft,
-    optimisticCallbacks(id, account, { undoId: (u) => u, refreshConvs: true, onErr }),
+  void mutate(
+    "send_draft",
+    { draft },
+    optimisticCallbacks<CommittedUndo>(id, (res) => res.rev, { undoId: (res) => res.undo, onErr }),
   );
 };
 
-export const runDiscardDraft = (draft: string) => {
-  const id = addPendingOp({ kind: "dropDraft", draft });
-  void queueDiscardDraft(draft, optimisticCallbacks(id, null, { refreshConvs: true }));
+export const runDiscardDraft = (account: number | null, draft: string, thread: number | null) => {
+  const id = addPendingOp({ kind: "dropDraft", account, draft, thread });
+  void mutate(
+    "discard_draft",
+    { draft },
+    optimisticCallbacks<number>(id, (rev) => rev),
+  );
 };

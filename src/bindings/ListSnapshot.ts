@@ -2,4 +2,4 @@
 import type { ListEntry } from "./ListEntry";
 import type { ListRow } from "./ListRow";
 
-export type ListSnapshot = { ids: Array<ListEntry>, rows: Array<ListRow>, searching: boolean, needsGmail: boolean, looksInTrash: boolean, terms: Array<string>, more: boolean, oldestHit: string | null, };
+export type ListSnapshot = { rev: number, ids: Array<ListEntry>, rows: Array<ListRow>, searching: boolean, needsGmail: boolean, looksInTrash: boolean, terms: Array<string>, more: boolean, oldestHit: string | null, };

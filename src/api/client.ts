@@ -10,8 +10,6 @@ import type {
   ErrorKind,
   LaunchInfo,
   ListQuery,
-  ModifyAction,
-  PinKind,
   Setting,
   SplitInfo,
 } from "./types";
@@ -324,25 +322,3 @@ export const queueSaveSplits = (
   cb: MutateCallbacks<null>,
 ) => mutate("save_splits", { account, splits, deleted }, cb);
 export const queueRemoveAccount = (account: number) => mutate("remove_account", { account });
-export const queuePinSplit = (
-  account: number,
-  kind: PinKind,
-  value: string,
-  split: number,
-  cb?: MutateCallbacks<number>,
-) => mutate("pin_split", { account, kind, value, split }, cb);
-export const queueModify = (action: ModifyAction, cb?: MutateCallbacks<number | null>) =>
-  mutate("modify_threads", { action }, cb);
-export const queueCreateLabel = (
-  account: number,
-  id: string,
-  name: string,
-  apply: ModifyAction | null,
-  cb?: MutateCallbacks<number | null>,
-) => mutate("create_label", { account, id, name, apply }, cb);
-export const queueUndo = (account: number, entry: number | null, cb?: MutateCallbacks<boolean>) =>
-  mutate("undo", { account, entry }, cb);
-export const queueSendDraft = (draft: string, cb?: MutateCallbacks<number>) =>
-  mutate("send_draft", { draft }, cb);
-export const queueDiscardDraft = (draft: string, cb?: MutateCallbacks<null>) =>
-  mutate("discard_draft", { draft }, cb);

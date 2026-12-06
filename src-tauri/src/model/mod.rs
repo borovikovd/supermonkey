@@ -18,10 +18,7 @@ pub use ids::{
     GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId, OpId, OutboxId, PageToken, Rev,
     SplitId, ThreadId, UndoEntryId,
 };
-pub use modify::{
-    LabelDelta, MessageChange, ModifyError, SnoozeEdit, ThreadChange, ThreadModify, plan_modify,
-    snooze_after,
-};
+pub use modify::{MessageChange, PlannedAction, ThreadAction, ThreadChange};
 pub use splits::{
     IMPORTANT_POSITION, OTHER_POSITION, Pin, Router, STARTER_SPLITS, Split, StarterSplit,
     check_split_rule, email_domain, is_person_to_person, split_position,
@@ -31,7 +28,6 @@ pub use thread::{
     is_forward_subject,
 };
 pub use types::{
-    Addr, DraftKind, DraftWait, Identity, LabelSet, ModifyKind, NoticeKind, OpKind, OpQueue,
-    OutboxState, PinKind, SendAsAddress, SettingKey, SplitKind, SyncStatus, SystemLabel,
-    UnknownKind, View,
+    Addr, DraftKind, DraftWait, Identity, LabelSet, NoticeKind, OpKind, OpQueue, OutboxState,
+    PinKind, SendAsAddress, SettingKey, SplitKind, SyncStatus, SystemLabel, UnknownKind, View,
 };

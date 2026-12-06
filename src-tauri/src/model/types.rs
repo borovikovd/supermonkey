@@ -345,6 +345,20 @@ pub enum View {
     Label { label: LabelId },
 }
 
+impl View {
+    #[must_use]
+    pub fn removable_label(&self) -> Option<LabelId> {
+        match self {
+            Self::Inbox => Some(SystemLabel::Inbox.label_id()),
+            Self::Starred => Some(SystemLabel::Starred.label_id()),
+            Self::Trash => Some(SystemLabel::Trash.label_id()),
+            Self::Spam => Some(SystemLabel::Spam.label_id()),
+            Self::Label { label } => Some(label.clone()),
+            Self::Done | Self::AllMail | Self::Snoozed | Self::Sent | Self::Drafts => None,
+        }
+    }
+}
+
 db_enum! {
     #[derive(TS)]
     #[ts(export)]
@@ -405,24 +419,6 @@ db_enum! {
         SendFailed => "send_failed",
         SendUndone => "send_undone",
         DraftGone => "draft_gone",
-    }
-}
-
-db_enum! {
-    #[derive(TS)]
-    #[ts(export)]
-    pub enum ModifyKind("modify kind") {
-        Done => "done",
-        ReturnToInbox => "return_to_inbox",
-        Snooze => "snooze",
-        Trash => "trash",
-        Spam => "spam",
-        Star => "star",
-        Unstar => "unstar",
-        Read => "read",
-        Unread => "unread",
-        Label => "label",
-        RemoveLabel => "remove_label",
     }
 }
 

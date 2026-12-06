@@ -87,7 +87,7 @@ test("UIC-08 an action stays applied when the one before it is acked", async ({ 
   await expect(app.highlighted).toContainText("Person 1");
   const p2 = await app.rowKey("Person 2");
   const parked: Route[] = [];
-  await app.page.route(/\/invoke\/modify_threads$/, (route) => {
+  await app.page.route(/\/invoke\/mark_done$/, (route) => {
     parked.push(route);
   });
   await app.press("e");
@@ -104,7 +104,7 @@ test("UIC-08 an action stays applied when the one before it is acked", async ({ 
   await expect(app.row("Person 2"), "still archived while the core lacks it").toHaveCount(0);
 
   await parked[1]?.continue();
-  await app.page.unroute(/\/invoke\/modify_threads$/);
+  await app.page.unroute(/\/invoke\/mark_done$/);
   await app.settle();
   await expect(app.row("Person 2")).toHaveCount(0);
   expect(await probe.added(), "Person 2 never came back").not.toContain(p2);
@@ -156,7 +156,7 @@ test("UIC-03 an action whose submit fails is sent again", async ({ app, gmail })
       .some((m) => m.labels.includes("INBOX"));
   await expect(app.highlighted).toContainText("Person 1");
   let failed = 0;
-  const submit = /\/invoke\/modify_threads$/;
+  const submit = /\/invoke\/mark_done$/;
   await app.page.route(submit, async (route) => {
     if (failed > 0) return route.continue();
     failed++;
@@ -285,13 +285,10 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
       .flatMap((m) => m.labels);
   const bug = app.errorToasts.filter({ hasText: "because of a bug in Supermonkey" });
   await expect(app.highlighted).toContainText("Person 1");
-  const submit = /\/invoke\/modify_threads$/;
-  await app.page.route(submit, (route) =>
+  const starSubmit = /\/invoke\/star_threads$/;
+  await app.page.route(starSubmit, (route) =>
     route.continue({
-      postData: (route.request().postData() ?? "").replace(
-        '"kind":"star","threads":[',
-        '"kind":"star","threads":[null,',
-      ),
+      postData: (route.request().postData() ?? "").replace('"threads":[', '"threads":[null,'),
     }),
   );
   await app.press("s");
@@ -302,13 +299,11 @@ test("UIC-07 an action the core can't read is refused, and the actions after it 
   expect(await labels("p1")).not.toContain("STARRED");
   await expect(bug).toHaveCount(1);
 
-  await app.page.unroute(submit);
-  await app.page.route(submit, (route) =>
+  await app.page.unroute(starSubmit);
+  const readSubmit = /\/invoke\/mark_(?:un)?read$/;
+  await app.page.route(readSubmit, (route) =>
     route.continue({
-      postData: (route.request().postData() ?? "").replace(
-        /"account":\d+(,"kind":"(?:un)?read")/,
-        '"account":null$1',
-      ),
+      postData: (route.request().postData() ?? "").replace(/"account":\d+/, '"account":null'),
     }),
   );
   await expect(app.highlighted).toContainText("Person 2");

@@ -6,4 +6,4 @@ import type { OutboxRow } from "./OutboxRow";
 import type { SplitInfo } from "./SplitInfo";
 import type { UndoEntryInfo } from "./UndoEntryInfo";
 
-export type AccountSummary = { account: AccountInfo, labels: Array<LabelInfo>, splits: Array<SplitInfo>, outbox: Array<OutboxRow>, undo: Array<UndoEntryInfo>, notices: Array<Notice>, queuedOps: number, };
+export type AccountSummary = { rev: number, account: AccountInfo, labels: Array<LabelInfo>, splits: Array<SplitInfo>, outbox: Array<OutboxRow>, undo: Array<UndoEntryInfo>, notices: Array<Notice>, queuedOps: number, };

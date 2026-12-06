@@ -9,13 +9,17 @@ import {
   signInAgain,
   unsubscribeFrom,
 } from "../api/client";
-import type { ListRow, ModifyAction, ModifyKind, PinKind } from "../api/types";
+import type { ListRow } from "../api/types";
 import { moveOn, openPalette } from "./navigation";
 import { useChrome } from "../state/chrome";
-import { runCreateLabel, runModify, runPinSplit, runUndo } from "../state/mutations";
-import { putRows, undoTarget, useQueries, viewLabel } from "../state/queries";
+import { runCreateLabel, runPinSplit, runThreadAction, runUndo } from "../state/mutations";
+import type { ThreadOp } from "../state/optimistic";
+import { putRows, undoTarget, useQueries } from "../state/queries";
 import { currentRows, currentView, visibleIds } from "../state/selectors";
+import { canRemoveFromView } from "../state/views";
 import { reportSignIn } from "../state/auth";
+
+export { runPinSplit as pinSplit };
 
 export function targetsOf(
   open: number | null,
@@ -57,31 +61,13 @@ export function targets(bound?: number[]): number[] {
   );
 }
 
-export function modify(
-  kind: ModifyKind,
-  add: string[],
-  remove: string[],
-  opts: {
-    snooze?: ModifyAction["snooze"];
-    account?: number;
-    threads?: number[];
-    bound?: number[];
-  } = {},
-) {
+function act(op: ThreadOp, opts: { account?: number; threads?: number[]; bound?: number[] } = {}) {
   const c = useChrome.getState();
   const account = opts.account ?? c.account;
   if (account === null) return;
   const threads = opts.threads ?? targets(opts.bound);
   if (threads.length === 0) return;
-  runModify({
-    account,
-    kind,
-    threads,
-    add,
-    remove,
-    snooze: opts.snooze ?? null,
-    undoable: true,
-  });
+  runThreadAction(account, threads, op);
   if (account !== c.account) return;
   c.setSelection([]);
   moveOn(threads);
@@ -114,47 +100,42 @@ function withRows(
 
 export const markDone = (bound?: number[]) => {
   if (currentView()?.kind === "done") return;
-  modify("done", [], ["INBOX", "UNREAD"], bound ? { bound } : {});
+  act({ action: "markDone" }, bound ? { bound } : {});
 };
 
 export const returnToInbox = (bound?: number[]) =>
-  withRows(({ account, threads }, all) => {
-    const rows = threads.map((t) => all[String(t)]);
-    const remove = ["TRASH", "SPAM"].filter((l) => rows.some((r) => r?.labels.includes(l)));
-    const snoozed = rows.some((r) => r?.snoozeUntil != null);
-    modify("returnToInbox", ["INBOX"], remove, {
-      account,
-      threads,
-      snooze: snoozed ? { kind: "clear" } : null,
-    });
-  }, bound);
+  act({ action: "returnToInbox" }, bound ? { bound } : {});
 
 export const trash = (bound?: number[]) => {
   if (currentView()?.kind === "trash") return;
-  modify("trash", ["TRASH"], ["INBOX", "SPAM"], bound ? { bound } : {});
+  act({ action: "trash" }, bound ? { bound } : {});
 };
 
 export const spam = (bound?: number[]) => {
   if (currentView()?.kind === "spam") return;
-  modify("spam", ["SPAM"], ["INBOX", "TRASH"], bound ? { bound } : {});
+  act({ action: "spam" }, bound ? { bound } : {});
 };
 
 export const snooze = (at: number, bound?: number[]) =>
-  modify("snooze", [], ["INBOX"], { snooze: { kind: "set", at }, ...(bound ? { bound } : {}) });
+  act({ action: "snooze", until: at }, bound ? { bound } : {});
 
 const allHave = (threads: number[], rows: Record<string, ListRow>, field: "starred" | "unread") =>
   threads.every((id) => rows[String(id)]?.[field]);
 
 export const toggleStar = (bound?: number[]) =>
   withRows((acting, rows) => {
-    if (allHave(acting.threads, rows, "starred")) modify("unstar", [], ["STARRED"], acting);
-    else modify("star", ["STARRED"], [], acting);
+    act(
+      allHave(acting.threads, rows, "starred") ? { action: "unstar" } : { action: "star" },
+      acting,
+    );
   }, bound);
 
 export const toggleRead = (bound?: number[]) =>
   withRows((acting, rows) => {
-    if (allHave(acting.threads, rows, "unread")) modify("read", [], ["UNREAD"], acting);
-    else modify("unread", ["UNREAD"], [], acting);
+    act(
+      allHave(acting.threads, rows, "unread") ? { action: "markRead" } : { action: "markUnread" },
+      acting,
+    );
   }, bound);
 
 export const allLabeled = (rows: readonly (ListRow | undefined)[], label: string) =>
@@ -166,41 +147,21 @@ export function applyLabel(labelId: string, bound?: number[]) {
       acting.threads.map((id) => rows[String(id)]),
       labelId,
     );
-    if (all) modify("removeLabel", [], [labelId], acting);
-    else modify("label", [labelId], [], acting);
+    act(
+      all ? { action: "removeLabel", label: labelId } : { action: "addLabel", label: labelId },
+      acting,
+    );
   }, bound);
 }
 
 export function createAndApplyLabel(account: number, name: string, bound: number[]) {
-  const id = `local-${crypto.randomUUID()}`;
-  const threads = stillShown(bound);
-  runCreateLabel(
-    account,
-    id,
-    name,
-    threads.length === 0
-      ? null
-      : {
-          account,
-          kind: "label",
-          threads,
-          add: [id],
-          remove: [],
-          snooze: null,
-          undoable: true,
-        },
-  );
-}
-
-export function pinSplit(account: number, kind: PinKind, value: string, split: number) {
-  runPinSplit(account, kind, value, split);
+  runCreateLabel(account, `local-${crypto.randomUUID()}`, name, stillShown(bound));
 }
 
 export function removeViewLabel(bound?: number[]) {
   const view = currentView();
-  const label = view && view.kind !== "sent" ? viewLabel(view) : null;
-  if (!label) return;
-  modify("removeLabel", [], [label], bound ? { bound } : {});
+  if (!view || !canRemoveFromView(view)) return;
+  act({ action: "removeFromView", view }, bound ? { bound } : {});
 }
 
 export function undo() {
@@ -240,8 +201,7 @@ export async function unsubscribe(then: UnsubscribeThen, bound?: number[]) {
       return [];
     });
     const threads = same.includes(thread) ? same : [thread, ...same];
-    if (then === "done") modify("done", [], ["INBOX", "UNREAD"], { account, threads });
-    else modify("trash", ["TRASH"], ["INBOX", "SPAM"], { account, threads });
+    act(then === "done" ? { action: "markDone" } : { action: "trash" }, { account, threads });
   }
   try {
     const r = await unsubscribeFrom(account, thread);
@@ -262,7 +222,7 @@ export async function unsubscribe(then: UnsubscribeThen, bound?: number[]) {
 export async function block(thread: number, domain: boolean, asSpam = false) {
   const account = useChrome.getState().account;
   if (account === null) return;
-  if (asSpam) modify("spam", ["SPAM"], ["INBOX", "TRASH"], { account, threads: [thread] });
+  if (asSpam) act({ action: "spam" }, { account, threads: [thread] });
   try {
     const r = await blockSender(account, thread, domain);
     if (r.kind === "needsPermission") {
@@ -271,7 +231,7 @@ export async function block(thread: number, domain: boolean, asSpam = false) {
       });
       return;
     }
-    if (!asSpam) modify("trash", ["TRASH"], ["INBOX", "SPAM"], { account, threads: [thread] });
+    if (!asSpam) act({ action: "trash" }, { account, threads: [thread] });
     toast(`Blocked ${r.from}`);
   } catch (err: unknown) {
     toast.error(`Couldn't block: ${errorText(err)}`);

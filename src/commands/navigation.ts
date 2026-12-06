@@ -1,7 +1,7 @@
 import { closeComposerOnScreen } from "./compose-session";
 import type { View } from "../api/types";
 import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "../state/chrome";
-import { runModify } from "../state/mutations";
+import { runThreadAction } from "../state/mutations";
 import { convKey, useQueries } from "../state/queries";
 import {
   currentListLoaded,
@@ -82,15 +82,7 @@ export function markReadOnOpen(thread: number, unread?: boolean, boundAccount?: 
   const account = boundAccount ?? chrome().account;
   const isUnread = unread ?? rowOf(String(thread))?.unread ?? true;
   if (account === null || !isUnread) return;
-  runModify({
-    account,
-    kind: "read",
-    threads: [thread],
-    add: [],
-    remove: ["UNREAD"],
-    snooze: null,
-    undoable: false,
-  });
+  runThreadAction(account, [thread], { action: "markReadOnOpen" });
 }
 
 function markReadWhenLoaded(account: number, thread: number, trashMode: boolean) {

@@ -1,8 +1,8 @@
 use tauri::State;
 
 use crate::host::session::Session;
-use crate::model::ipc::{CommandError, DraftAttachment, DraftSave, DraftState};
-use crate::model::{DraftId, OutboxId, UndoEntryId};
+use crate::model::ipc::{CommandError, CommittedUndo, DraftAttachment, DraftSave, DraftState};
+use crate::model::{DraftId, OutboxId, Rev};
 
 #[tauri::command]
 pub(super) async fn open_draft(
@@ -41,7 +41,7 @@ pub(super) async fn close_composer(
 pub(super) async fn send_draft(
     session: State<'_, Session>,
     draft: DraftId,
-) -> Result<UndoEntryId, CommandError> {
+) -> Result<CommittedUndo, CommandError> {
     Ok(session.core().send_draft(draft).await?)
 }
 
@@ -49,7 +49,7 @@ pub(super) async fn send_draft(
 pub(super) async fn discard_draft(
     session: State<'_, Session>,
     draft: DraftId,
-) -> Result<(), CommandError> {
+) -> Result<Rev, CommandError> {
     Ok(session.core().discard_draft(draft).await?)
 }
 

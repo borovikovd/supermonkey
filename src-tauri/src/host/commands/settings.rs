@@ -1,8 +1,8 @@
 use tauri::State;
 
 use crate::host::session::Session;
-use crate::model::ipc::{CommandError, Setting, SplitInfo};
-use crate::model::{AccountId, NoticeId, PinKind, SplitId, UndoEntryId};
+use crate::model::ipc::{CommandError, CommittedUndo, Setting, SplitInfo};
+use crate::model::{AccountId, NoticeId, PinKind, SplitId};
 
 #[tauri::command]
 pub(super) async fn ack_notice(
@@ -27,7 +27,7 @@ pub(super) async fn pin_split(
     kind: PinKind,
     value: String,
     split: SplitId,
-) -> Result<UndoEntryId, CommandError> {
+) -> Result<CommittedUndo, CommandError> {
     Ok(session
         .core()
         .pin_split(account, kind, value, split)

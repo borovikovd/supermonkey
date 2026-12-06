@@ -8,20 +8,21 @@ use parking_lot::Mutex;
 use crate::db::{Db, DraftAttachmentItem, Priority as StorePriority, WriteTx};
 use crate::model::contacts::{contact_matches, is_excluded, rank};
 use crate::model::ipc::{
-    AccountSummary, AppState, BlockResult, BlockedSenders, ContactSuggestion, ConversationData,
-    DraftAttachment, DraftSave, DraftState, LaunchInfo, ListQuery, ListRow, ListSnapshot,
-    MessageBody, ModifyAction, Setting, SnoozeChoice, SplitInfo, Unsubscribed,
+    AccountSummary, ActionOutcome, AppState, BlockResult, BlockedSenders, CommittedUndo,
+    ContactSuggestion, ConversationData, DraftAttachment, DraftSave, DraftState, LaunchInfo,
+    ListQuery, ListRow, ListSnapshot, MessageBody, Setting, SnoozeChoice, SplitInfo, UndoOutcome,
+    Unsubscribed,
 };
 use crate::model::snooze::snooze_picker;
 use crate::model::{
-    AccountId, AttachmentId, DraftId, LabelId, MessageId, NoticeId, OutboxId, PinKind, SplitId,
-    ThreadId, UndoEntryId,
+    AccountId, AttachmentId, DraftId, LabelId, MessageId, NoticeId, OutboxId, PinKind, Rev,
+    SplitId, ThreadAction, ThreadId, UndoEntryId,
 };
 
 use super::actions::{
     apply_add_attachment, apply_close_composer, apply_close_toast, apply_create_label,
-    apply_discard_draft, apply_modify, apply_pin, apply_remove_account, apply_save_draft,
-    apply_save_splits, apply_send_draft, apply_setting, apply_undo, sweep_untouched_drafts,
+    apply_discard_draft, apply_pin, apply_remove_account, apply_save_draft, apply_save_splits,
+    apply_send_draft, apply_setting, apply_thread_action, apply_undo, sweep_untouched_drafts,
 };
 use super::attachments::open_attachment;
 use super::drafts::has_carried_sources_needing_download;
@@ -83,6 +84,14 @@ impl Core {
         self.writer.call(StorePriority::Ui, job).await
     }
 
+    async fn write_ui_rev<T, F>(&self, job: F) -> Result<(Rev, T), CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut WriteTx<'_>, &mut WriterState) -> Result<T, CoreError> + Send + 'static,
+    {
+        self.writer.call_with_rev(StorePriority::Ui, job).await
+    }
+
     pub async fn connect(&self) -> Result<LaunchInfo, CoreError> {
         self.presence.lock().reset();
         self.listings.reset();
@@ -138,11 +147,10 @@ impl Core {
         trash_mode: bool,
         open: bool,
     ) -> Result<ConversationData, CoreError> {
-        let rev = self.notifier.latest_rev();
         let (account, data) = self
             .read_ui(move |db| {
                 let acct = db.thread_row(thread)?.map(|r| r.account);
-                let data = project_conversation(db, thread, trash_mode, rev)?;
+                let data = project_conversation(db, thread, trash_mode)?;
                 Ok((acct, data))
             })
             .await?;
@@ -197,12 +205,16 @@ impl Core {
             .await
     }
 
-    pub async fn modify_threads(
+    pub async fn apply_thread_action(
         &self,
-        action: ModifyAction,
-    ) -> Result<Option<UndoEntryId>, CoreError> {
-        self.write_ui(move |tx, s| apply_modify(tx, s, action))
-            .await
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        action: ThreadAction,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (rev, undo) = self
+            .write_ui_rev(move |tx, s| apply_thread_action(tx, s, account, threads, &action))
+            .await?;
+        Ok(ActionOutcome { rev, undo })
     }
 
     pub async fn create_label(
@@ -210,19 +222,30 @@ impl Core {
         account: AccountId,
         id: LabelId,
         name: String,
-        apply: Option<ModifyAction>,
-    ) -> Result<Option<UndoEntryId>, CoreError> {
-        self.write_ui(move |tx, s| apply_create_label(tx, s, account, &id, &name, apply))
-            .await
+        threads: Vec<ThreadId>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let (rev, undo) = self
+            .write_ui_rev(move |tx, s| {
+                apply_create_label(tx, s, account, &id, &name)?;
+                if threads.is_empty() {
+                    Ok(None)
+                } else {
+                    apply_thread_action(tx, s, account, threads, &ThreadAction::AddLabel(id))
+                }
+            })
+            .await?;
+        Ok(ActionOutcome { rev, undo })
     }
 
     pub async fn undo(
         &self,
         account: AccountId,
         entry: Option<UndoEntryId>,
-    ) -> Result<bool, CoreError> {
-        self.write_ui(move |tx, s| apply_undo(tx, s, account, entry))
-            .await
+    ) -> Result<UndoOutcome, CoreError> {
+        let (rev, reopen) = self
+            .write_ui_rev(move |tx, s| apply_undo(tx, s, account, entry))
+            .await?;
+        Ok(UndoOutcome { rev, reopen })
     }
 
     pub async fn save_draft(&self, draft: DraftId, save: DraftSave) -> Result<(), CoreError> {
@@ -235,14 +258,18 @@ impl Core {
             .await
     }
 
-    pub async fn send_draft(&self, draft: DraftId) -> Result<UndoEntryId, CoreError> {
-        self.write_ui(move |tx, s| apply_send_draft(tx, s, draft))
-            .await
+    pub async fn send_draft(&self, draft: DraftId) -> Result<CommittedUndo, CoreError> {
+        let (rev, undo) = self
+            .write_ui_rev(move |tx, s| apply_send_draft(tx, s, draft))
+            .await?;
+        Ok(CommittedUndo { rev, undo })
     }
 
-    pub async fn discard_draft(&self, draft: DraftId) -> Result<(), CoreError> {
-        self.write_ui(move |tx, s| apply_discard_draft(tx, s, draft))
-            .await
+    pub async fn discard_draft(&self, draft: DraftId) -> Result<Rev, CoreError> {
+        let (rev, ()) = self
+            .write_ui_rev(move |tx, s| apply_discard_draft(tx, s, draft))
+            .await?;
+        Ok(rev)
     }
 
     pub async fn close_toast(&self, outbox: OutboxId) -> Result<(), CoreError> {
@@ -266,9 +293,11 @@ impl Core {
         kind: PinKind,
         value: String,
         split: SplitId,
-    ) -> Result<UndoEntryId, CoreError> {
-        self.write_ui(move |tx, _| apply_pin(tx, account, kind, &value, split))
-            .await
+    ) -> Result<CommittedUndo, CoreError> {
+        let (rev, undo) = self
+            .write_ui_rev(move |tx, _| apply_pin(tx, account, kind, &value, split))
+            .await?;
+        Ok(CommittedUndo { rev, undo })
     }
 
     pub async fn save_splits(

@@ -6,13 +6,14 @@ use ts_rs::TS;
 
 use crate::model::{
     AccountId, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId, PinKind, Rev,
-    SplitId, ThreadId, UndoEntryId,
+    SplitId, ThreadId, UndoEntryId, View,
 };
 
 use super::wire::{
-    AccountSummary, AppState, BlockResult, BlockedSenders, ContactSuggestion, ConversationData,
-    DbChanged, DraftAttachment, DraftSave, DraftState, LaunchInfo, ListQuery, ListRow,
-    ListSnapshot, MessageBody, ModifyAction, Setting, SnoozeChoice, SplitInfo, Unsubscribed,
+    AccountSummary, ActionOutcome, AppState, BlockResult, BlockedSenders, CommittedUndo,
+    ContactSuggestion, ConversationData, DbChanged, DraftAttachment, DraftSave, DraftState,
+    LaunchInfo, ListQuery, ListRow, ListSnapshot, MessageBody, Setting, SnoozeChoice, SplitInfo,
+    UndoOutcome, Unsubscribed,
 };
 
 macro_rules! impl_ts_primitive {
@@ -122,24 +123,79 @@ commands! {
         query: String,
     } -> Vec<ContactSuggestion>;
     SnoozeOptions { text: String } -> Vec<SnoozeChoice>;
-    ModifyThreads { action: ModifyAction } -> Option<UndoEntryId>;
+    MarkDone {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    ReturnToInbox {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    TrashThreads {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    SpamThreads {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    SnoozeThreads {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        until: Millis,
+    } -> ActionOutcome;
+    MarkRead {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    MarkReadOnOpen {
+        account: AccountId,
+        thread: ThreadId,
+    } -> ActionOutcome;
+    MarkUnread {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    StarThreads {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    UnstarThreads {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
+    AddLabel {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        label: LabelId,
+    } -> ActionOutcome;
+    RemoveLabel {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        label: LabelId,
+    } -> ActionOutcome;
+    RemoveFromView {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        view: View,
+    } -> ActionOutcome;
     CreateLabel {
         account: AccountId,
         id: LabelId,
         name: String,
-        apply: Option<ModifyAction>,
-    } -> Option<UndoEntryId>;
+        threads: Vec<ThreadId>,
+    } -> ActionOutcome;
     Undo {
         account: AccountId,
         entry: Option<UndoEntryId>,
-    } -> bool;
+    } -> UndoOutcome;
     SaveDraft {
         draft: DraftId,
         save: DraftSave,
     } -> ();
     CloseComposer { draft: DraftId } -> ();
-    SendDraft { draft: DraftId } -> UndoEntryId;
-    DiscardDraft { draft: DraftId } -> ();
+    SendDraft { draft: DraftId } -> CommittedUndo;
+    DiscardDraft { draft: DraftId } -> Rev;
     CloseToast { outbox: OutboxId } -> ();
     AckNotice { notice: NoticeId } -> ();
     SetSetting { setting: Setting } -> ();
@@ -148,7 +204,7 @@ commands! {
         kind: PinKind,
         value: String,
         split: SplitId,
-    } -> UndoEntryId;
+    } -> CommittedUndo;
     SaveSplits {
         account: AccountId,
         splits: Vec<SplitInfo>,

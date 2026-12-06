@@ -110,15 +110,15 @@ pub(crate) fn project_account_summary(
             thread: n.thread,
         })
         .collect();
-    let queued_ops = db.ops_count(account)?;
     Ok(Some(AccountSummary {
+        rev: db.rev()?,
         account: info,
         labels,
         splits,
         outbox,
         undo,
         notices,
-        queued_ops,
+        queued_ops: db.ops_count(account)?,
     }))
 }
 
@@ -141,6 +141,7 @@ pub(crate) fn project_list(
 }
 
 fn project_drafts_list(db: Db<'_>, account: AccountId) -> Result<ListSnapshot, StoreError> {
+    let rev = db.rev()?;
     let drafts = db.drafts_list(account)?;
     let ids = drafts
         .iter()
@@ -155,6 +156,7 @@ fn project_drafts_list(db: Db<'_>, account: AccountId) -> Result<ListSnapshot, S
         .map(draft_to_row)
         .collect();
     Ok(ListSnapshot {
+        rev,
         ids,
         rows,
         searching: false,
@@ -172,6 +174,7 @@ fn project_view_list(
     view: &View,
     listing: &ListingState,
 ) -> Result<ListSnapshot, StoreError> {
+    let rev = db.rev()?;
     let ordered = db.view_threads(account, view)?;
     let remote_set: HashSet<ThreadId> = listing.remote_hits.iter().copied().collect();
     let oldest_hit = oldest_hit_key(&ordered, &remote_set);
@@ -185,6 +188,7 @@ fn project_view_list(
         .collect();
     let rows = initial_thread_rows(db, &ordered)?;
     Ok(ListSnapshot {
+        rev,
         ids,
         rows,
         searching: listing.searching,
@@ -203,6 +207,7 @@ fn project_search_list(
     listing: &ListingState,
     clock: &Clock,
 ) -> Result<ListSnapshot, StoreError> {
+    let rev = db.rev()?;
     let parsed = Query::parse_search(query, &clock.local_now());
     let ordered = db.search_threads(account, &parsed, &listing.remote_hits)?;
     let remote_set: HashSet<ThreadId> = listing.remote_hits.iter().copied().collect();
@@ -219,6 +224,7 @@ fn project_search_list(
     let needs_gmail = parsed.needs_gmail();
     let looks_in_trash = parsed.looks_in_trash();
     Ok(ListSnapshot {
+        rev,
         ids,
         rows,
         searching: listing.searching,
@@ -268,8 +274,8 @@ pub(crate) fn project_conversation(
     db: Db<'_>,
     thread: ThreadId,
     trash_mode: bool,
-    rev: Rev,
 ) -> Result<ConversationData, StoreError> {
+    let rev = db.rev()?;
     let Some(view) = db.conversation(thread, trash_mode)? else {
         return Ok(ConversationData {
             thread,

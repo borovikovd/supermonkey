@@ -1,15 +1,171 @@
 use tauri::State;
 
 use crate::host::session::Session;
-use crate::model::ipc::{BlockResult, BlockedSenders, CommandError, ModifyAction, Unsubscribed};
-use crate::model::{AccountId, AttachmentId, LabelId, ThreadId, UndoEntryId};
+use crate::model::ipc::{
+    ActionOutcome, BlockResult, BlockedSenders, CommandError, UndoOutcome, Unsubscribed,
+};
+use crate::model::{
+    AccountId, AttachmentId, LabelId, Millis, ThreadAction, ThreadId, UndoEntryId, View,
+};
 
 #[tauri::command]
-pub(super) async fn modify_threads(
+pub(super) async fn mark_done(
     session: State<'_, Session>,
-    action: ModifyAction,
-) -> Result<Option<UndoEntryId>, CommandError> {
-    Ok(session.core().modify_threads(action).await?)
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::MarkDone)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn return_to_inbox(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::ReturnToInbox)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn trash_threads(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::Trash)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn spam_threads(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::Spam)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn snooze_threads(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+    until: Millis,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::Snooze(until))
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn mark_read(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::MarkRead)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn mark_read_on_open(
+    session: State<'_, Session>,
+    account: AccountId,
+    thread: ThreadId,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, vec![thread], ThreadAction::MarkReadOnOpen)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn mark_unread(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::MarkUnread)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn star_threads(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::Star)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn unstar_threads(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::Unstar)
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn add_label(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+    label: LabelId,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::AddLabel(label))
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn remove_label(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+    label: LabelId,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::RemoveLabel(label))
+        .await?)
+}
+
+#[tauri::command]
+pub(super) async fn remove_from_view(
+    session: State<'_, Session>,
+    account: AccountId,
+    threads: Vec<ThreadId>,
+    view: View,
+) -> Result<ActionOutcome, CommandError> {
+    Ok(session
+        .core()
+        .apply_thread_action(account, threads, ThreadAction::RemoveFromView(view))
+        .await?)
 }
 
 #[tauri::command]
@@ -18,11 +174,11 @@ pub(super) async fn create_label(
     account: AccountId,
     id: LabelId,
     name: String,
-    apply: Option<ModifyAction>,
-) -> Result<Option<UndoEntryId>, CommandError> {
+    threads: Vec<ThreadId>,
+) -> Result<ActionOutcome, CommandError> {
     Ok(session
         .core()
-        .create_label(account, id, name, apply)
+        .create_label(account, id, name, threads)
         .await?)
 }
 
@@ -31,7 +187,7 @@ pub(super) async fn undo(
     session: State<'_, Session>,
     account: AccountId,
     entry: Option<UndoEntryId>,
-) -> Result<bool, CommandError> {
+) -> Result<UndoOutcome, CommandError> {
     Ok(session.core().undo(account, entry).await?)
 }
 

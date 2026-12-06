@@ -9,10 +9,8 @@ use supermonkey_lib::engine::{
 };
 use supermonkey_lib::gmail::{OAuthConfig, QuotaConfig};
 use supermonkey_lib::host::session::{Host, Session};
-use supermonkey_lib::model::ipc::{
-    AppEvent, DbChanged, ErrorKind, ModifyAction, SnoozeChange, SplitInfo,
-};
-use supermonkey_lib::model::{AccountId, Addr, Millis, ModifyKind, SplitId, SystemLabel};
+use supermonkey_lib::model::ipc::{AppEvent, DbChanged, ErrorKind, SplitInfo};
+use supermonkey_lib::model::{AccountId, Addr, Millis, SplitId, SystemLabel, ThreadAction};
 
 #[derive(Default)]
 struct TestPlatform {
@@ -146,19 +144,14 @@ async fn invalid_split_error_and_snooze_wake_work() {
     assert_eq!(err.split, Some(SplitId(99)));
     assert_eq!(err.message, "-venue isn't supported in split rules");
 
-    let undo_id = core
-        .modify_threads(ModifyAction {
-            account: acct_id,
-            kind: ModifyKind::Snooze,
-            threads: vec![tid],
-            add: vec![],
-            remove: vec![SystemLabel::Inbox.label_id()],
-            snooze: Some(SnoozeChange::Set(Millis(1_060_000))),
-            undoable: true,
-        })
+    let outcome = core
+        .apply_thread_action(acct_id, vec![tid], ThreadAction::Snooze(Millis(1_060_000)))
         .await
         .unwrap();
-    assert!(undo_id.is_some(), "undoable snooze records an undo entry");
+    assert!(
+        outcome.undo.is_some(),
+        "undoable snooze records an undo entry"
+    );
     assert!(
         changes
             .lock()
@@ -404,8 +397,11 @@ impl ChaosEnv {
         match rng.pick(7) {
             0 | 1 if !threads.is_empty() => {
                 let tid = threads[rng.pick(threads.len())].id;
-                let action = random_modify_action(rng, self.account, tid, self.core.clock().now());
-                let _ = self.core.modify_threads(action).await?;
+                let action = random_thread_action(rng, self.core.clock().now());
+                let _ = self
+                    .core
+                    .apply_thread_action(self.account, vec![tid], action)
+                    .await?;
             }
             2 => {
                 let top_undo = self
@@ -672,39 +668,16 @@ impl ChaosEnv {
     }
 }
 
-fn random_modify_action(
-    rng: &mut ChaosRng,
-    account: AccountId,
-    tid: supermonkey_lib::model::ThreadId,
-    now: Millis,
-) -> ModifyAction {
-    let inbox = SystemLabel::Inbox.label_id();
-    let star = SystemLabel::Starred.label_id();
-    let unread = SystemLabel::Unread.label_id();
-    let trash = SystemLabel::Trash.label_id();
-    let (kind, add, remove, snooze) = match rng.pick(8) {
-        0 => (ModifyKind::Done, vec![], vec![inbox], None),
-        1 => (ModifyKind::ReturnToInbox, vec![inbox], vec![trash], None),
-        2 => (ModifyKind::Star, vec![star], vec![], None),
-        3 => (ModifyKind::Unstar, vec![], vec![star], None),
-        4 => (ModifyKind::Read, vec![], vec![unread], None),
-        5 => (ModifyKind::Unread, vec![unread], vec![], None),
-        6 => (ModifyKind::Trash, vec![trash], vec![inbox], None),
-        _ => (
-            ModifyKind::Snooze,
-            vec![],
-            vec![inbox],
-            Some(SnoozeChange::Set(Millis(now.0 + 3_600_000))),
-        ),
-    };
-    ModifyAction {
-        account,
-        kind,
-        threads: vec![tid],
-        add,
-        remove,
-        snooze,
-        undoable: true,
+fn random_thread_action(rng: &mut ChaosRng, now: Millis) -> ThreadAction {
+    match rng.pick(8) {
+        0 => ThreadAction::MarkDone,
+        1 => ThreadAction::ReturnToInbox,
+        2 => ThreadAction::Star,
+        3 => ThreadAction::Unstar,
+        4 => ThreadAction::MarkRead,
+        5 => ThreadAction::MarkUnread,
+        6 => ThreadAction::Trash,
+        _ => ThreadAction::Snooze(Millis(now.0 + 3_600_000)),
     }
 }
 

@@ -565,9 +565,12 @@ function send(draft: string, refused: Refused) {
 export function discardOnScreen() {
   const draft = draftOnScreen();
   if (!draft) return;
+  const cur = loadedDraft(draft);
+  const account = cur?.account ?? useChrome.getState().account;
+  const thread = cur?.thread ?? composerOnScreen()?.thread ?? null;
   gone.add(draft);
   cancelWaiting(draft);
-  runDiscardDraft(draft);
+  runDiscardDraft(account, draft, thread);
   leave(draft);
   dropDraft(draft);
   toast("Draft discarded");

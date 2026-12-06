@@ -14,13 +14,13 @@ use supermonkey_lib::gmail::{OAuthConfig, QuotaConfig};
 use supermonkey_lib::host::commands;
 use supermonkey_lib::host::session::{Host, Session};
 use supermonkey_lib::model::ipc::{
-    AppEvent, Command, CommandError, CommandReply, DraftFields, DraftSave, ListQuery, ModifyAction,
-    Setting, SnoozeChange, SplitInfo,
+    AppEvent, Command, CommandError, CommandReply, DraftFields, DraftSave, ListQuery, Setting,
+    SplitInfo,
 };
 use supermonkey_lib::model::{
     AccountId, Addr, AttachmentId, DraftId, DraftKind, GmailMessageId, GmailThreadId, LabelId,
-    LabelSet, MessageId, Millis, ModifyKind, NoticeId, OutboxId, PinKind, SplitId, SplitKind,
-    SystemLabel, ThreadId, UndoEntryId, View,
+    LabelSet, MessageId, Millis, NoticeId, OutboxId, PinKind, SplitId, SplitKind, SystemLabel,
+    ThreadId, UndoEntryId, View,
 };
 use tauri::http::HeaderMap;
 use tauri::ipc::{CallbackFn, InvokeBody};
@@ -70,7 +70,19 @@ const fn command_variant_tag(cmd: &Command) -> &'static str {
         Command::GetBodies { .. } => "get_bodies",
         Command::Autocomplete { .. } => "autocomplete",
         Command::SnoozeOptions { .. } => "snooze_options",
-        Command::ModifyThreads { .. } => "modify_threads",
+        Command::MarkDone { .. } => "mark_done",
+        Command::ReturnToInbox { .. } => "return_to_inbox",
+        Command::TrashThreads { .. } => "trash_threads",
+        Command::SpamThreads { .. } => "spam_threads",
+        Command::SnoozeThreads { .. } => "snooze_threads",
+        Command::MarkRead { .. } => "mark_read",
+        Command::MarkReadOnOpen { .. } => "mark_read_on_open",
+        Command::MarkUnread { .. } => "mark_unread",
+        Command::StarThreads { .. } => "star_threads",
+        Command::UnstarThreads { .. } => "unstar_threads",
+        Command::AddLabel { .. } => "add_label",
+        Command::RemoveLabel { .. } => "remove_label",
+        Command::RemoveFromView { .. } => "remove_from_view",
         Command::CreateLabel { .. } => "create_label",
         Command::Undo { .. } => "undo",
         Command::SaveDraft { .. } => "save_draft",
@@ -153,15 +165,7 @@ fn sample_commands(
         account,
         view: View::Inbox,
     };
-    let modify = ModifyAction {
-        account,
-        kind: ModifyKind::Star,
-        threads: vec![thread],
-        add: vec![SystemLabel::Starred.label_id()],
-        remove: Vec::new(),
-        snooze: Some(SnoozeChange::Clear),
-        undoable: true,
-    };
+    let label = LabelId("local-work".to_owned());
     vec![
         (Command::Connect {}, true),
         (Command::GetAppState {}, true),
@@ -288,13 +292,101 @@ fn sample_commands(
             },
             true,
         ),
-        (Command::ModifyThreads { action: modify }, true),
+        (
+            Command::StarThreads {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (
+            Command::UnstarThreads {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (Command::MarkReadOnOpen { account, thread }, true),
+        (
+            Command::MarkUnread {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (
+            Command::MarkRead {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
         (
             Command::CreateLabel {
                 account,
-                id: LabelId("local-work".to_owned()),
+                id: label.clone(),
                 name: "Work".to_owned(),
-                apply: None,
+                threads: Vec::new(),
+            },
+            true,
+        ),
+        (
+            Command::AddLabel {
+                account,
+                threads: vec![thread],
+                label: label.clone(),
+            },
+            true,
+        ),
+        (
+            Command::RemoveLabel {
+                account,
+                threads: vec![thread],
+                label,
+            },
+            true,
+        ),
+        (
+            Command::RemoveFromView {
+                account,
+                threads: vec![thread],
+                view: View::Starred,
+            },
+            true,
+        ),
+        (
+            Command::SnoozeThreads {
+                account,
+                threads: vec![thread],
+                until: Millis(1_800_000_000_000),
+            },
+            true,
+        ),
+        (
+            Command::MarkDone {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (
+            Command::TrashThreads {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (
+            Command::SpamThreads {
+                account,
+                threads: vec![thread],
+            },
+            true,
+        ),
+        (
+            Command::ReturnToInbox {
+                account,
+                threads: vec![thread],
             },
             true,
         ),
@@ -489,8 +581,8 @@ fn tauri_handler_accepts_every_command_wire_shape_and_returns_typed_replies() {
 
     assert_eq!(
         covered.len(),
-        40,
-        "IPC contract test must cover all 40 Command variants"
+        52,
+        "IPC contract test must cover all 52 Command variants"
     );
 
     tauri::async_runtime::block_on(session.wait_exited());

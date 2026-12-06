@@ -860,7 +860,7 @@ test("CONV-27 z while the conversation that opened after e still loads undoes th
   await app.press("Enter");
   await expect(app.conversationTitle).toHaveText(s.thread("p4").subject);
 
-  const release = await app.park(/\/invoke\/(modify_threads|undo|get_conversation)$/);
+  const release = await app.park(/\/invoke\/(mark_done|mark_read_on_open|undo|get_conversation)$/);
   await app.press("e");
   await expect(app.conversationTitle).toHaveText(s.thread("p5").subject);
   await expect(app.messages).toHaveCount(0);
