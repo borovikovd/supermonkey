@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.4](https://github.com/borovikovd/supermonkey/compare/v0.7.3...v0.7.4) (2026-12-06)
+
+
+### Bug Fixes
+
+* **state:** serialize listing watch and unwatch IPC calls ([b787778](https://github.com/borovikovd/supermonkey/commit/b78777869e193fbd4490d8361282b3dde05c86d4))
+
 ## [0.7.3](https://github.com/borovikovd/supermonkey/compare/v0.7.2...v0.7.3) (2026-12-05)
 
 
