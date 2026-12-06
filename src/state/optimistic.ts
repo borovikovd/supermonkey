@@ -1,36 +1,42 @@
 import type {
   AccountSummary,
   AppState,
+  Command,
   ConversationData,
   DraftState,
   ListEntry,
   ListQuery,
   ListRow,
   ListSnapshot,
-  View,
 } from "../api/types";
 
-export type ThreadOp =
-  | { action: "markDone" }
-  | { action: "returnToInbox" }
-  | { action: "trash" }
-  | { action: "spam" }
-  | { action: "snooze"; until: number }
-  | { action: "markRead" }
-  | { action: "markReadOnOpen" }
-  | { action: "markUnread" }
-  | { action: "star" }
-  | { action: "unstar" }
-  | { action: "addLabel"; label: string }
-  | { action: "removeLabel"; label: string }
-  | { action: "removeFromView"; view: View };
+export type ThreadCommandName =
+  | "mark_done"
+  | "return_to_inbox"
+  | "trash_threads"
+  | "spam_threads"
+  | "snooze_threads"
+  | "mark_read"
+  | "mark_read_on_open"
+  | "mark_unread"
+  | "star_threads"
+  | "unstar_threads"
+  | "add_label"
+  | "remove_label"
+  | "remove_from_view";
 
-export const isUndoableOp = (op: ThreadOp): boolean => op.action !== "markReadOnOpen";
+export type ThreadCommand = Extract<Command, { command: ThreadCommandName }>;
+
+export const threadIdsOf = (cmd: ThreadCommand): readonly number[] =>
+  cmd.command === "mark_read_on_open" ? [cmd.args.thread] : cmd.args.threads;
+
+export const isUndoableCommand = (cmd: ThreadCommand): boolean =>
+  cmd.command !== "mark_read_on_open";
 
 export type CachedList = ListSnapshot & { key: ListQuery; loaded: boolean };
 
 export type PendingOpInput =
-  | { kind: "thread"; account: number; threads: number[]; op: ThreadOp }
+  | { kind: "thread"; cmd: ThreadCommand }
   | { kind: "undo"; account: number; entry: number }
   | { kind: "dropDraft"; account: number | null; draft: string; thread: number | null }
   | { kind: "sendDraft"; account: number; draft: string; thread: number | null }
@@ -105,71 +111,75 @@ export function dropUnheldRows(
 const settledAt = (p: PendingOp, rev: number): boolean =>
   p.committedRev !== null && rev >= p.committedRev;
 
-function removesFrom(op: ThreadOp, key: ListQuery): boolean {
-  if (key.type === "search") return op.action === "trash" || op.action === "spam";
+function removesFrom(cmd: ThreadCommand, key: ListQuery): boolean {
+  if (key.type === "search") {
+    return cmd.command === "trash_threads" || cmd.command === "spam_threads";
+  }
   const view = key.view;
-  switch (op.action) {
-    case "markDone":
+  switch (cmd.command) {
+    case "mark_done":
       return view.kind === "inbox" || view.kind === "snoozed";
-    case "returnToInbox":
+    case "return_to_inbox":
       return (
         view.kind === "done" ||
         view.kind === "snoozed" ||
         view.kind === "trash" ||
         view.kind === "spam"
       );
-    case "snooze":
+    case "snooze_threads":
       return view.kind === "inbox" || view.kind === "done";
-    case "trash":
+    case "trash_threads":
       return view.kind !== "trash";
-    case "spam":
+    case "spam_threads":
       return view.kind !== "spam";
-    case "unstar":
+    case "unstar_threads":
       return view.kind === "starred";
-    case "removeLabel":
-      return view.kind === "label" && view.label === op.label;
-    case "removeFromView":
-      return op.view.kind === "label"
-        ? view.kind === "label" && view.label === op.view.label
-        : view.kind === op.view.kind;
-    case "addLabel":
-    case "markRead":
-    case "markReadOnOpen":
-    case "markUnread":
-    case "star":
+    case "remove_label":
+      return view.kind === "label" && view.label === cmd.args.label;
+    case "remove_from_view":
+      return cmd.args.view.kind === "label"
+        ? view.kind === "label" && view.label === cmd.args.view.label
+        : view.kind === cmd.args.view.kind;
+    case "add_label":
+    case "mark_read":
+    case "mark_read_on_open":
+    case "mark_unread":
+    case "star_threads":
       return false;
   }
 }
 
-function patchRow(row: ListRow, op: ThreadOp): ListRow {
-  switch (op.action) {
-    case "markDone":
+function patchRow(row: ListRow, cmd: ThreadCommand): ListRow {
+  switch (cmd.command) {
+    case "mark_done":
       return { ...row, unread: false, snoozeUntil: null };
-    case "returnToInbox":
-    case "trash":
-    case "spam":
+    case "return_to_inbox":
+    case "trash_threads":
+    case "spam_threads":
       return { ...row, snoozeUntil: null };
-    case "snooze":
-      return { ...row, snoozeUntil: op.until };
-    case "markRead":
-    case "markReadOnOpen":
+    case "snooze_threads":
+      return { ...row, snoozeUntil: cmd.args.until };
+    case "mark_read":
+    case "mark_read_on_open":
       return { ...row, unread: false };
-    case "markUnread":
+    case "mark_unread":
       return { ...row, unread: true };
-    case "star":
+    case "star_threads":
       return { ...row, starred: true };
-    case "unstar":
+    case "unstar_threads":
       return { ...row, starred: false };
-    case "addLabel":
-      return row.labels.includes(op.label) ? row : { ...row, labels: [...row.labels, op.label] };
-    case "removeLabel":
-      return row.labels.includes(op.label)
-        ? { ...row, labels: row.labels.filter((l) => l !== op.label) }
+    case "add_label":
+      return row.labels.includes(cmd.args.label)
+        ? row
+        : { ...row, labels: [...row.labels, cmd.args.label] };
+    case "remove_label":
+      return row.labels.includes(cmd.args.label)
+        ? { ...row, labels: row.labels.filter((l) => l !== cmd.args.label) }
         : row;
-    case "removeFromView":
-      if (op.view.kind === "starred") return { ...row, starred: false };
-      if (op.view.kind === "label" && row.labels.includes(op.view.label)) {
-        const drop = op.view.label;
+    case "remove_from_view":
+      if (cmd.args.view.kind === "starred") return { ...row, starred: false };
+      if (cmd.args.view.kind === "label" && row.labels.includes(cmd.args.view.label)) {
+        const drop = cmd.args.view.label;
         return { ...row, labels: row.labels.filter((l) => l !== drop) };
       }
       return row;
@@ -188,17 +198,18 @@ export function applyListOverlay(
   for (const p of pending) {
     if (list.loaded && settledAt(p, list.rev)) continue;
     if (p.kind === "thread") {
-      if (p.account !== list.key.account) continue;
-      for (const t of p.threads) {
+      if (p.cmd.args.account !== list.key.account) continue;
+      const threads = threadIdsOf(p.cmd);
+      for (const t of threads) {
         const k = String(t);
         const row = (rows ?? baseRows)[k];
         if (row) {
           rows ??= { ...baseRows };
-          rows[k] = patchRow(row, p.op);
+          rows[k] = patchRow(row, p.cmd);
         }
       }
-      if (removesFrom(p.op, list.key)) {
-        const drop = new Set(p.threads.map(String));
+      if (removesFrom(p.cmd, list.key)) {
+        const drop = new Set(threads.map(String));
         ids = ids.filter((e) => !drop.has(e.key));
       }
     } else if (p.kind === "undo") {
@@ -255,14 +266,20 @@ export function undoTarget(s: QueryState, account: number): number | null {
   const entries = (acct?.undo ?? []).map((e) => e.id);
   const have = new Set(entries);
   for (const p of s.pending) {
-    if (p.kind === "dropDraft" || p.account !== account) continue;
+    if (p.kind === "dropDraft") continue;
+    const pAccount = p.kind === "thread" ? p.cmd.args.account : p.account;
+    if (pAccount !== account) continue;
     if (acct !== undefined && settledAt(p, acct.rev)) continue;
     if (p.kind === "undo") {
       const i = entries.indexOf(p.entry);
       if (i >= 0) entries.splice(i, 1);
       continue;
     }
-    if ((p.kind === "thread" && isUndoableOp(p.op)) || p.kind === "pin" || p.kind === "sendDraft") {
+    if (
+      (p.kind === "thread" && isUndoableCommand(p.cmd)) ||
+      p.kind === "pin" ||
+      p.kind === "sendDraft"
+    ) {
       const id = p.realUndoId ?? p.id;
       if (!have.has(id)) {
         entries.push(id);
@@ -273,17 +290,12 @@ export function undoTarget(s: QueryState, account: number): number | null {
   return entries.at(-1) ?? null;
 }
 
-export function recordRemovals(
-  s: QueryState,
-  account: number,
-  threads: readonly number[],
-  op: ThreadOp,
-): Removal[] {
-  if (!isUndoableOp(op)) return [];
-  const drop = new Set(threads.map(String));
+export function recordRemovals(s: QueryState, cmd: ThreadCommand): Removal[] {
+  if (!isUndoableCommand(cmd)) return [];
+  const drop = new Set(threadIdsOf(cmd).map(String));
   const out: Removal[] = [];
   for (const [lk, list] of Object.entries(s.lists)) {
-    if (list.key.account !== account || !removesFrom(op, list.key)) continue;
+    if (list.key.account !== cmd.args.account || !removesFrom(cmd, list.key)) continue;
     let after: string | null = null;
     for (const e of viewList(s, lk).ids) {
       if (drop.has(e.key)) out.push({ listKey: lk, key: e.key, after });

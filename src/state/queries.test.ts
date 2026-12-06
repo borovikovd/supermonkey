@@ -167,9 +167,7 @@ describe("rev-based optimistic settlement", () => {
 
     const opId = addPendingOp({
       kind: "thread",
-      account: 1,
-      threads: [7],
-      op: { action: "markDone" },
+      cmd: { command: "mark_done", args: { account: 1, threads: [7] } },
     });
     expect(useQueries.getState().pending).toHaveLength(1);
 
@@ -181,9 +179,7 @@ describe("rev-based optimistic settlement", () => {
 
     const noopId = addPendingOp({
       kind: "thread",
-      account: 1,
-      threads: [8],
-      op: { action: "markReadOnOpen" },
+      cmd: { command: "mark_read_on_open", args: { account: 1, thread: 8 } },
     });
     settlePendingOp(noopId, 0, null);
     expect(useQueries.getState().pending.map((p) => p.id)).toEqual([opId]);
@@ -199,9 +195,7 @@ describe("rev-based optimistic settlement", () => {
 
     const op2 = addPendingOp({
       kind: "thread",
-      account: 1,
-      threads: [9],
-      op: { action: "star" },
+      cmd: { command: "star_threads", args: { account: 1, threads: [9] } },
     });
     settlePendingOp(op2, 2, 11);
     expect(useQueries.getState().pending).toHaveLength(0);

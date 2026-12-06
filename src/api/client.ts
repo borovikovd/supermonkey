@@ -62,12 +62,9 @@ type CommandName = Command["command"];
 type ArgsOf<K extends CommandName> = Extract<Command, { command: K }>["args"];
 type ReplyOf<K extends CommandName> = Extract<CommandReply, { command: K }>["reply"];
 
-export async function invoke<K extends CommandName>(
-  command: K,
-  args: ArgsOf<K>,
-): Promise<ReplyOf<K>> {
+async function sendInvoke<R>(command: CommandName, args: Record<string, unknown>): Promise<R> {
   if (inTauri) {
-    return tauriInvoke<ReplyOf<K>>(command, args).catch((e: unknown) => {
+    return tauriInvoke<R>(command, args).catch((e: unknown) => {
       throw commandFailed(e) ?? (e instanceof Error ? e : new Error(errorText(e)));
     });
   }
@@ -90,10 +87,14 @@ export async function invoke<K extends CommandName>(
     if (r.status >= 500) throw new TransientError(typeof body === "string" ? body : "unavailable");
     if (!r.ok) throw new Error(typeof body === "string" ? body : JSON.stringify(body));
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the debug bridge answers with this command's reply, serialized by Rust
-    return body as ReplyOf<K>;
+    return body as R;
   } finally {
     pending[kind]--;
   }
+}
+
+export function invoke<K extends CommandName>(command: K, args: ArgsOf<K>): Promise<ReplyOf<K>> {
+  return sendInvoke<ReplyOf<K>>(command, args);
 }
 
 export function later(fn: () => void, ms: number): () => void {
@@ -167,15 +168,15 @@ export type MutateCallbacks<R> = {
   silent?: boolean;
 };
 
-export function mutate<K extends CommandName>(
-  command: K,
-  args: ArgsOf<K>,
-  cb: MutateCallbacks<ReplyOf<K>> = {},
+function enqueueMutation<R>(
+  command: CommandName,
+  args: Record<string, unknown>,
+  cb: MutateCallbacks<R>,
 ): Promise<void> {
   pending.queued++;
   const attempt = async (): Promise<void> => {
     try {
-      const res = await invoke(command, args);
+      const res = await sendInvoke<R>(command, args);
       retryMs = 0;
       cb.onOk?.(res);
     } catch (e: unknown) {
@@ -201,6 +202,21 @@ export function mutate<K extends CommandName>(
     });
     drain();
   });
+}
+
+export function mutate<K extends CommandName>(
+  command: K,
+  args: ArgsOf<K>,
+  cb: MutateCallbacks<ReplyOf<K>> = {},
+): Promise<void> {
+  return enqueueMutation(command, args, cb);
+}
+
+export function mutateCommand<C extends Command>(
+  cmd: C,
+  cb: MutateCallbacks<ReplyOf<C["command"]>> = {},
+): Promise<void> {
+  return enqueueMutation(cmd.command, cmd.args, cb);
 }
 
 export function whenCommitted(timeoutMs: number): Promise<void> {

@@ -104,12 +104,13 @@ function isOpSettled(op: PendingOp, s: QueryState): boolean {
   const rev = op.committedRev;
   if (rev === null) return false;
   if (rev === 0) return true;
-  if (op.kind !== "dropDraft" && watchedAccounts.has(op.account)) {
-    const acct = s.accounts[op.account];
+  const account = op.kind === "thread" ? op.cmd.args.account : op.account;
+  if (op.kind !== "dropDraft" && account !== null && watchedAccounts.has(account)) {
+    const acct = s.accounts[account];
     if (!acct || acct.rev < rev) return false;
   }
   for (const [lk, entry] of watchedLists) {
-    if (op.account !== null && entry.query.account !== op.account) continue;
+    if (account !== null && entry.query.account !== account) continue;
     const list = s.lists[lk];
     if (!list?.loaded || list.rev < rev) return false;
   }
@@ -132,8 +133,7 @@ export function addPendingOp(op: PendingOpInput): number {
   const id = nextLocalOp--;
   const full: PendingOp = { ...op, id, committedRev: null, realUndoId: null };
   useQueries.setState((s) => {
-    const removed =
-      full.kind === "thread" ? recordRemovals(s, full.account, full.threads, full.op) : [];
+    const removed = full.kind === "thread" ? recordRemovals(s, full.cmd) : [];
     const removals = removed.length > 0 ? { ...s.removals, [id]: removed } : s.removals;
     return { pending: [...s.pending, full], removals };
   });

@@ -10,7 +10,7 @@ import {
   viewConversation,
   viewList,
   type QueryState,
-  type ThreadOp,
+  type ThreadCommand,
 } from "./optimistic";
 
 const row = (id: number, overrides: Partial<ListRow> = {}): ListRow => ({
@@ -84,20 +84,22 @@ function seeded(rev = 1): QueryState {
   };
 }
 
-const markDone: ThreadOp = { action: "markDone" };
+const markDone = (threads: number[]): ThreadCommand => ({
+  command: "mark_done",
+  args: { account: 1, threads },
+});
 
 test("optimistic overlay hides archived rows and restores them on undo", () => {
   let state = seeded();
-  const r1 = recordRemovals(state, 1, [1], markDone);
+  const c1 = markDone([1]);
+  const r1 = recordRemovals(state, c1);
   state = {
     ...state,
     pending: [
       {
         id: -1,
         kind: "thread",
-        account: 1,
-        threads: [1],
-        op: markDone,
+        cmd: c1,
         committedRev: null,
         realUndoId: null,
       },
@@ -107,7 +109,8 @@ test("optimistic overlay hides archived rows and restores them on undo", () => {
   expect(viewList(state, lk).ids.map((e) => e.key)).toEqual(["2", "3"]);
   expect(undoTarget(state, 1)).toBe(-1);
 
-  const r2 = recordRemovals(state, 1, [2], markDone);
+  const c2 = markDone([2]);
+  const r2 = recordRemovals(state, c2);
   state = {
     ...state,
     pending: [
@@ -115,9 +118,7 @@ test("optimistic overlay hides archived rows and restores them on undo", () => {
       {
         id: -2,
         kind: "thread",
-        account: 1,
-        threads: [2],
-        op: markDone,
+        cmd: c2,
         committedRev: null,
         realUndoId: null,
       },
@@ -154,9 +155,7 @@ test("committed ops stop overlaying each snapshot once its rev reaches committed
       {
         id: -1,
         kind: "thread",
-        account: 1,
-        threads: [1],
-        op: markDone,
+        cmd: markDone([1]),
         committedRev: 5,
         realUndoId: 42,
       },

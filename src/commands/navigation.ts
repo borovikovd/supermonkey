@@ -82,7 +82,7 @@ export function markReadOnOpen(thread: number, unread?: boolean, boundAccount?: 
   const account = boundAccount ?? chrome().account;
   const isUnread = unread ?? rowOf(String(thread))?.unread ?? true;
   if (account === null || !isUnread) return;
-  runThreadAction(account, [thread], { action: "markReadOnOpen" });
+  runThreadAction({ command: "mark_read_on_open", args: { account, thread } });
 }
 
 function markReadWhenLoaded(account: number, thread: number, trashMode: boolean) {

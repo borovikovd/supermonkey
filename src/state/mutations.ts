@@ -1,8 +1,8 @@
 import { toast } from "sonner";
 
-import { mutate, type CommandFailed, type MutateCallbacks } from "../api/client";
+import { mutate, mutateCommand, type CommandFailed, type MutateCallbacks } from "../api/client";
 import type { ActionOutcome, CommittedUndo, PinKind, UndoOutcome } from "../api/types";
-import { undoTarget, type ThreadOp } from "./optimistic";
+import { undoTarget, type ThreadCommand } from "./optimistic";
 import { addPendingOp, dropPendingOp, settlePendingOp, useQueries } from "./queries";
 
 function optimisticCallbacks<R>(
@@ -29,51 +29,10 @@ function optimisticCallbacks<R>(
   };
 }
 
-function dispatchThreadAction(
-  account: number,
-  threads: number[],
-  op: ThreadOp,
-  cb: MutateCallbacks<ActionOutcome>,
-) {
-  switch (op.action) {
-    case "markDone":
-      return mutate("mark_done", { account, threads }, cb);
-    case "returnToInbox":
-      return mutate("return_to_inbox", { account, threads }, cb);
-    case "trash":
-      return mutate("trash_threads", { account, threads }, cb);
-    case "spam":
-      return mutate("spam_threads", { account, threads }, cb);
-    case "snooze":
-      return mutate("snooze_threads", { account, threads, until: op.until }, cb);
-    case "markRead":
-      return mutate("mark_read", { account, threads }, cb);
-    case "markReadOnOpen": {
-      const thread = threads[0];
-      if (thread === undefined) return Promise.resolve();
-      return mutate("mark_read_on_open", { account, thread }, cb);
-    }
-    case "markUnread":
-      return mutate("mark_unread", { account, threads }, cb);
-    case "star":
-      return mutate("star_threads", { account, threads }, cb);
-    case "unstar":
-      return mutate("unstar_threads", { account, threads }, cb);
-    case "addLabel":
-      return mutate("add_label", { account, threads, label: op.label }, cb);
-    case "removeLabel":
-      return mutate("remove_label", { account, threads, label: op.label }, cb);
-    case "removeFromView":
-      return mutate("remove_from_view", { account, threads, view: op.view }, cb);
-  }
-}
-
-export const runThreadAction = (account: number, threads: number[], op: ThreadOp) => {
-  const id = addPendingOp({ kind: "thread", account, threads, op });
-  void dispatchThreadAction(
-    account,
-    threads,
-    op,
+export const runThreadAction = (cmd: ThreadCommand) => {
+  const id = addPendingOp({ kind: "thread", cmd });
+  void mutateCommand(
+    cmd,
     optimisticCallbacks<ActionOutcome>(id, (res) => res.rev, { undoId: (res) => res.undo }),
   );
 };
@@ -81,7 +40,10 @@ export const runThreadAction = (account: number, threads: number[], op: ThreadOp
 export const runCreateLabel = (account: number, id: string, name: string, threads: number[]) => {
   const pendingId =
     threads.length > 0
-      ? addPendingOp({ kind: "thread", account, threads, op: { action: "addLabel", label: id } })
+      ? addPendingOp({
+          kind: "thread",
+          cmd: { command: "add_label", args: { account, threads, label: id } },
+        })
       : null;
   void mutate(
     "create_label",
