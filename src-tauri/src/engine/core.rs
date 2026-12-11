@@ -500,7 +500,7 @@ fn spawn_ensure_attachments(core: &Arc<Core>, account: AccountId, draft: crate::
                 .run_until_cancelled(download_carried_draft_attachments(
                     &slot,
                     &gmail,
-                    &draft,
+                    draft,
                     GmailPriority::P1,
                 ))
                 .await

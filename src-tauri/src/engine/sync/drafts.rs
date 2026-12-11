@@ -15,7 +15,10 @@ use crate::model::{
     GmailThreadId, GmailWrite, Millis, OpKind, Rev, gmail_draft_aim, gmail_draft_kind,
 };
 
-use super::super::drafts::{CarriedSource, build_draft_mime, carried_sources_needing_download};
+use super::super::drafts::{
+    CarriedSource, build_draft_mime, carried_sources_needing_download,
+    has_carried_sources_needing_download,
+};
 use super::super::events::Effect;
 use super::super::files::sanitize_filename;
 use super::super::writer_state::{DraftOpPayload, DraftOpPayloadRef, WriterState};
@@ -537,50 +540,48 @@ async fn store_carried_bytes(
     att_id: String,
     filename: String,
     fetched: Vec<u8>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let files = slot.files.clone();
     let did = draft_id.clone();
-    let stored = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let clean = sanitize_filename(&filename);
-        files.store_carried(&did, &att_id, &clean, &fetched)
+        let stored = files.store_carried(&did, &att_id, &clean, &fetched).ok()?;
+        Some((att_id, stored.to_string_lossy().into_owned()))
     })
     .await
     .ok()
-    .and_then(Result::ok)?;
-    Some(stored.to_string_lossy().into_owned())
+    .flatten()
 }
 
 pub(crate) async fn download_carried_draft_attachments(
     slot: &AccountSlot,
     gmail: &Gmail,
-    draft_id: &DraftId,
+    draft_id: DraftId,
     priority: GmailPriority,
-) -> Result<(), GmailError> {
-    let lookup = draft_id.clone();
+) -> Result<Option<DraftRecord>, GmailError> {
     let Some(draft) = slot
         .pool
-        .read(move |db| db.draft(&lookup))
+        .read(move |db| db.draft(&draft_id))
         .await
         .ok()
         .flatten()
     else {
-        return Ok(());
+        return Ok(None);
     };
+    if draft.account != slot.account {
+        return Ok(None);
+    }
+    if !has_carried_sources_needing_download(&draft) {
+        return Ok(Some(draft));
+    }
+
     let DraftRecord {
         id: did,
-        account,
         attachments,
         lifecycle,
         ..
     } = draft;
-    if account != slot.account {
-        return Ok(());
-    }
     let missing = carried_sources_needing_download(attachments);
-    if missing.is_empty() {
-        return Ok(());
-    }
-
     let gmail_msg_id = lifecycle.gmail_message_id;
     let mut downloaded = Vec::new();
     for (att_id, source, filename) in missing {
@@ -588,10 +589,9 @@ pub(crate) async fn download_carried_draft_attachments(
         {
             Some(Err(existing_path)) => downloaded.push((att_id, existing_path)),
             Some(Ok(fetched)) => {
-                if let Some(path) =
-                    store_carried_bytes(slot, draft_id, att_id.clone(), filename, fetched).await
+                if let Some(pair) = store_carried_bytes(slot, &did, att_id, filename, fetched).await
                 {
-                    downloaded.push((att_id, path));
+                    downloaded.push(pair);
                 }
             }
             None => {}
@@ -599,20 +599,24 @@ pub(crate) async fn download_carried_draft_attachments(
     }
 
     if downloaded.is_empty() {
-        return Ok(());
+        return Ok(slot
+            .pool
+            .read(move |db| db.draft(&did))
+            .await
+            .ok()
+            .flatten());
     }
-    persist_carried_paths(slot, did, downloaded).await;
-    Ok(())
+    Ok(persist_carried_paths(slot, did, downloaded).await)
 }
 
 async fn persist_carried_paths(
     slot: &AccountSlot,
     did: DraftId,
     downloaded: Vec<(String, String)>,
-) {
+) -> Option<DraftRecord> {
     slot.write_sync("store downloaded carried attachment paths", move |tx, _| {
         let Some(mut rec) = tx.read().draft(&did)? else {
-            return Ok(());
+            return Ok(None);
         };
         let mut by_id: HashMap<String, String> = downloaded.into_iter().collect();
         let mut changed = false;
@@ -627,9 +631,10 @@ async fn persist_carried_paths(
         if changed {
             tx.put_draft(&rec)?;
         }
-        Ok(())
+        Ok(Some(rec))
     })
-    .await;
+    .await
+    .flatten()
 }
 
 pub(super) async fn execute_draft_op(
@@ -642,7 +647,7 @@ pub(super) async fn execute_draft_op(
         return OpOutcome::Done;
     };
     match op.kind {
-        OpKind::DraftUpsert => execute_draft_upsert(slot, gmail, op, &payload.draft_id).await,
+        OpKind::DraftUpsert => execute_draft_upsert(slot, gmail, op, payload.draft_id).await,
         OpKind::DraftDelete => {
             execute_draft_delete(
                 slot,
@@ -664,25 +669,17 @@ async fn execute_draft_upsert(
     slot: &AccountSlot,
     gmail: &Gmail,
     op: &OpRecord,
-    draft_id: &DraftId,
+    draft_id: DraftId,
 ) -> OpOutcome {
-    if let Err(err) =
-        download_carried_draft_attachments(slot, gmail, draft_id, GmailPriority::P1).await
-    {
-        return classify_error(slot, op.id, err).await;
-    }
-
-    let lookup = draft_id.clone();
-    let Some(draft) = slot
-        .pool
-        .read(move |db| db.draft(&lookup))
-        .await
-        .ok()
-        .flatten()
-    else {
-        delete_op_now(slot, op.id).await;
-        return OpOutcome::Done;
-    };
+    let draft =
+        match download_carried_draft_attachments(slot, gmail, draft_id, GmailPriority::P1).await {
+            Ok(Some(draft)) => draft,
+            Ok(None) => {
+                delete_op_now(slot, op.id).await;
+                return OpOutcome::Done;
+            }
+            Err(err) => return classify_error(slot, op.id, err).await,
+        };
     if draft.in_outbox || draft.lifecycle.waits_for.is_some() {
         delete_op_now(slot, op.id).await;
         return OpOutcome::Done;

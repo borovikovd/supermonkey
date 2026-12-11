@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{OutboxRecord, StoreError};
 use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority};
-use crate::model::{DraftId, GmailDraftId, GmailThreadId, OutboxId, OutboxState};
+use crate::model::{GmailDraftId, GmailThreadId, OutboxId, OutboxState};
 
 use super::super::outbox::{OutboxEvent, OutboxOutcome, apply_outbox_event_tx};
 use super::drafts::{WriteDraftError, download_carried_draft_attachments, write_draft_to_gmail};
@@ -50,25 +50,26 @@ pub(crate) async fn run_outbox(slot: Arc<AccountSlot>, cancel: CancellationToken
                 drop(guard);
                 return;
             }
-            let rows = ready_outbox_rows(&slot).await;
+            let mut rows = ready_outbox_rows(&slot).await;
             if rows.is_empty() {
                 backoff.reset();
                 break;
             }
 
             let now = slot.clock.now();
-            let next_row = rows
+            let Some(idx) = rows
                 .iter()
-                .find(|r| r.item.state == OutboxState::Sending)
-                .or_else(|| rows.iter().find(|r| r.item.send_after <= now));
-
-            let Some(row) = next_row else {
+                .position(|r| r.item.state == OutboxState::Sending)
+                .or_else(|| rows.iter().position(|r| r.item.send_after <= now))
+            else {
                 if let Some(earliest) = rows.iter().map(|r| r.item.send_after).min() {
                     let ms = u64::try_from(earliest.0.saturating_sub(now.0)).unwrap_or(0);
                     wait = Some(Duration::from_millis(ms.max(1)));
                 }
                 break;
             };
+            let row = rows.swap_remove(idx);
+            drop(rows);
 
             if !slot.is_online() {
                 if row.item.state == OutboxState::Waiting && !row.item.delayed {
@@ -96,29 +97,7 @@ pub(crate) async fn run_outbox(slot: Arc<AccountSlot>, cancel: CancellationToken
     }
 }
 
-async fn load_outbox_draft(
-    slot: &AccountSlot,
-    outbox_id: OutboxId,
-    draft_id: DraftId,
-) -> Option<crate::db::DraftRecord> {
-    let draft = slot
-        .pool
-        .read(move |db| db.draft(&draft_id))
-        .await
-        .ok()
-        .flatten();
-    if draft.is_none() {
-        apply_outbox_event(
-            slot,
-            outbox_id,
-            OutboxEvent::SendRejected("Draft is missing".to_owned()),
-        )
-        .await;
-    }
-    draft
-}
-
-async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecord) -> OpOutcome {
+async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: OutboxRecord) -> OpOutcome {
     let outbox_id = row.item.id;
     if row.item.state == OutboxState::Sending {
         if let Some(gid) = &row.item.gmail_draft_id {
@@ -134,14 +113,22 @@ async fn process_outbox_row(slot: &AccountSlot, gmail: &Gmail, row: &OutboxRecor
         return OpOutcome::Done;
     }
 
-    if let Err(err) =
-        download_carried_draft_attachments(slot, gmail, &row.item.draft, GmailPriority::P1).await
-    {
-        return handle_outbox_draft_write_error(slot, outbox_id, err).await;
-    }
-    let Some(draft) = load_outbox_draft(slot, outbox_id, row.item.draft.clone()).await else {
-        return OpOutcome::Done;
-    };
+    let draft =
+        match download_carried_draft_attachments(slot, gmail, row.item.draft, GmailPriority::P1)
+            .await
+        {
+            Ok(Some(draft)) => draft,
+            Ok(None) => {
+                apply_outbox_event(
+                    slot,
+                    outbox_id,
+                    OutboxEvent::SendRejected("Draft is missing".to_owned()),
+                )
+                .await;
+                return OpOutcome::Done;
+            }
+            Err(err) => return handle_outbox_draft_write_error(slot, outbox_id, err).await,
+        };
 
     let gmail_draft_id = match upload_outbox_draft(slot, gmail, outbox_id, draft).await {
         Ok(gid) => gid,
