@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.4](https://github.com/borovikovd/supermonkey/compare/v0.7.3...v0.7.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* harden HTML sanitizer, flush on Dock quit, and parallelize listings ([19075da](https://github.com/borovikovd/supermonkey/commit/19075da7740bc29a69bbe1cdfba45a80b7c0bdfc))
+* **state:** serialize listing watch and unwatch IPC calls ([b787778](https://github.com/borovikovd/supermonkey/commit/b78777869e193fbd4490d8361282b3dde05c86d4))
+
 ## [0.7.3](https://github.com/borovikovd/supermonkey/compare/v0.7.2...v0.7.3) (2026-12-05)
 
 
