@@ -107,6 +107,20 @@ fn open_writer_moves_aside_wrong_version_or_corrupt_db_and_fails_on_unopenable()
     assert!(dir.path().join("old.db.old-1").exists());
     drop(fresh);
 
+    let future = dir.path().join("future.db");
+    let raw_future = Connection::open(&future).unwrap();
+    raw_future
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(raw_future);
+    let fresh_future = open_writer(&future).unwrap();
+    let ver: i32 = fresh_future
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, SCHEMA_VERSION);
+    assert!(dir.path().join("future.db.old-1").exists());
+    drop(fresh_future);
+
     let dir_as_db = dir.path().join("dir.db");
     std::fs::create_dir_all(&dir_as_db).unwrap();
     assert!(open_writer(&dir_as_db).is_err());

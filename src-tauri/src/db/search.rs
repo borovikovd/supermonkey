@@ -5,7 +5,7 @@ use rusqlite::params;
 use crate::model::query::{ListRequirement, MatchTarget, Query, Scope};
 use crate::model::{AccountId, Identity, LabelId, MessageFacts, Millis, SystemLabel, ThreadId};
 
-use super::mail::{message_facts_cols, message_facts_from_row};
+use super::messages::{message_facts_cols, message_facts_from_row};
 use super::sql::id_list;
 use super::{CANDIDATE_LIMIT, Db, SEARCH_LIMIT, StoreError};
 
