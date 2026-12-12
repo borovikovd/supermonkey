@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::engine::CoreError;
-use crate::model::ipc::{AppEvent, Command, CommandError, DbChanged};
+use crate::model::ipc::{AppEvent, Command, CommandError};
 
 use super::session::Session;
 
@@ -132,13 +132,7 @@ async fn sse_events(
                     return Some((Ok(Event::default().event(name).data(data)), (rx, true)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let resync = AppEvent::DbChanged(DbChanged {
-                        app: true,
-                        all_threads: true,
-                        all_drafts: true,
-                        ..DbChanged::default()
-                    });
-                    if let Ok((name, payload)) = resync.parts()
+                    if let Ok((name, payload)) = AppEvent::ResyncAll.parts()
                         && let Ok(data) = serde_json::to_string(&payload)
                     {
                         return Some((Ok(Event::default().event(name).data(data)), (rx, true)));

@@ -14,9 +14,9 @@ pub use draft::{
     gmail_draft_aim, gmail_draft_kind,
 };
 pub use ids::{
-    AccountId, AttachmentId, DraftId, FilterId, GmailAttachmentId, GmailDraftId, GmailMessageId,
-    GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId, OpId, OutboxId, PageToken, Rev,
-    SplitId, ThreadId, UndoEntryId,
+    AccountId, AttachmentId, DraftId, EventSeq, FilterId, GmailAttachmentId, GmailDraftId,
+    GmailMessageId, GmailThreadId, HistoryId, LabelId, MessageId, Millis, NoticeId, OpId, OutboxId,
+    PageToken, Rev, SplitId, ThreadId, UndoEntryId,
 };
 pub use modify::{MessageChange, PlannedAction, ThreadAction, ThreadChange};
 pub use splits::{

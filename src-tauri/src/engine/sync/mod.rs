@@ -7,4 +7,4 @@ mod pull;
 mod queue;
 pub(super) mod worker;
 
-pub(super) use manager::{AccountGmail, AccountManager};
+pub(super) use manager::{AccountGmail, AccountManager, GmailEnv};

@@ -5,8 +5,8 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::model::{
-    AccountId, AttachmentId, DraftId, LabelId, MessageId, Millis, NoticeId, OutboxId, PinKind, Rev,
-    SplitId, ThreadId, UndoEntryId, View,
+    AccountId, AttachmentId, DraftId, EventSeq, LabelId, MessageId, Millis, NoticeId, OutboxId,
+    PinKind, Rev, SplitId, ThreadId, UndoEntryId, View,
 };
 
 use super::wire::{
@@ -46,6 +46,7 @@ impl_ts_primitive!(
     NoticeId,
     AttachmentId,
     Rev,
+    EventSeq,
     Millis
 );
 
@@ -295,6 +296,7 @@ pub enum AppEvent {
         thread: Option<ThreadId>,
     },
     QuitRequested,
+    ResyncAll,
 }
 
 impl AppEvent {

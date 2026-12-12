@@ -8,7 +8,7 @@ type PagePending = {
   signIns: number;
   timers: number;
   queued: number;
-  rev: number;
+  eventSeq: number;
 };
 
 declare global {
@@ -24,7 +24,7 @@ const PAGE_PENDING = `(async () => {
   return window.__sm.pending();
 })()`;
 
-const NAVIGATING: PagePending = { invokes: 1, signIns: 0, timers: 0, queued: 0, rev: 0 };
+const NAVIGATING: PagePending = { invokes: 1, signIns: 0, timers: 0, queued: 0, eventSeq: 0 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -164,7 +164,7 @@ export class App {
         page.timers === 0 &&
         page.queued === 0 &&
         page.signIns <= core.signIns &&
-        page.rev >= core.rev);
+        page.eventSeq >= core.eventSeq);
     const seen = idle ? JSON.stringify([core, page]) : "";
     if (idle && seen === previous) return;
     if (Date.now() > deadline) {

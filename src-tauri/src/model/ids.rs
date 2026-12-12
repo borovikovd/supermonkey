@@ -83,6 +83,7 @@ int_id!(UndoEntryId);
 int_id!(NoticeId);
 int_id!(AttachmentId);
 int_id!(Rev);
+int_id!(EventSeq);
 int_id!(OpId);
 int_id!(Millis);
 

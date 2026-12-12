@@ -5,18 +5,16 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::db::{Priority as StorePriority, StoreError};
 use crate::gmail::{
     Format, Gmail, GmailError, HttpClient, OAuthConfig, Priority as GmailPriority, Scheduler,
     SignIn, SignInError, TokenFile, Tokens, revoke,
 };
 use crate::model::{AccountId, OpQueue, PageToken, SyncStatus, ThreadId};
 
+use super::super::core::SyncEnv;
 use super::super::events::Effect;
-use super::super::files::DraftFiles;
-use super::super::network::Network;
-use super::super::runtime::{Activity, Clock, Tasks};
-use super::super::writer_state::WriterState;
+use super::super::runtime::Tasks;
 use super::super::{CoreError, Platform, log_err};
 use super::ops::run_op_worker;
 use super::outbox::run_outbox;
@@ -75,7 +73,7 @@ impl AccountGmail {
             if err.is_auth_failed() {
                 self.slot.mark_auth_failed(self.grant_gen).await;
             }
-            self.slot.network.lost_if_unreachable(err);
+            self.slot.env.network.lost_if_unreachable(err);
         }
         res
     }
@@ -86,23 +84,22 @@ struct ManagedAccount {
     tasks: Tasks,
 }
 
+pub(crate) struct GmailEnv {
+    pub(crate) http: HttpClient,
+    pub(crate) base_url: String,
+    pub(crate) oauth: OAuthConfig,
+    pub(crate) tokens: Arc<TokenFile>,
+    pub(crate) scheduler: Scheduler,
+}
+
 #[derive(Clone)]
 pub(crate) struct AccountManager {
     inner: Arc<ManagerInner>,
 }
 
 struct ManagerInner {
-    http: HttpClient,
-    gmail_base_url: String,
-    oauth: OAuthConfig,
-    tokens: Arc<TokenFile>,
-    scheduler: Scheduler,
-    pool: Arc<ReadPool>,
-    writer: Writer<WriterState>,
-    clock: Clock,
-    network: Network,
-    activity: Activity,
-    files: DraftFiles,
+    gmail: GmailEnv,
+    env: Arc<SyncEnv>,
     root_tasks: Tasks,
     accounts: Mutex<HashMap<AccountId, ManagedAccount>>,
     active_sign_in: Mutex<Option<(u64, CancellationToken)>>,
@@ -134,39 +131,13 @@ impl std::fmt::Debug for AccountManager {
 }
 
 impl AccountManager {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "account manager wires Gmail client config, storage, scheduler, and task supervision"
-    )]
     #[must_use]
-    pub(crate) fn new(
-        http: HttpClient,
-        gmail_base_url: String,
-        oauth: OAuthConfig,
-        tokens: Arc<TokenFile>,
-        scheduler: Scheduler,
-        pool: Arc<ReadPool>,
-        writer: Writer<WriterState>,
-        clock: Clock,
-        network: Network,
-        activity: Activity,
-        files: DraftFiles,
-        root_tasks: Tasks,
-    ) -> Self {
+    pub(crate) fn new(gmail: GmailEnv, env: Arc<SyncEnv>, root_tasks: Tasks) -> Self {
         let (revoking, _revoking_rx) = watch::channel(0usize);
         Self {
             inner: Arc::new(ManagerInner {
-                http,
-                gmail_base_url,
-                oauth,
-                tokens,
-                scheduler,
-                pool,
-                writer,
-                clock,
-                network,
-                activity,
-                files,
+                gmail,
+                env,
                 root_tasks,
                 accounts: Mutex::new(HashMap::new()),
                 active_sign_in: Mutex::new(None),
@@ -181,10 +152,11 @@ impl AccountManager {
             clippy::redundant_closure_for_method_calls,
             reason = "Db carries a lifetime so a closure is needed for ReadPool::read HRTB"
         )]
-        let records = self.inner.pool.read(|db| db.accounts()).await?;
+        let records = self.inner.env.pool.read(|db| db.accounts()).await?;
         for rec in records {
             let token = self
                 .inner
+                .gmail
                 .tokens
                 .load_async(rec.email.clone())
                 .await
@@ -192,15 +164,15 @@ impl AccountManager {
                 .flatten();
             let gmail = token.and_then(|refresh| {
                 let tok = Tokens::new(
-                    self.inner.http.clone(),
-                    self.inner.oauth.clone(),
+                    self.inner.gmail.http.clone(),
+                    self.inner.gmail.oauth.clone(),
                     refresh,
                     None,
                 );
-                let sched = self.inner.scheduler.account(&rec.email);
+                let sched = self.inner.gmail.scheduler.account(&rec.email);
                 Gmail::new(
-                    self.inner.http.clone(),
-                    &self.inner.gmail_base_url,
+                    self.inner.gmail.http.clone(),
+                    &self.inner.gmail.base_url,
                     tok,
                     sched,
                 )
@@ -212,6 +184,7 @@ impl AccountManager {
                 log_err(
                     "mark missing token account as needs_signin",
                     self.inner
+                        .env
                         .writer
                         .call(StorePriority::Sync, move |tx, _state| {
                             tx.set_needs_signin(id, true)?;
@@ -355,6 +328,7 @@ impl AccountManager {
         }
         let needs = self
             .inner
+            .env
             .pool
             .read(move |db| {
                 let Some((_, gtid)) = db.thread_gmail_id(thread)? else {
@@ -377,6 +351,7 @@ impl AccountManager {
     ) -> Result<AccountId, CoreError> {
         let (grant, email, display_name) = self.run_oauth(platform, None).await?;
         self.inner
+            .gmail
             .tokens
             .store_async(email.clone(), grant.refresh_token.clone())
             .await
@@ -385,6 +360,7 @@ impl AccountManager {
         let email_for_db = email.clone();
         let account_id = self
             .inner
+            .env
             .writer
             .call(StorePriority::Ui, move |tx, state| {
                 let rec = match tx.read().account_by_email(&email_for_db)? {
@@ -418,6 +394,7 @@ impl AccountManager {
     ) -> Result<(), CoreError> {
         let existing = self
             .inner
+            .env
             .pool
             .read(move |db| db.account(account))
             .await
@@ -434,6 +411,7 @@ impl AccountManager {
         }
 
         self.inner
+            .gmail
             .tokens
             .store_async(existing.email.clone(), grant.refresh_token.clone())
             .await
@@ -442,6 +420,7 @@ impl AccountManager {
         let email_for_db = existing.email.clone();
         let target_id = self
             .inner
+            .env
             .writer
             .call(StorePriority::Ui, move |tx, state| {
                 let id = if tx.read().account(account)?.is_some() {
@@ -480,15 +459,21 @@ impl AccountManager {
                 m.slot.fetch_queue.clear();
                 m.tasks.stop().await;
             }
-            inner.scheduler.forget(&email);
-            let old_token = inner.tokens.load_async(email.clone()).await.ok().flatten();
+            inner.gmail.scheduler.forget(&email);
+            let old_token = inner
+                .gmail
+                .tokens
+                .load_async(email.clone())
+                .await
+                .ok()
+                .flatten();
             log_err(
                 "delete account token",
-                inner.tokens.delete_async(email).await,
+                inner.gmail.tokens.delete_async(email).await,
             );
             if let Some(tok) = old_token
                 && let Some(res) = cancel
-                    .run_until_cancelled(revoke(&inner.http, &inner.oauth, &tok))
+                    .run_until_cancelled(revoke(&inner.gmail.http, &inner.gmail.oauth, &tok))
                     .await
             {
                 log_err("revoke account token", res);
@@ -497,11 +482,15 @@ impl AccountManager {
     }
 
     fn make_gmail(&self, email: &str, grant: crate::gmail::Grant) -> Result<Arc<Gmail>, CoreError> {
-        let tokens = Tokens::from_grant(self.inner.http.clone(), self.inner.oauth.clone(), grant);
-        let sched = self.inner.scheduler.account(email);
+        let tokens = Tokens::from_grant(
+            self.inner.gmail.http.clone(),
+            self.inner.gmail.oauth.clone(),
+            grant,
+        );
+        let sched = self.inner.gmail.scheduler.account(email);
         Gmail::new(
-            self.inner.http.clone(),
-            &self.inner.gmail_base_url,
+            self.inner.gmail.http.clone(),
+            &self.inner.gmail.base_url,
             tokens,
             sched,
         )
@@ -528,13 +517,8 @@ impl AccountManager {
             account,
             email,
             gmail,
-            self.inner.network.clone(),
             tasks.clone(),
-            self.inner.writer.clone(),
-            Arc::clone(&self.inner.pool),
-            self.inner.clock.clone(),
-            self.inner.activity.clone(),
-            self.inner.files.clone(),
+            Arc::clone(&self.inner.env),
         ));
 
         spawn_fetch_workers(&slot, &tasks);
@@ -568,7 +552,7 @@ impl AccountManager {
         platform: &dyn Platform,
         login_hint: Option<&str>,
     ) -> Result<(crate::gmail::Grant, String, String), CoreError> {
-        let _sign_in_guard = self.inner.activity.enter_sign_in();
+        let _sign_in_guard = self.inner.env.activity.enter_sign_in();
         let sign_in_id = self
             .inner
             .next_sign_in_id
@@ -585,7 +569,7 @@ impl AccountManager {
             id: sign_in_id,
         };
 
-        let (flow, auth_url) = SignIn::start(&self.inner.oauth, login_hint)
+        let (flow, auth_url) = SignIn::start(&self.inner.gmail.oauth, login_hint)
             .await
             .map_err(|e| map_sign_in_error(&e))?;
         platform.open_url(&auth_url)?;
@@ -606,7 +590,7 @@ impl AccountManager {
         let grant = tokio::select! {
             biased;
             () = my_cancel.cancelled() => return Err(CoreError::sign_in_cancelled()),
-            res = SignIn::exchange(&self.inner.http, &self.inner.oauth, callback) => {
+            res = SignIn::exchange(&self.inner.gmail.http, &self.inner.gmail.oauth, callback) => {
                 res.map_err(|e| map_sign_in_error(&e))?
             }
         };

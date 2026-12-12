@@ -4,14 +4,13 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{Priority as StorePriority, ReadPool, StoreError, WriteTx, Writer};
+use crate::db::{Priority as StorePriority, StoreError, WriteTx};
 use crate::gmail::{Backoff, Format, Gmail, GmailError, LabelType, Priority as GmailPriority};
 use crate::model::{AccountId, GmailThreadId, LabelId, Millis, SendAsAddress, SyncStatus};
 
+use super::super::core::SyncEnv;
 use super::super::events::Effect;
-use super::super::files::DraftFiles;
-use super::super::network::Network;
-use super::super::runtime::{Activity, Clock, Kick, Tasks};
+use super::super::runtime::{Kick, Tasks};
 use super::super::writer_state::WriterState;
 use super::ingest::{IngestOpts, IngestResult, fetch_and_ingest_thread};
 use super::queue::{FetchJob, FetchPriority, FetchQueue, FetchReq};
@@ -51,18 +50,13 @@ pub(crate) struct AccountSlot {
     pub(crate) account: AccountId,
     pub(crate) email: String,
     state: Mutex<SlotState>,
-    pub(crate) network: Network,
     pub(crate) tasks: Tasks,
     pub(crate) fetch_queue: FetchQueue,
     pub(crate) poll_kick: Kick,
     pub(crate) mail_ops_kick: Kick,
     pub(crate) draft_ops_kick: Kick,
     pub(crate) outbox_kick: Kick,
-    pub(crate) writer: Writer<WriterState>,
-    pub(crate) pool: Arc<ReadPool>,
-    pub(crate) clock: Clock,
-    pub(crate) activity: Activity,
-    pub(crate) files: DraftFiles,
+    pub(crate) env: Arc<SyncEnv>,
 }
 
 impl std::fmt::Debug for AccountSlot {
@@ -74,39 +68,25 @@ impl std::fmt::Debug for AccountSlot {
 }
 
 impl AccountSlot {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "account slot holds shared runtime dependencies for all per-account workers"
-    )]
     #[must_use]
     pub(crate) fn new(
         account: AccountId,
         email: String,
         gmail: Option<Arc<Gmail>>,
-        network: Network,
         tasks: Tasks,
-        writer: Writer<WriterState>,
-        pool: Arc<ReadPool>,
-        clock: Clock,
-        activity: Activity,
-        files: DraftFiles,
+        env: Arc<SyncEnv>,
     ) -> Self {
         Self {
             account,
             email,
             state: Mutex::new(SlotState::new(gmail)),
-            network,
             tasks,
             fetch_queue: FetchQueue::new(),
             poll_kick: Kick::new(),
             mail_ops_kick: Kick::new(),
             draft_ops_kick: Kick::new(),
             outbox_kick: Kick::new(),
-            writer,
-            pool,
-            clock,
-            activity,
-            files,
+            env,
         }
     }
 
@@ -130,7 +110,7 @@ impl AccountSlot {
 
     #[must_use]
     pub(crate) fn is_online(&self) -> bool {
-        self.network.is_online()
+        self.env.network.is_online()
     }
 
     #[cfg(any(test, feature = "fake"))]
@@ -140,16 +120,16 @@ impl AccountSlot {
     }
 
     pub(crate) fn kick_poll(&self) {
-        self.poll_kick.wake(&self.activity);
+        self.poll_kick.wake(&self.env.activity);
     }
 
     pub(crate) fn kick_ops(&self) {
-        self.mail_ops_kick.wake(&self.activity);
-        self.draft_ops_kick.wake(&self.activity);
+        self.mail_ops_kick.wake(&self.env.activity);
+        self.draft_ops_kick.wake(&self.env.activity);
     }
 
     pub(crate) fn kick_outbox(&self) {
-        self.outbox_kick.wake(&self.activity);
+        self.outbox_kick.wake(&self.env.activity);
     }
 
     pub(crate) fn enqueue_fetch(
@@ -166,7 +146,7 @@ impl AccountSlot {
                 notify_new_mail: false,
             },
             None,
-            &self.activity,
+            &self.env.activity,
         );
     }
 
@@ -175,7 +155,7 @@ impl AccountSlot {
         T: Send + 'static,
         F: FnOnce(&mut WriteTx<'_>, &mut WriterState) -> Result<T, StoreError> + Send + 'static,
     {
-        match self.writer.call(StorePriority::Sync, job).await {
+        match self.env.writer.call(StorePriority::Sync, job).await {
             Ok(val) => Some(val),
             Err(err) => {
                 tracing::warn!(error = %err, "failed to {what}");
@@ -189,7 +169,7 @@ impl AccountSlot {
         T: Send + 'static,
         F: FnOnce(&mut WriteTx<'_>, &mut WriterState) -> Result<T, StoreError> + Send + 'static,
     {
-        match self.writer.call(StorePriority::Background, job).await {
+        match self.env.writer.call(StorePriority::Background, job).await {
             Ok(val) => Some(val),
             Err(err) => {
                 tracing::warn!(error = %err, "failed to {what}");
@@ -280,7 +260,7 @@ impl AccountSlot {
             self.mark_auth_failed(grant_gen).await;
             return None;
         }
-        self.network.lost_if_unreachable(err);
+        self.env.network.lost_if_unreachable(err);
         if !self.is_online() {
             let mark_offline = {
                 let mut st = self.state.lock();
@@ -299,7 +279,7 @@ impl AccountSlot {
             }
             return None;
         }
-        let now = self.clock.now();
+        let now = self.env.clock.now();
         let (show_retrying, spawn_timer) = {
             let mut st = self.state.lock();
             if !st.matches_gen(grant_gen) {
@@ -331,12 +311,12 @@ impl AccountSlot {
         let cancel = self.tasks.token();
         self.tasks.spawn(async move {
             let dur = Duration::from_millis(u64::try_from(RETRYING_THRESHOLD_MS).unwrap_or(30_000));
-            let sleep = slot.clock.sleep(dur);
+            let sleep = slot.env.clock.sleep(dur);
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = sleep => {}
             }
-            let _busy = slot.activity.enter();
+            let _busy = slot.env.activity.enter();
             let write_retrying = slot.is_online() && {
                 let mut st = slot.state.lock();
                 let still = st.matches_gen(grant_gen)
@@ -396,7 +376,7 @@ async fn fetch_one(
             Some(true)
         }
         Err(err) => {
-            slot.network.lost_if_unreachable(&err);
+            slot.env.network.lost_if_unreachable(&err);
             if err.is_auth_failed() {
                 slot.mark_auth_failed(grant_gen).await;
                 return Some(false);
@@ -425,18 +405,11 @@ async fn handle_fetch_success(
         super::super::log_err("refresh unknown labels", res);
     }
     if !ingest.alerts.is_empty() {
-        let acct = slot.account;
-        let email = slot.email.clone();
-        let alerts = ingest.alerts;
-        slot.write_sync("emit new mail alerts", move |_tx, state| {
-            state.emit(Effect::NotifyNewMail {
-                account: acct,
-                email,
-                items: alerts,
-            });
-            Ok(())
-        })
-        .await;
+        slot.env.bus.emit(Effect::NotifyNewMail {
+            account: slot.account,
+            email: slot.email.clone(),
+            items: ingest.alerts,
+        });
     }
 }
 
@@ -526,13 +499,15 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::db::open_writer;
+    use crate::db::{ReadPool, Writer, open_writer};
     use crate::engine::events::EffectBus;
+    use crate::engine::files::DraftFiles;
+    use crate::engine::network::Network;
+    use crate::engine::runtime::{Activity, Clock};
     use crate::engine::writer_state::{ChangeNotifier, Presence};
     use crate::gmail::{
         HttpClient, OAuthConfig, Outcome, QuotaConfig, RefreshToken, Scheduler, Tokens,
     };
-    use crate::model::Rev;
 
     fn test_gmail(http: &HttpClient, sched: &Scheduler) -> Arc<Gmail> {
         let oauth = OAuthConfig {
@@ -572,7 +547,7 @@ mod tests {
         let activity = Activity::new();
         let (bus, _rx) = EffectBus::new(activity.clone());
         let presence = Arc::new(Mutex::new(Presence::default()));
-        let notifier = ChangeNotifier::new(Rev(0));
+        let notifier = ChangeNotifier::new();
         let writer = Writer::start(
             &db_path,
             WriterState::new(clock.clone(), bus.clone(), presence, notifier.clone()),
@@ -585,23 +560,28 @@ mod tests {
         let network = Network::new(
             "http://127.0.0.1:1",
             http.clone(),
-            bus,
-            notifier,
+            bus.clone(),
+            notifier.clone(),
             clock.clone(),
             activity.clone(),
         );
         let tasks = Tasks::new(activity.clone());
+        let env = Arc::new(SyncEnv {
+            pool,
+            writer: writer.clone(),
+            clock,
+            network,
+            activity,
+            files: DraftFiles::new(dir.path()),
+            bus,
+            notifier,
+        });
         let slot = Arc::new(AccountSlot::new(
             AccountId(1),
             "a@x.test".to_owned(),
             Some(test_gmail(&http, &sched)),
-            network,
             tasks.clone(),
-            writer.clone(),
-            pool,
-            clock,
-            activity,
-            DraftFiles::new(dir.path()),
+            env,
         ));
         TestSlotFixture {
             _dir: dir,

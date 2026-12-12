@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::model::{
-    AccountId, Addr, AttachmentId, DraftId, DraftKind, LabelId, MessageId, Millis, NoticeId,
-    NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId, UndoEntryId,
-    View,
+    AccountId, Addr, AttachmentId, DraftId, DraftKind, EventSeq, LabelId, MessageId, Millis,
+    NoticeId, NoticeKind, OutboxId, OutboxState, Rev, SplitId, SplitKind, SyncStatus, ThreadId,
+    UndoEntryId, View,
 };
 
 const AVATAR_HUES: [&str; 6] = [
@@ -21,7 +21,7 @@ pub fn avatar_hue(slot: i64) -> &'static str {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LaunchInfo {
-    pub rev: Rev,
+    pub event_seq: EventSeq,
     pub debug: bool,
     pub max_attachment_bytes: u32,
 }
@@ -30,7 +30,7 @@ pub struct LaunchInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct DbChanged {
-    pub rev: Rev,
+    pub seq: EventSeq,
     pub app: bool,
     #[ts(type = "number[]")]
     pub accounts: Vec<AccountId>,

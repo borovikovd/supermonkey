@@ -191,9 +191,9 @@ struct IdleQuery {
 
 async fn wait_idle(State(state): State<Arc<ServerState>>, Query(q): Query<IdleQuery>) -> Response {
     let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(10_000));
-    let (rev, sign_ins, held) = state.wait_idle(timeout).await;
+    let (event_seq, sign_ins, held) = state.wait_idle(timeout).await;
     Json(json!({
-        "rev": rev,
+        "eventSeq": event_seq,
         "signIns": sign_ins,
         "held": held,
     }))

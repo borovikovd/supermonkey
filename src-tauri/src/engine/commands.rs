@@ -100,7 +100,7 @@ impl Core {
         .await?;
         let max_attachment_bytes = u32::try_from(MAX_ATTACHMENT_BYTES).unwrap_or(u32::MAX);
         Ok(LaunchInfo {
-            rev: self.notifier.latest_rev(),
+            event_seq: self.notifier.latest_seq(),
             debug: cfg!(debug_assertions),
             max_attachment_bytes,
         })
@@ -161,10 +161,10 @@ impl Core {
 
     pub async fn open_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
         let mut guard = DraftOpenGuard::enter(&self.presence, draft.clone());
-        let rev = self.notifier.latest_rev();
         let lookup = draft.clone();
         let (rec_info, state) = self
             .read_ui(move |db| {
+                let rev = db.rev()?;
                 let rec = db.draft(&lookup)?;
                 let needs_thread = rec
                     .as_ref()
@@ -194,9 +194,7 @@ impl Core {
     }
 
     pub async fn get_draft(&self, draft: DraftId) -> Result<DraftState, CoreError> {
-        let rev = self.notifier.latest_rev();
-        self.read_ui(move |db| Ok(project_draft(db, draft, rev)?))
-            .await
+        self.read_ui(move |db| Ok(project_draft(db, draft)?)).await
     }
 
     pub async fn apply_thread_action(

@@ -13,7 +13,7 @@ use crate::gmail::{
     HttpClient, OAuthConfig, Priority as GmailPriority, QuotaConfig, Scheduler, TokenFile,
 };
 use crate::model::ipc::{CommandError, ErrorKind};
-use crate::model::{AccountId, Rev, SettingKey, SplitId, ThreadId};
+use crate::model::{AccountId, EventSeq, SettingKey, SplitId, ThreadId};
 
 use super::actions;
 use super::events::{Effect, EffectBus, NewMailAlert};
@@ -23,8 +23,8 @@ use super::network::Network;
 use super::notify::{NotificationTracker, refresh_badge};
 use super::runtime::{Activity, Busy, Clock, Kick, Tasks};
 use super::snooze::{next_snooze, run_snooze_loop, wake_due_snoozes};
-use super::sync::AccountManager;
 use super::sync::drafts::{download_carried_draft_attachments, reload_single_draft_from_gmail};
+use super::sync::{AccountManager, GmailEnv};
 use super::writer_state::{ChangeNotifier, ChangeSink, Presence, WriterState};
 
 const READ_POOL_SIZE: usize = 4;
@@ -147,6 +147,23 @@ pub struct CoreConfig {
     pub clock: Clock,
 }
 
+pub(crate) struct SyncEnv {
+    pub(crate) pool: Arc<ReadPool>,
+    pub(crate) writer: Writer<WriterState>,
+    pub(crate) clock: Clock,
+    pub(crate) network: Network,
+    pub(crate) activity: Activity,
+    pub(crate) files: DraftFiles,
+    pub(crate) bus: EffectBus,
+    pub(crate) notifier: ChangeNotifier,
+}
+
+impl std::fmt::Debug for SyncEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncEnv").finish_non_exhaustive()
+    }
+}
+
 pub struct Core {
     pub(super) data_dir: PathBuf,
     pub(super) http: HttpClient,
@@ -161,6 +178,7 @@ pub struct Core {
     pub(super) network: Network,
     notifications: NotificationTracker,
     snooze_kick: Kick,
+    badge_kick: Kick,
     pub(super) platform: Box<dyn Platform>,
     pub(super) presence: Arc<Mutex<Presence>>,
     pub(super) notifier: ChangeNotifier,
@@ -191,11 +209,10 @@ impl Core {
         let presence = Arc::new(Mutex::new(Presence::default()));
 
         let opened = OpenedWriter::open(&db_path)?;
-        let rev = opened.rev();
 
         let pool_size = NonZeroUsize::new(READ_POOL_SIZE).unwrap_or(NonZeroUsize::MIN);
         let pool = Arc::new(ReadPool::open(&db_path, pool_size)?);
-        let notifier = ChangeNotifier::new(rev);
+        let notifier = ChangeNotifier::new();
 
         let writer_state = WriterState::new(
             config.clock.clone(),
@@ -221,28 +238,28 @@ impl Core {
             activity.clone(),
         );
 
+        let env = Arc::new(SyncEnv {
+            pool: Arc::clone(&pool),
+            writer: writer.clone(),
+            clock: config.clock.clone(),
+            network: network.clone(),
+            activity: activity.clone(),
+            files: files.clone(),
+            bus: bus.clone(),
+            notifier: notifier.clone(),
+        });
         let accounts = AccountManager::new(
-            http.clone(),
-            config.gmail_base_url,
-            config.oauth,
-            tokens,
-            scheduler,
-            Arc::clone(&pool),
-            writer.clone(),
-            config.clock.clone(),
-            network.clone(),
-            activity.clone(),
-            files.clone(),
+            GmailEnv {
+                http: http.clone(),
+                base_url: config.gmail_base_url,
+                oauth: config.oauth,
+                tokens,
+                scheduler,
+            },
+            Arc::clone(&env),
             tasks.child(),
         );
-        let listings = ListingManager::new(
-            accounts.clone(),
-            notifier.clone(),
-            config.clock.clone(),
-            network.clone(),
-            activity.clone(),
-            tasks.child(),
-        );
+        let listings = ListingManager::new(accounts.clone(), env, tasks.child());
 
         Ok(Arc::new(Self {
             data_dir: config.data_dir,
@@ -258,6 +275,7 @@ impl Core {
             network,
             notifications: NotificationTracker::new(),
             snooze_kick: Kick::new(),
+            badge_kick: Kick::new(),
             platform,
             presence,
             notifier,
@@ -271,8 +289,8 @@ impl Core {
     }
 
     #[must_use]
-    pub fn latest_rev(&self) -> Rev {
-        self.notifier.latest_rev()
+    pub fn latest_event_seq(&self) -> EventSeq {
+        self.notifier.latest_seq()
     }
 
     async fn sweep_crashed_drafts(&self) {
@@ -333,6 +351,12 @@ impl Core {
                 run_effect_loop(core, rx, cancel).await;
             });
         }
+
+        let badge_core = Arc::clone(self);
+        let badge_cancel = self.tasks.token();
+        self.tasks.spawn(async move {
+            run_badge_loop(badge_core, badge_cancel).await;
+        });
 
         let initial_snooze = next_snooze(&self.pool).await;
         let snooze_cancel = self.tasks.token();
@@ -414,6 +438,16 @@ impl Core {
     }
 }
 
+async fn run_badge_loop(core: Arc<Core>, cancel: tokio_util::sync::CancellationToken) {
+    loop {
+        let Some(guard) = core.badge_kick.wait(&core.activity, &cancel).await else {
+            return;
+        };
+        refresh_badge(&core.pool, core.platform.as_ref()).await;
+        drop(guard);
+    }
+}
+
 async fn run_effect_loop(
     core: Arc<Core>,
     mut rx: mpsc::UnboundedReceiver<(Effect, Busy)>,
@@ -429,51 +463,41 @@ async fn run_effect_loop(
             }
         };
         let (effect, busy) = item;
-        handle_effect(&core, effect).await;
-        drop(busy);
+        handle_effect(&core, effect, busy);
     }
 }
 
-async fn handle_effect(core: &Arc<Core>, effect: Effect) {
+fn spawn_effect<F, Fut>(core: &Arc<Core>, busy: Busy, run: F)
+where
+    F: FnOnce(Arc<Core>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let fut = run(Arc::clone(core));
+    core.tasks.spawn(async move {
+        let _busy = busy;
+        fut.await;
+    });
+}
+
+fn spawn_file_cleanup<F>(core: &Arc<Core>, busy: Busy, what: &'static str, job: F)
+where
+    F: FnOnce(&DraftFiles) + Send + 'static,
+{
+    spawn_effect(core, busy, move |c| async move {
+        let files = c.files.clone();
+        log_err(what, tokio::task::spawn_blocking(move || job(&files)).await);
+    });
+}
+
+fn handle_effect(core: &Arc<Core>, effect: Effect, busy: Busy) {
     match effect {
         Effect::KickOps(account) => core.accounts.kick_ops(account),
         Effect::KickOutbox(account) => core.accounts.kick_outbox(account),
         Effect::KickSnooze => core.snooze_kick.wake(&core.activity),
-        Effect::RefreshBadge => refresh_badge(&core.pool, core.platform.as_ref()).await,
-        Effect::OpenConversation { account, thread } => {
-            core.accounts.open_conversation(account, thread).await;
-        }
+        Effect::RefreshBadge => core.badge_kick.wake(&core.activity),
         Effect::CancelAccountListings(account) => core.listings.cancel_account(account),
-        Effect::FetchWatchedBodies => fetch_watched_bodies(core).await,
-        Effect::NetworkChanged { online: true } => {
-            core.accounts.on_online();
-            fetch_watched_bodies(core).await;
-        }
         Effect::NetworkChanged { online: false } => core.accounts.on_offline(),
-        Effect::RemoveAccount { account, email } => {
-            core.accounts.remove_account(account, email);
-        }
-        Effect::RemoveDraftFiles(draft) => {
-            let files = core.files.clone();
-            log_err(
-                "join remove draft files",
-                tokio::task::spawn_blocking(move || files.remove_draft_dir(&draft)).await,
-            );
-        }
-        Effect::RemoveDraftFilePaths { draft, paths } => {
-            let files = core.files.clone();
-            log_err(
-                "join remove draft file paths",
-                tokio::task::spawn_blocking(move || files.remove_draft_files(&draft, &paths)).await,
-            );
-        }
-        Effect::RemoveAttachmentFiles(paths) => {
-            let files = core.files.clone();
-            log_err(
-                "join remove attachment files",
-                tokio::task::spawn_blocking(move || files.remove_attachment_files(&paths)).await,
-            );
-        }
+        Effect::RemoveAccount { account, email } => core.accounts.remove_account(account, email),
         Effect::EnsureDraftAttachments { account, draft } => {
             spawn_ensure_attachments(core, account, draft);
         }
@@ -482,11 +506,46 @@ async fn handle_effect(core: &Arc<Core>, effect: Effect) {
             draft,
             gmail_draft_id,
         } => spawn_reload_draft(core, account, draft, gmail_draft_id),
+        Effect::OpenConversation { account, thread } => {
+            spawn_effect(core, busy, move |c| async move {
+                c.accounts.open_conversation(account, thread).await;
+            });
+        }
+        Effect::FetchWatchedBodies => {
+            spawn_effect(core, busy, |c| async move {
+                fetch_watched_bodies(&c).await;
+            });
+        }
+        Effect::NetworkChanged { online: true } => {
+            core.accounts.on_online();
+            spawn_effect(core, busy, |c| async move {
+                fetch_watched_bodies(&c).await;
+            });
+        }
+        Effect::RemoveDraftFiles(draft) => {
+            spawn_file_cleanup(core, busy, "join remove draft files", move |files| {
+                files.remove_draft_dir(&draft);
+            });
+        }
+        Effect::RemoveDraftFilePaths { draft, paths } => {
+            spawn_file_cleanup(core, busy, "join remove draft file paths", move |files| {
+                files.remove_draft_files(&draft, &paths);
+            });
+        }
+        Effect::RemoveAttachmentFiles(paths) => {
+            spawn_file_cleanup(core, busy, "join remove attachment files", move |files| {
+                files.remove_attachment_files(&paths);
+            });
+        }
         Effect::NotifyNewMail {
             account,
             email,
             items,
-        } => dispatch_new_mail_notification(core, account, email, items).await,
+        } => {
+            spawn_effect(core, busy, move |c| async move {
+                dispatch_new_mail_notification(&c, account, email, items).await;
+            });
+        }
     }
 }
 

@@ -7,7 +7,7 @@ import { A } from "./seeds.ts";
 const two = (i: number) => String(i).padStart(2, "0");
 
 const pageRev = (app: App): Promise<number> =>
-  app.page.evaluate<number>("window.__sm.pending().rev");
+  app.page.evaluate<number>("window.__sm.pending().eventSeq");
 
 test("UIC-01 rows you just acted on never flash back during fast triage or a poll", async ({
   app,

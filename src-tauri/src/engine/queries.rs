@@ -377,11 +377,8 @@ fn project_message_summary(
     }
 }
 
-pub(crate) fn project_draft(
-    db: Db<'_>,
-    draft: DraftId,
-    rev: Rev,
-) -> Result<DraftState, StoreError> {
+pub(crate) fn project_draft(db: Db<'_>, draft: DraftId) -> Result<DraftState, StoreError> {
+    let rev = db.rev()?;
     let rec = db.draft(&draft)?;
     Ok(project_draft_record(rec, draft, rev))
 }

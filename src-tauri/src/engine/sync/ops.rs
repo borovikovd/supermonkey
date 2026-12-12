@@ -30,14 +30,14 @@ pub(super) async fn wait_kick(
 ) -> Option<Option<KickGuard>> {
     if let Some(dur) = wait.take() {
         let (outcome, guard) = kick
-            .wait_timeout(&slot.clock, dur, &slot.activity, cancel)
+            .wait_timeout(&slot.env.clock, dur, &slot.env.activity, cancel)
             .await;
         if outcome == WaitOutcome::Cancelled {
             return None;
         }
         Some(guard)
     } else {
-        kick.wait(&slot.activity, cancel).await.map(Some)
+        kick.wait(&slot.env.activity, cancel).await.map(Some)
     }
 }
 
@@ -92,6 +92,7 @@ pub(crate) async fn run_op_worker(
             }
             let acct = slot.account;
             let Some(op) = slot
+                .env
                 .pool
                 .read(move |db| db.next_op(acct, queue))
                 .await
@@ -164,7 +165,7 @@ async fn execute_modify_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> 
         return OpOutcome::Done;
     };
     let Some((add_wire, remove_wire)) =
-        resolve_wire_labels(&slot.pool, slot.account, &payload.add, &payload.remove).await
+        resolve_wire_labels(&slot.env.pool, slot.account, &payload.add, &payload.remove).await
     else {
         delete_op_now(slot, op.id).await;
         return OpOutcome::Done;

@@ -19,7 +19,7 @@ const BRIDGE = import.meta.env.DEV
   ? `http://${typeof location === "undefined" ? "127.0.0.1" : location.hostname}:1430`
   : "";
 
-const pending = { invokes: 0, signIns: 0, timers: 0, queued: 0, rev: 0 };
+const pending = { invokes: 0, signIns: 0, timers: 0, queued: 0, eventSeq: 0 };
 const SIGN_INS = new Set<CommandName>(["add_account", "sign_in_again"]);
 
 const KINDS: Record<ErrorKind, true> = {
@@ -116,11 +116,11 @@ export function later(fn: () => void, ms: number): () => void {
 
 export const pendingWork = () => ({ ...pending });
 
-export function bumpRev(rev: number) {
-  if (rev > pending.rev) pending.rev = rev;
+export function bumpEventSeq(seq: number) {
+  if (seq > pending.eventSeq) pending.eventSeq = seq;
 }
 
-export let launch: LaunchInfo = { rev: 0, debug: false, maxAttachmentBytes: Infinity };
+export let launch: LaunchInfo = { eventSeq: 0, debug: false, maxAttachmentBytes: Infinity };
 
 type QueuedOp = {
   run: () => Promise<void>;
@@ -283,7 +283,7 @@ export async function connect(): Promise<LaunchInfo> {
     source.addEventListener("open", () => location.reload());
   }
   launch = await invoke("connect", {});
-  bumpRev(launch.rev);
+  bumpEventSeq(launch.eventSeq);
   return launch;
 }
 

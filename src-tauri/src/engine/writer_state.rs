@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::{Changes, Commit, Db, Table};
 use crate::model::ipc::DbChanged;
 use crate::model::{
-    AccountId, DraftId, GmailDraftId, GmailMessageId, HistoryId, LabelId, MessageChange, Millis,
-    Rev, ThreadChange, ThreadId,
+    AccountId, DraftId, EventSeq, GmailDraftId, GmailMessageId, HistoryId, LabelId, MessageChange,
+    Millis, Rev, ThreadChange, ThreadId,
 };
 
 use super::events::{Effect, EffectBus};
@@ -50,46 +50,47 @@ pub(crate) struct ChangeNotifier {
 impl std::fmt::Debug for ChangeNotifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChangeNotifier")
-            .field("rev", &self.latest_rev())
+            .field("seq", &self.latest_seq())
             .finish_non_exhaustive()
     }
 }
 
 impl ChangeNotifier {
     #[must_use]
-    pub(crate) fn new(initial_rev: Rev) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(ChangeNotifierInner {
-                seq: AtomicI64::new(initial_rev.0),
+                seq: AtomicI64::new(0),
                 sink: Mutex::new(None),
             }),
         }
     }
 
     #[must_use]
-    pub(crate) fn latest_rev(&self) -> Rev {
-        Rev(self.inner.seq.load(Ordering::Acquire))
+    pub(crate) fn latest_seq(&self) -> EventSeq {
+        EventSeq(self.inner.seq.load(Ordering::Acquire))
     }
 
     pub(crate) fn set_sink(&self, sink: Option<ChangeSink>) {
         *self.inner.sink.lock() = sink;
     }
 
-    pub(crate) fn emit(&self, mut change: DbChanged) -> Rev {
+    pub(crate) fn emit(&self, mut change: DbChanged) -> EventSeq {
         if change.is_empty() {
-            return self.latest_rev();
+            return self.latest_seq();
         }
-        let rev = Rev(self
-            .inner
-            .seq
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1));
-        change.rev = rev;
+        let seq = EventSeq(
+            self.inner
+                .seq
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1),
+        );
+        change.seq = seq;
         let sink = self.inner.sink.lock().clone();
         if let Some(sink) = sink {
             sink.send(change);
         }
-        rev
+        seq
     }
 }
 
@@ -423,7 +424,7 @@ fn changes_to_db_changed(changes: Changes, unread_changed: bool) -> DbChanged {
     let all_threads = changes.has_any_account_table(Table::Accounts);
     let all_drafts = changes.has_any_account_table(Table::Accounts);
     DbChanged {
-        rev: Rev(0),
+        seq: EventSeq(0),
         app,
         accounts,
         lists,
@@ -448,7 +449,7 @@ mod tests {
         let db_path = dir.path().join("writer.db");
         let (bus, mut effects_rx) = EffectBus::new(Activity::new());
         let presence = Arc::new(Mutex::new(Presence::default()));
-        let notifier = ChangeNotifier::new(Rev(0));
+        let notifier = ChangeNotifier::new();
         let notifier_c = notifier.clone();
         let changes: Arc<Mutex<Vec<DbChanged>>> = Arc::new(Mutex::new(Vec::new()));
         let changes_c = Arc::clone(&changes);
@@ -517,7 +518,7 @@ mod tests {
         let db_path = dir.path().join("chatter.db");
         let (bus, mut effects_rx) = EffectBus::new(Activity::new());
         let presence = Arc::new(Mutex::new(Presence::default()));
-        let notifier = ChangeNotifier::new(Rev(0));
+        let notifier = ChangeNotifier::new();
         let changes: Arc<Mutex<Vec<DbChanged>>> = Arc::new(Mutex::new(Vec::new()));
         let changes_c = Arc::clone(&changes);
         notifier.set_sink(Some(ChangeSink::new(move |msg| {

@@ -30,7 +30,7 @@ const CONTACTS_BACKFILL_MAX: usize = 250;
 pub(crate) async fn run_sync_loop(slot: Arc<AccountSlot>, cancel: CancellationToken) {
     let mut backoff = Backoff::new();
     let mut wait: Option<Duration> = None;
-    let mut last_wall = slot.clock.now();
+    let mut last_wall = slot.env.clock.now();
     let mut backfill_queued = false;
     let mut pending_alerts: Vec<NewMailAlert> = Vec::new();
 
@@ -42,15 +42,11 @@ pub(crate) async fn run_sync_loop(slot: Arc<AccountSlot>, cancel: CancellationTo
             return;
         };
 
-        let now = slot.clock.now();
+        let now = slot.env.clock.now();
         let jumped = now.0.saturating_sub(last_wall.0) >= SLEEP_JUMP_THRESHOLD_MS;
         last_wall = now;
         if jumped {
-            slot.write_sync("kick snooze after wall clock jump", |_tx, state| {
-                state.emit(Effect::KickSnooze);
-                Ok(())
-            })
-            .await;
+            slot.env.bus.emit(Effect::KickSnooze);
         }
 
         if !slot.is_online() {
@@ -66,6 +62,7 @@ pub(crate) async fn run_sync_loop(slot: Arc<AccountSlot>, cancel: CancellationTo
 
         let acct = slot.account;
         let Some(acct_row) = slot
+            .env
             .pool
             .read(move |db| db.account(acct))
             .await
@@ -169,7 +166,8 @@ async fn threads_needing_bodies_in_scope(
         return (Vec::new(), want);
     }
     let acct = slot.account;
-    slot.pool
+    slot.env
+        .pool
         .read(move |db| {
             let scoped: Vec<(ThreadId, GmailThreadId)> = db
                 .thread_sync_states(acct)?
@@ -217,7 +215,8 @@ async fn enqueue_missing_bodies_tracked(
 
 async fn known_thread_ids(slot: &AccountSlot) -> HashSet<GmailThreadId> {
     let acct = slot.account;
-    slot.pool
+    slot.env
+        .pool
         .read(move |db| db.thread_sync_states(acct))
         .await
         .unwrap_or_default()
@@ -372,6 +371,7 @@ async fn collect_history_changes(
 
     let acct = slot.account;
     for gtid in slot
+        .env
         .pool
         .read(move |db| db.owed_threads(acct))
         .await
@@ -400,6 +400,7 @@ async fn enqueue_full_if_missing_body(
     }
     if let Some(tid) = ingest.thread_id
         && slot
+            .env
             .pool
             .read(move |db| Ok::<_, StoreError>(!db.threads_needing_bodies(&[tid])?.is_empty()))
             .await
@@ -641,6 +642,7 @@ async fn run_full_resync(
 
     let acct = slot.account;
     let mut local_by_gid: HashMap<GmailThreadId, (ThreadId, Option<HistoryId>)> = slot
+        .env
         .pool
         .read(move |db| db.thread_sync_states(acct))
         .await
@@ -740,7 +742,7 @@ async fn fetch_batch_required(
                 notify_new_mail: false,
             },
             Some(tx.clone()),
-            &slot.activity,
+            &slot.env.activity,
         );
     }
     drop(tx);

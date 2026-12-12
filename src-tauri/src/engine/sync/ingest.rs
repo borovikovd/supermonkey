@@ -123,7 +123,7 @@ pub(crate) async fn fetch_and_ingest_thread(
     gmail_tid: &GmailThreadId,
     opts: IngestOpts,
 ) -> Result<IngestResult, GmailError> {
-    let start_rev = current_rev(&slot.pool).await;
+    let start_rev = current_rev(&slot.env.pool).await;
     let wire = match gmail
         .get_thread(gmail_tid, opts.format, opts.priority)
         .await
@@ -140,12 +140,15 @@ pub(crate) async fn fetch_and_ingest_thread(
     let gid = wire.id;
     let acct = slot.account;
     let identity = slot
+        .env
         .pool
         .read(move |db| Ok::<_, StoreError>(db.account(acct)?.map(AccountRecord::into_identity)))
         .await
         .ok()
         .flatten();
-    let att_dir = opts.save_attachments.then(|| slot.files.attachments_dir());
+    let att_dir = opts
+        .save_attachments
+        .then(|| slot.env.files.attachments_dir());
     let prepared = prepare_wire_thread(
         wire.messages,
         identity.as_ref(),
@@ -158,6 +161,7 @@ pub(crate) async fn fetch_and_ingest_thread(
 
     let acct = slot.account;
     let outcome = slot
+        .env
         .writer
         .call(StorePriority::Sync, move |tx, state| {
             commit_ingested_thread(
@@ -228,7 +232,7 @@ async fn prepare_wire_thread(
             let rendered = parsed
                 .raw_body
                 .render(&cids, is_forward_subject(&parsed.headers.subject));
-            let now = slot.clock.now();
+            let now = slot.env.clock.now();
             let mut attachments = Vec::with_capacity(parsed.parts.len());
             for p in parsed.parts {
                 let local_path = if !p.is_inline

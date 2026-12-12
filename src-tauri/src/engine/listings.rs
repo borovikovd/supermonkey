@@ -14,12 +14,11 @@ use crate::model::ipc::{DbChanged, ListQuery};
 use crate::model::query::{Query, gmail_query};
 use crate::model::{AccountId, GmailListing, GmailThreadId, PageToken, SystemLabel, ThreadId};
 
-use super::network::Network;
-use super::runtime::{Activity, Clock, Tasks};
+use super::core::SyncEnv;
+use super::runtime::Tasks;
 use super::sync::AccountManager;
 use super::sync::ingest::{IngestOpts, fetch_and_ingest_thread};
 use super::sync::worker::AccountSlot;
-use super::writer_state::ChangeNotifier;
 
 const LISTING_PAGE_SIZE: u32 = 15;
 const LISTING_FETCH_CONCURRENCY: usize = 4;
@@ -47,10 +46,7 @@ pub(crate) struct ListingManager {
 
 struct ListingInner {
     accounts: AccountManager,
-    notifier: ChangeNotifier,
-    clock: Clock,
-    network: Network,
-    activity: Activity,
+    env: Arc<SyncEnv>,
     tasks: Tasks,
     active: Mutex<HashMap<ListQuery, ActiveListing>>,
 }
@@ -62,26 +58,12 @@ impl std::fmt::Debug for ListingManager {
 }
 
 impl ListingManager {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "listing manager coordinates Gmail pagination, change notifications, clock debounce, and network state"
-    )]
     #[must_use]
-    pub(crate) fn new(
-        accounts: AccountManager,
-        notifier: ChangeNotifier,
-        clock: Clock,
-        network: Network,
-        activity: Activity,
-        tasks: Tasks,
-    ) -> Self {
+    pub(crate) fn new(accounts: AccountManager, env: Arc<SyncEnv>, tasks: Tasks) -> Self {
         Self {
             inner: Arc::new(ListingInner {
                 accounts,
-                notifier,
-                clock,
-                network,
-                activity,
+                env,
                 tasks,
                 active: Mutex::new(HashMap::new()),
             }),
@@ -156,7 +138,7 @@ impl ListingManager {
             }
         });
         if changed {
-            let _rev = self.inner.notifier.emit(DbChanged {
+            let _seq = self.inner.env.notifier.emit(DbChanged {
                 lists: vec![account],
                 ..DbChanged::default()
             });
@@ -187,7 +169,7 @@ fn mutate_listing(
         map.get_mut(key).is_some_and(update)
     };
     if changed {
-        let _rev = inner.notifier.emit(DbChanged {
+        let _seq = inner.env.notifier.emit(DbChanged {
             lists: vec![account],
             ..DbChanged::default()
         });
@@ -223,7 +205,7 @@ async fn run_listing(
 ) {
     let remote_query = match &key {
         ListQuery::Search { query, .. } => {
-            let sleep = inner.clock.sleep(SEARCH_DEBOUNCE);
+            let sleep = inner.env.clock.sleep(SEARCH_DEBOUNCE);
             tokio::pin!(sleep);
             tokio::select! {
                 biased;
@@ -235,7 +217,7 @@ async fn run_listing(
                 set_listing_flags(&inner, &key, account, false, false);
                 return;
             }
-            let parsed = Query::parse_search(query, &inner.clock.local_now());
+            let parsed = Query::parse_search(query, &inner.env.clock.local_now());
             RemoteQuery::Search {
                 q: gmail_q,
                 include_spam_trash: parsed.looks_in_trash(),
@@ -248,14 +230,14 @@ async fn run_listing(
     };
 
     let mut page_token: Option<PageToken> = None;
-    let mut online_rx = inner.network.subscribe();
+    let mut online_rx = inner.env.network.subscribe();
     let mut backoff = Backoff::new();
 
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        if !inner.network.is_online() {
+        if !inner.env.network.is_online() {
             set_listing_flags(&inner, &key, account, false, page_token.is_some());
             if !wait_for_online(&mut online_rx, &cancel).await {
                 return;
@@ -271,7 +253,7 @@ async fn run_listing(
             return;
         };
 
-        let busy = inner.activity.enter();
+        let busy = inner.env.activity.enter();
         set_listing_flags(&inner, &key, account, true, page_token.is_some());
 
         let Some(loaded) = cancel
@@ -292,8 +274,8 @@ async fn run_listing(
                 slot.mark_auth_failed(grant_gen).await;
                 return;
             }
-            Err(err) if err.outcome == Outcome::Offline || !inner.network.is_online() => {
-                inner.network.lost_if_unreachable(&err);
+            Err(err) if err.outcome == Outcome::Offline || !inner.env.network.is_online() => {
+                inner.env.network.lost_if_unreachable(&err);
                 set_listing_flags(&inner, &key, account, false, page_token.is_some());
                 drop(busy);
                 if !wait_for_online(&mut online_rx, &cancel).await {
@@ -303,7 +285,7 @@ async fn run_listing(
             }
             Err(err) if err.is_transient() => {
                 drop(busy);
-                let pause = inner.clock.sleep(backoff.next_delay(err.retry_after()));
+                let pause = inner.env.clock.sleep(backoff.next_delay(err.retry_after()));
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
@@ -462,10 +444,11 @@ async fn load_listing_page(
     query: &RemoteQuery,
     page_token: Option<&PageToken>,
 ) -> Result<LoadedPage, GmailError> {
-    let page = fetch_listing_page(gmail, &slot.pool, slot.account, query, page_token).await?;
+    let page = fetch_listing_page(gmail, &slot.env.pool, slot.account, query, page_token).await?;
     let acct = slot.account;
     let ids: Vec<GmailThreadId> = page.threads.into_iter().map(|t| t.id).collect();
     let (mut resolved, missing) = slot
+        .env
         .pool
         .read(move |db| {
             let mut resolved = vec![None; ids.len()];

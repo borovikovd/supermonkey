@@ -1154,3 +1154,53 @@ async fn listing_page_fetches_uncached_threads_concurrently_in_page_order() {
 
     core.stop().await;
 }
+
+#[tokio::test]
+async fn event_seq_and_db_rev_stay_separate_for_missing_draft_reads() {
+    use supermonkey_lib::model::{DraftId, EventSeq};
+
+    let (_dir, core, _changes) = open_test_core(Millis(1_000_000)).await;
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "Db carries a lifetime so a closure is needed for ReadPool::with HRTB"
+    )]
+    let read_rev = || core.read_pool().with(|db| db.rev()).unwrap();
+
+    let initial_db_rev = read_rev();
+    let initial_seq = core.latest_event_seq();
+    assert_eq!(initial_seq, EventSeq(0), "event seq starts at 0");
+
+    core.probe_network().await;
+    let after_seq = core.latest_event_seq();
+    assert!(
+        after_seq > initial_seq,
+        "non-DB network transition advances EventSeq"
+    );
+    let after_db_rev = read_rev();
+    assert_eq!(
+        after_db_rev, initial_db_rev,
+        "non-DB network transition leaves SQLite meta.rev unchanged"
+    );
+
+    let missing = core
+        .get_draft(DraftId("missing-draft".to_owned()))
+        .await
+        .unwrap();
+    assert!(missing.gone);
+    assert_eq!(
+        missing.rev, initial_db_rev,
+        "missing draft reports SQLite meta.rev, not EventSeq"
+    );
+
+    let opened = core
+        .open_draft(DraftId("missing-draft".to_owned()))
+        .await
+        .unwrap();
+    assert!(opened.gone);
+    assert_eq!(
+        opened.rev, initial_db_rev,
+        "open_draft for missing draft reports SQLite meta.rev, not EventSeq"
+    );
+
+    core.stop().await;
+}

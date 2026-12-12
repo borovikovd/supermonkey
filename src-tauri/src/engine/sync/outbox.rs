@@ -15,7 +15,8 @@ use super::worker::AccountSlot;
 
 async fn ready_outbox_rows(slot: &AccountSlot) -> Vec<OutboxRecord> {
     let acct = slot.account;
-    slot.pool
+    slot.env
+        .pool
         .read(move |db| {
             let all = db.outbox_unsent(acct)?;
             let mut ready = Vec::with_capacity(all.len());
@@ -56,7 +57,7 @@ pub(crate) async fn run_outbox(slot: Arc<AccountSlot>, cancel: CancellationToken
                 break;
             }
 
-            let now = slot.clock.now();
+            let now = slot.env.clock.now();
             let Some(idx) = rows
                 .iter()
                 .position(|r| r.item.state == OutboxState::Sending)
@@ -189,7 +190,8 @@ async fn upload_outbox_draft(
 }
 
 async fn is_undo_requested(slot: &AccountSlot, outbox_id: OutboxId) -> bool {
-    slot.pool
+    slot.env
+        .pool
         .read(move |db| {
             Ok::<_, StoreError>(
                 db.outbox_row(outbox_id)?

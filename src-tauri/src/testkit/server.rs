@@ -204,7 +204,7 @@ impl ServerState {
                 })
                 .await
                 .is_ok();
-            let rev = core.latest_rev().0;
+            let seq = core.latest_event_seq().0;
             let held = self.fake.held();
             let in_flight = self.fake.in_flight();
             let busy = core.activity().busy_count();
@@ -225,7 +225,7 @@ impl ServerState {
                     })
                     .await
                     .is_ok();
-                let rev2 = core.latest_rev().0;
+                let seq2 = core.latest_event_seq().0;
                 let held2 = self.fake.held();
                 let in_flight2 = self.fake.in_flight();
                 let busy2 = core.activity().busy_count();
@@ -234,8 +234,8 @@ impl ServerState {
                 } else {
                     in_flight2 == held2 && busy2 <= held2
                 };
-                if still_idle && rev2 == rev {
-                    return (rev2, core.activity().sign_in_count(), held2);
+                if still_idle && seq2 == seq {
+                    return (seq2, core.activity().sign_in_count(), held2);
                 }
                 last_snap = None;
                 stable_ticks = 0;
@@ -244,11 +244,11 @@ impl ServerState {
 
             if held > 0 && in_flight == held {
                 let reqs = self.fake.requests().len();
-                let snap = (rev, busy, held, in_flight, reqs);
+                let snap = (seq, busy, held, in_flight, reqs);
                 if last_snap == Some(snap) {
                     stable_ticks = stable_ticks.saturating_add(1);
                     if stable_ticks >= 3 {
-                        return (rev, sign_ins, held);
+                        return (seq, sign_ins, held);
                     }
                 } else {
                     last_snap = Some(snap);
@@ -261,7 +261,7 @@ impl ServerState {
 
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return (rev, sign_ins, held);
+                return (seq, sign_ins, held);
             }
             let step = (deadline - now).min(Duration::from_millis(5));
             if held == 0 {

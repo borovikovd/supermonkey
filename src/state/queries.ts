@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import {
-  bumpRev,
+  bumpEventSeq,
   closeConversation,
   connect,
   fetchRows,
@@ -271,17 +271,16 @@ function refreshChangedDraftRows(change: DbChanged) {
 }
 
 function handleDbChanged(change: DbChanged) {
-  bumpRev(change.rev);
-  useQueries.setState((s) => (change.rev > s.rev ? { rev: change.rev } : s));
-  const resyncAll = change.rev === 0 && change.app;
+  bumpEventSeq(change.seq);
+  useQueries.setState((s) => (change.seq > s.eventSeq ? { eventSeq: change.seq } : s));
   if (change.app) refreshApp();
-  for (const a of resyncAll ? watchedAccounts.keys() : change.accounts) {
+  for (const a of change.accounts) {
     if (watchedAccounts.has(a)) refreshAccount(a);
   }
-  if (resyncAll || change.lists.length > 0) {
-    const listAccts = resyncAll ? null : new Set(change.lists);
+  if (change.lists.length > 0) {
+    const listAccts = new Set(change.lists);
     for (const [lk, entry] of watchedLists) {
-      if (!listAccts || listAccts.has(entry.query.account)) refreshList(lk, entry.query);
+      if (listAccts.has(entry.query.account)) refreshList(lk, entry.query);
     }
   }
   if (change.allThreads || change.threads.length > 0) {
@@ -300,8 +299,31 @@ function handleDbChanged(change: DbChanged) {
   }
 }
 
+function handleResyncAll() {
+  refreshApp();
+  for (const a of watchedAccounts.keys()) refreshAccount(a);
+  for (const [lk, entry] of watchedLists) refreshList(lk, entry.query);
+  const all: DbChanged = {
+    seq: 0,
+    app: true,
+    accounts: [],
+    lists: [],
+    threads: [],
+    drafts: [],
+    allThreads: true,
+    allDrafts: true,
+  };
+  refreshChangedRows(all);
+  for (const [ck, entry] of watchedConvs) {
+    refreshConv(ck, entry.thread, entry.trashMode, entry.openRefs > 0);
+  }
+  refreshChangedDraftRows(all);
+  for (const d of watchedDrafts) refreshDraft(d);
+}
+
 export async function startSession() {
   onEvent("db-changed", handleDbChanged);
+  onEvent("resync-all", handleResyncAll);
   await connect();
   refreshApp();
 }

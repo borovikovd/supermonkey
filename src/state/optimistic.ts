@@ -51,7 +51,7 @@ export type PendingOp = PendingOpInput & {
 export type Removal = { listKey: string; key: string; after: string | null };
 
 export type QueryState = {
-  rev: number;
+  eventSeq: number;
   app: AppState | null;
   accounts: Record<number, AccountSummary>;
   lists: Record<string, CachedList>;
@@ -65,7 +65,7 @@ export type QueryState = {
 export type ListView = { ids: ListEntry[]; rows: Record<string, ListRow> };
 
 export const emptyQueries = (): QueryState => ({
-  rev: 0,
+  eventSeq: 0,
   app: null,
   accounts: {},
   lists: {},
