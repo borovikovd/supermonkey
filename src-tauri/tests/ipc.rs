@@ -53,63 +53,6 @@ impl Host for StubHost {
     fn exit(&self) {}
 }
 
-const fn command_variant_tag(cmd: &Command) -> &'static str {
-    match cmd {
-        Command::Connect {} => "connect",
-        Command::GetAppState {} => "get_app_state",
-        Command::GetAccountSummary { .. } => "get_account_summary",
-        Command::GetList { .. } => "get_list",
-        Command::WatchListing { .. } => "watch_listing",
-        Command::UnwatchListing { .. } => "unwatch_listing",
-        Command::MoreResults { .. } => "more_results",
-        Command::GetConversation { .. } => "get_conversation",
-        Command::CloseConversation { .. } => "close_conversation",
-        Command::OpenDraft { .. } => "open_draft",
-        Command::GetDraft { .. } => "get_draft",
-        Command::FetchRows { .. } => "fetch_rows",
-        Command::GetBodies { .. } => "get_bodies",
-        Command::Autocomplete { .. } => "autocomplete",
-        Command::SnoozeOptions { .. } => "snooze_options",
-        Command::MarkDone { .. } => "mark_done",
-        Command::ReturnToInbox { .. } => "return_to_inbox",
-        Command::TrashThreads { .. } => "trash_threads",
-        Command::SpamThreads { .. } => "spam_threads",
-        Command::SnoozeThreads { .. } => "snooze_threads",
-        Command::MarkRead { .. } => "mark_read",
-        Command::MarkReadOnOpen { .. } => "mark_read_on_open",
-        Command::MarkUnread { .. } => "mark_unread",
-        Command::StarThreads { .. } => "star_threads",
-        Command::UnstarThreads { .. } => "unstar_threads",
-        Command::AddLabel { .. } => "add_label",
-        Command::RemoveLabel { .. } => "remove_label",
-        Command::RemoveFromView { .. } => "remove_from_view",
-        Command::CreateLabel { .. } => "create_label",
-        Command::Undo { .. } => "undo",
-        Command::SaveDraft { .. } => "save_draft",
-        Command::CloseComposer { .. } => "close_composer",
-        Command::SendDraft { .. } => "send_draft",
-        Command::DiscardDraft { .. } => "discard_draft",
-        Command::CloseToast { .. } => "close_toast",
-        Command::AckNotice { .. } => "ack_notice",
-        Command::SetSetting { .. } => "set_setting",
-        Command::PinSplit { .. } => "pin_split",
-        Command::SaveSplits { .. } => "save_splits",
-        Command::RemoveAccount { .. } => "remove_account",
-        Command::AddAccount {} => "add_account",
-        Command::SignInAgain { .. } => "sign_in_again",
-        Command::AddAttachment { .. } => "add_attachment",
-        Command::OpenAttachment { .. } => "open_attachment",
-        Command::OpenUrl { .. } => "open_url",
-        Command::Unsubscribe { .. } => "unsubscribe",
-        Command::Block { .. } => "block",
-        Command::BlockedSenders { .. } => "blocked_senders",
-        Command::Unblock { .. } => "unblock",
-        Command::SenderThreads { .. } => "sender_threads",
-        Command::QuitNow {} => "quit_now",
-        Command::PerfReport { .. } => "perf_report",
-    }
-}
-
 fn seed_db(db_path: &Path) -> (AccountId, ThreadId, MessageId, SplitId) {
     with_write_tx(db_path, |tx| {
         let acct = tx.create_account("ana@acme.test", "Ana Ames")?;
@@ -482,7 +425,7 @@ fn assert_command_ipc(
     cmd: &Command,
     expect_ok: bool,
 ) -> &'static str {
-    let tag = command_variant_tag(cmd);
+    let tag = cmd.tag();
     let serialized = serde_json::to_value(cmd).expect("serialize Command");
     let name = serialized["command"]
         .as_str()
@@ -496,11 +439,7 @@ fn assert_command_ipc(
         "Command::parse failed for {name}: {parsed:?}"
     );
     if let Ok(parsed) = parsed {
-        assert_eq!(
-            command_variant_tag(&parsed),
-            tag,
-            "Command::parse round-tripped {name}"
-        );
+        assert_eq!(parsed.tag(), tag, "Command::parse round-tripped {name}");
     }
 
     let response = get_ipc_response(

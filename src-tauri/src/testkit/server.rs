@@ -387,16 +387,12 @@ impl Host for TestHost {
     }
 
     fn emit(&self, event: AppEvent) {
-        if !matches!(event, AppEvent::DbChanged(_))
-            && let Ok((name, _)) = event.clone().parts()
-        {
-            self.state
-                .recorded
-                .lock()
-                .events
-                .push(RecordedEvent { event: name });
+        if !matches!(event, AppEvent::DbChanged(_)) {
+            self.state.recorded.lock().events.push(RecordedEvent {
+                event: event.name().to_owned(),
+            });
         }
-        self.state.events.emit(event);
+        self.state.events.emit(&event);
     }
 
     fn exit(&self) {

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter as _, Manager as _, Runtime};
 use tauri_plugin_notification::NotificationExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -9,6 +10,13 @@ use crate::host::session::Host;
 #[cfg(feature = "web")]
 use crate::host::web::WebEvents;
 use crate::model::ipc::AppEvent;
+use crate::model::{AccountId, ThreadId};
+
+#[derive(Clone, Serialize)]
+struct NotificationOpenPayload {
+    account: AccountId,
+    thread: Option<ThreadId>,
+}
 
 pub(super) struct TauriPlatform<R: Runtime> {
     app: AppHandle<R>,
@@ -104,11 +112,17 @@ impl<R: Runtime> Host for TauriHost<R> {
     fn emit(&self, event: AppEvent) {
         #[cfg(feature = "web")]
         if let Some(web) = &self.web_events {
-            web.emit(event.clone());
+            web.emit(&event);
         }
-        if let Ok((name, payload)) = event.parts() {
-            log_err("emit tauri event", self.app.emit(&name, payload));
-        }
+        let name = event.name();
+        let res = match event {
+            AppEvent::DbChanged(payload) => self.app.emit(name, payload),
+            AppEvent::NotificationOpen { account, thread } => self
+                .app
+                .emit(name, NotificationOpenPayload { account, thread }),
+            AppEvent::QuitRequested | AppEvent::ResyncAll => self.app.emit(name, ()),
+        };
+        log_err("emit tauri event", res);
     }
 
     fn exit(&self) {

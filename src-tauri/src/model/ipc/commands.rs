@@ -54,7 +54,7 @@ impl_ts_primitive!("string": DraftId, LabelId);
 
 macro_rules! commands {
     ($(
-        $command:ident { $($(#[$attr:meta])* $arg:ident: $ty:ty),* $(,)? } -> $reply:ty;
+        $tag:ident => $command:ident { $($(#[$attr:meta])* $arg:ident: $ty:ty),* $(,)? } -> $reply:ty;
     )+) => {
         #[derive(Serialize, Deserialize, TS)]
         #[serde(tag = "command", content = "args", rename_all = "snake_case")]
@@ -77,6 +77,15 @@ macro_rules! commands {
             )+
         }
 
+        impl Command {
+            #[must_use]
+            pub const fn tag(&self) -> &'static str {
+                match self {
+                    $(Self::$command { .. } => stringify!($tag),)+
+                }
+            }
+        }
+
         impl fmt::Debug for Command {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(match self {
@@ -96,153 +105,153 @@ macro_rules! commands {
 }
 
 commands! {
-    Connect {} -> LaunchInfo;
-    GetAppState {} -> AppState;
-    GetAccountSummary { account: AccountId } -> Option<AccountSummary>;
-    GetList { key: ListQuery } -> ListSnapshot;
-    WatchListing { key: ListQuery } -> ();
-    UnwatchListing { key: ListQuery } -> ();
-    MoreResults { key: ListQuery } -> ();
-    GetConversation {
+    connect => Connect {} -> LaunchInfo;
+    get_app_state => GetAppState {} -> AppState;
+    get_account_summary => GetAccountSummary { account: AccountId } -> Option<AccountSummary>;
+    get_list => GetList { key: ListQuery } -> ListSnapshot;
+    watch_listing => WatchListing { key: ListQuery } -> ();
+    unwatch_listing => UnwatchListing { key: ListQuery } -> ();
+    more_results => MoreResults { key: ListQuery } -> ();
+    get_conversation => GetConversation {
         thread: ThreadId,
         trash_mode: bool,
         open: bool,
     } -> ConversationData;
-    CloseConversation {
+    close_conversation => CloseConversation {
         thread: ThreadId,
         open: bool,
     } -> ();
-    OpenDraft { draft: DraftId } -> DraftState;
-    GetDraft { draft: DraftId } -> DraftState;
-    FetchRows {
+    open_draft => OpenDraft { draft: DraftId } -> DraftState;
+    get_draft => GetDraft { draft: DraftId } -> DraftState;
+    fetch_rows => FetchRows {
         drafts: bool,
         keys: Vec<String>,
     } -> Vec<ListRow>;
-    GetBodies { ids: Vec<MessageId> } -> Vec<MessageBody>;
-    Autocomplete {
+    get_bodies => GetBodies { ids: Vec<MessageId> } -> Vec<MessageBody>;
+    autocomplete => Autocomplete {
         account: AccountId,
         query: String,
     } -> Vec<ContactSuggestion>;
-    SnoozeOptions { text: String } -> Vec<SnoozeChoice>;
-    MarkDone {
+    snooze_options => SnoozeOptions { text: String } -> Vec<SnoozeChoice>;
+    mark_done => MarkDone {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    ReturnToInbox {
+    return_to_inbox => ReturnToInbox {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    TrashThreads {
+    trash_threads => TrashThreads {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    SpamThreads {
+    spam_threads => SpamThreads {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    SnoozeThreads {
+    snooze_threads => SnoozeThreads {
         account: AccountId,
         threads: Vec<ThreadId>,
         until: Millis,
     } -> ActionOutcome;
-    MarkRead {
+    mark_read => MarkRead {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    MarkReadOnOpen {
+    mark_read_on_open => MarkReadOnOpen {
         account: AccountId,
         thread: ThreadId,
     } -> ActionOutcome;
-    MarkUnread {
+    mark_unread => MarkUnread {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    StarThreads {
+    star_threads => StarThreads {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    UnstarThreads {
+    unstar_threads => UnstarThreads {
         account: AccountId,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    AddLabel {
-        account: AccountId,
-        threads: Vec<ThreadId>,
-        label: LabelId,
-    } -> ActionOutcome;
-    RemoveLabel {
+    add_label => AddLabel {
         account: AccountId,
         threads: Vec<ThreadId>,
         label: LabelId,
     } -> ActionOutcome;
-    RemoveFromView {
+    remove_label => RemoveLabel {
+        account: AccountId,
+        threads: Vec<ThreadId>,
+        label: LabelId,
+    } -> ActionOutcome;
+    remove_from_view => RemoveFromView {
         account: AccountId,
         threads: Vec<ThreadId>,
         view: View,
     } -> ActionOutcome;
-    CreateLabel {
+    create_label => CreateLabel {
         account: AccountId,
         id: LabelId,
         name: String,
         threads: Vec<ThreadId>,
     } -> ActionOutcome;
-    Undo {
+    undo => Undo {
         account: AccountId,
         entry: Option<UndoEntryId>,
     } -> UndoOutcome;
-    SaveDraft {
+    save_draft => SaveDraft {
         draft: DraftId,
         save: DraftSave,
     } -> ();
-    CloseComposer { draft: DraftId } -> ();
-    SendDraft { draft: DraftId } -> CommittedUndo;
-    DiscardDraft { draft: DraftId } -> Rev;
-    CloseToast { outbox: OutboxId } -> ();
-    AckNotice { notice: NoticeId } -> ();
-    SetSetting { setting: Setting } -> ();
-    PinSplit {
+    close_composer => CloseComposer { draft: DraftId } -> ();
+    send_draft => SendDraft { draft: DraftId } -> CommittedUndo;
+    discard_draft => DiscardDraft { draft: DraftId } -> Rev;
+    close_toast => CloseToast { outbox: OutboxId } -> ();
+    ack_notice => AckNotice { notice: NoticeId } -> ();
+    set_setting => SetSetting { setting: Setting } -> ();
+    pin_split => PinSplit {
         account: AccountId,
         kind: PinKind,
         value: String,
         split: SplitId,
     } -> CommittedUndo;
-    SaveSplits {
+    save_splits => SaveSplits {
         account: AccountId,
         splits: Vec<SplitInfo>,
         #[ts(type = "number[]")]
         deleted: Vec<SplitId>,
     } -> ();
-    RemoveAccount { account: AccountId } -> ();
-    AddAccount {} -> AccountId;
-    SignInAgain { account: AccountId } -> ();
-    AddAttachment {
+    remove_account => RemoveAccount { account: AccountId } -> ();
+    add_account => AddAccount {} -> AccountId;
+    sign_in_again => SignInAgain { account: AccountId } -> ();
+    add_attachment => AddAttachment {
         draft: DraftId,
         filename: String,
         mime_type: String,
         data: String,
     } -> DraftAttachment;
-    OpenAttachment { attachment: AttachmentId } -> ();
-    OpenUrl { url: String } -> ();
-    Unsubscribe {
+    open_attachment => OpenAttachment { attachment: AttachmentId } -> ();
+    open_url => OpenUrl { url: String } -> ();
+    unsubscribe => Unsubscribe {
         account: AccountId,
         thread: ThreadId,
     } -> Unsubscribed;
-    Block {
+    block => Block {
         account: AccountId,
         thread: ThreadId,
         domain: bool,
     } -> BlockResult;
-    BlockedSenders { account: AccountId } -> BlockedSenders;
-    Unblock {
+    blocked_senders => BlockedSenders { account: AccountId } -> BlockedSenders;
+    unblock => Unblock {
         account: AccountId,
         id: String,
     } -> ();
-    SenderThreads {
+    sender_threads => SenderThreads {
         account: AccountId,
         thread: ThreadId,
     } -> Vec<ThreadId>;
-    QuitNow {} -> ();
-    PerfReport {
+    quit_now => QuitNow {} -> ();
+    perf_report => PerfReport {
         action: String,
         ms: f64,
         budget: f64,
@@ -299,18 +308,33 @@ pub enum AppEvent {
     ResyncAll,
 }
 
+#[derive(Serialize)]
+struct NotificationOpenPayload {
+    account: AccountId,
+    thread: Option<ThreadId>,
+}
+
 impl AppEvent {
-    pub fn parts(self) -> Result<(String, Value), serde_json::Error> {
-        let mut event = serde_json::to_value(self)?;
-        let name = if let Some(Value::String(name)) = event.get_mut("event").map(Value::take) {
-            name
-        } else {
-            String::new()
-        };
-        let payload = event
-            .get_mut("payload")
-            .map(Value::take)
-            .unwrap_or_default();
-        Ok((name, payload))
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::DbChanged(_) => "db-changed",
+            Self::NotificationOpen { .. } => "notification-open",
+            Self::QuitRequested => "quit-requested",
+            Self::ResyncAll => "resync-all",
+        }
+    }
+
+    pub fn payload_json(&self) -> Result<String, serde_json::Error> {
+        match self {
+            Self::DbChanged(payload) => serde_json::to_string(payload),
+            Self::NotificationOpen { account, thread } => {
+                serde_json::to_string(&NotificationOpenPayload {
+                    account: *account,
+                    thread: *thread,
+                })
+            }
+            Self::QuitRequested | Self::ResyncAll => Ok("null".to_owned()),
+        }
     }
 }

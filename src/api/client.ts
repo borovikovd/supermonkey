@@ -63,14 +63,14 @@ type ArgsOf<K extends CommandName> = Extract<Command, { command: K }>["args"];
 type ReplyOf<K extends CommandName> = Extract<CommandReply, { command: K }>["reply"];
 
 async function sendInvoke<R>(command: CommandName, args: Record<string, unknown>): Promise<R> {
-  if (inTauri) {
-    return tauriInvoke<R>(command, args).catch((e: unknown) => {
-      throw commandFailed(e) ?? (e instanceof Error ? e : new Error(errorText(e)));
-    });
-  }
   const kind = SIGN_INS.has(command) ? "signIns" : "invokes";
   pending[kind]++;
   try {
+    if (inTauri) {
+      return await tauriInvoke<R>(command, args).catch((e: unknown) => {
+        throw commandFailed(e) ?? (e instanceof Error ? e : new Error(errorText(e)));
+      });
+    }
     let r: Response;
     try {
       r = await fetch(`${BRIDGE}/invoke/${command}`, {

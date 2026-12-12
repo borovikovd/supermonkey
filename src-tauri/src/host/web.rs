@@ -15,13 +15,12 @@ use axum::{Json, Router};
 use futures_core::Stream;
 use futures_util::stream;
 use parking_lot::RwLock;
-use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::engine::CoreError;
-use crate::model::ipc::{AppEvent, Command, CommandError};
+use crate::model::ipc::AppEvent;
 
+use super::commands::dispatch_json;
 use super::session::Session;
 
 const SSE_BUFFER: usize = 512;
@@ -29,7 +28,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SseFrame {
-    pub name: String,
+    pub name: &'static str,
     pub data: String,
 }
 
@@ -57,11 +56,15 @@ impl WebEvents {
         Self { tx }
     }
 
-    pub fn emit(&self, event: AppEvent) {
-        if let Ok((name, payload)) = event.parts()
-            && let Ok(data) = serde_json::to_string(&payload)
-        {
-            let _receivers = self.tx.send(SseFrame { name, data }).ok();
+    pub fn emit(&self, event: &AppEvent) {
+        if let Ok(data) = event.payload_json() {
+            let _receivers = self
+                .tx
+                .send(SseFrame {
+                    name: event.name(),
+                    data,
+                })
+                .ok();
         }
     }
 
@@ -132,10 +135,13 @@ async fn sse_events(
                     return Some((Ok(Event::default().event(name).data(data)), (rx, true)));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok((name, payload)) = AppEvent::ResyncAll.parts()
-                        && let Ok(data) = serde_json::to_string(&payload)
-                    {
-                        return Some((Ok(Event::default().event(name).data(data)), (rx, true)));
+                    if let Ok(data) = AppEvent::ResyncAll.payload_json() {
+                        return Some((
+                            Ok(Event::default()
+                                .event(AppEvent::ResyncAll.name())
+                                .data(data)),
+                            (rx, true),
+                        ));
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -156,201 +162,6 @@ async fn invoke_command(
     match dispatch_json(&session, &command, args).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(err)).into_response(),
-    }
-}
-
-fn encode<T: Serialize>(value: T) -> Result<Value, CommandError> {
-    serde_json::to_value(value)
-        .map_err(|err| CoreError::internal(err.to_string()).into_command_error())
-}
-
-fn map_core<T: Serialize>(res: Result<T, CoreError>) -> Result<Value, CommandError> {
-    encode(res?)
-}
-
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "maps web bridge JSON commands onto typed Session and Core methods"
-)]
-async fn dispatch_json(session: &Session, name: &str, args: Value) -> Result<Value, CommandError> {
-    let cmd = Command::parse(name, args)?;
-    let core = session.core();
-    match cmd {
-        Command::Connect {} => encode(session.connect().await?),
-        Command::GetAppState {} => map_core(core.get_app_state().await),
-        Command::GetAccountSummary { account } => map_core(core.get_account_summary(account).await),
-        Command::GetList { key } => map_core(core.get_list(key).await),
-        Command::WatchListing { key } => {
-            core.watch_listing(key);
-            encode(())
-        }
-        Command::UnwatchListing { key } => {
-            core.unwatch_listing(&key);
-            encode(())
-        }
-        Command::MoreResults { key } => {
-            core.more_results(&key);
-            encode(())
-        }
-        Command::GetConversation {
-            thread,
-            trash_mode,
-            open,
-        } => map_core(core.get_conversation(thread, trash_mode, open).await),
-        Command::CloseConversation { thread, open } => {
-            core.close_conversation(thread, open);
-            encode(())
-        }
-        Command::OpenDraft { draft } => map_core(core.open_draft(draft).await),
-        Command::GetDraft { draft } => map_core(core.get_draft(draft).await),
-        Command::FetchRows { drafts, keys } => map_core(core.fetch_rows(drafts, keys).await),
-        Command::GetBodies { ids } => map_core(core.get_bodies(ids).await),
-        Command::Autocomplete { account, query } => {
-            map_core(core.autocomplete(account, query).await)
-        }
-        Command::SnoozeOptions { text } => encode(core.snooze_options(&text)),
-        Command::MarkDone { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkDone)
-                .await,
-        ),
-        Command::ReturnToInbox { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::ReturnToInbox)
-                .await,
-        ),
-        Command::TrashThreads { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::Trash)
-                .await,
-        ),
-        Command::SpamThreads { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::Spam)
-                .await,
-        ),
-        Command::SnoozeThreads {
-            account,
-            threads,
-            until,
-        } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::Snooze(until))
-                .await,
-        ),
-        Command::MarkRead { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkRead)
-                .await,
-        ),
-        Command::MarkReadOnOpen { account, thread } => map_core(
-            core.apply_thread_action(
-                account,
-                vec![thread],
-                crate::model::ThreadAction::MarkReadOnOpen,
-            )
-            .await,
-        ),
-        Command::MarkUnread { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::MarkUnread)
-                .await,
-        ),
-        Command::StarThreads { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::Star)
-                .await,
-        ),
-        Command::UnstarThreads { account, threads } => map_core(
-            core.apply_thread_action(account, threads, crate::model::ThreadAction::Unstar)
-                .await,
-        ),
-        Command::AddLabel {
-            account,
-            threads,
-            label,
-        } => map_core(
-            core.apply_thread_action(
-                account,
-                threads,
-                crate::model::ThreadAction::AddLabel(label),
-            )
-            .await,
-        ),
-        Command::RemoveLabel {
-            account,
-            threads,
-            label,
-        } => map_core(
-            core.apply_thread_action(
-                account,
-                threads,
-                crate::model::ThreadAction::RemoveLabel(label),
-            )
-            .await,
-        ),
-        Command::RemoveFromView {
-            account,
-            threads,
-            view,
-        } => map_core(
-            core.apply_thread_action(
-                account,
-                threads,
-                crate::model::ThreadAction::RemoveFromView(view),
-            )
-            .await,
-        ),
-        Command::CreateLabel {
-            account,
-            id,
-            name,
-            threads,
-        } => map_core(core.create_label(account, id, name, threads).await),
-        Command::Undo { account, entry } => map_core(core.undo(account, entry).await),
-        Command::SaveDraft { draft, save } => map_core(core.save_draft(draft, save).await),
-        Command::CloseComposer { draft } => map_core(core.close_composer(draft).await),
-        Command::SendDraft { draft } => map_core(core.send_draft(draft).await),
-        Command::DiscardDraft { draft } => map_core(core.discard_draft(draft).await),
-        Command::CloseToast { outbox } => map_core(core.close_toast(outbox).await),
-        Command::AckNotice { notice } => map_core(core.ack_notice(notice).await),
-        Command::SetSetting { setting } => map_core(core.set_setting(setting).await),
-        Command::PinSplit {
-            account,
-            kind,
-            value,
-            split,
-        } => map_core(core.pin_split(account, kind, value, split).await),
-        Command::SaveSplits {
-            account,
-            splits,
-            deleted,
-        } => map_core(core.save_splits(account, splits, deleted).await),
-        Command::RemoveAccount { account } => map_core(core.remove_account(account).await),
-        Command::AddAccount {} => map_core(core.add_account().await),
-        Command::SignInAgain { account } => map_core(core.sign_in_again(account).await),
-        Command::AddAttachment {
-            draft,
-            filename,
-            mime_type,
-            data,
-        } => map_core(core.add_attachment(draft, filename, mime_type, data).await),
-        Command::OpenAttachment { attachment } => map_core(core.open_attachment(attachment).await),
-        Command::OpenUrl { url } => map_core(core.open_url(&url)),
-        Command::Unsubscribe { account, thread } => {
-            map_core(core.unsubscribe(account, thread).await)
-        }
-        Command::Block {
-            account,
-            thread,
-            domain,
-        } => map_core(core.block(account, thread, domain).await),
-        Command::BlockedSenders { account } => map_core(core.blocked_senders(account).await),
-        Command::Unblock { account, id } => map_core(core.unblock(account, &id).await),
-        Command::SenderThreads { account, thread } => {
-            map_core(core.sender_threads(account, thread).await)
-        }
-        Command::QuitNow {} => {
-            session.quit_now();
-            encode(())
-        }
-        Command::PerfReport { action, ms, budget } => {
-            session.perf_report(&action, ms, budget);
-            encode(())
-        }
     }
 }
 
