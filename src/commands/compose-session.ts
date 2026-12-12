@@ -1,5 +1,4 @@
 import { toast } from "sonner";
-import { create } from "zustand";
 
 import {
   addAttachment,
@@ -12,6 +11,14 @@ import {
 } from "../api/client";
 import type { Addr, DraftAttachment, DraftFields, DraftSave, DraftState } from "../api/types";
 import { dom, useChrome } from "../state/chrome";
+import {
+  composeBlurred,
+  composerOnScreen,
+  emptyEdit,
+  useCompose,
+  type Attaching,
+  type DraftEdit,
+} from "../state/compose";
 import { runDiscardDraft, runSendDraft } from "../state/mutations";
 import {
   convKey,
@@ -21,6 +28,7 @@ import {
   useQueries,
   watchDraft,
 } from "../state/queries";
+import { waitUntilQueries } from "../state/wait";
 
 export type UpdateSave = Extract<DraftSave, { type: "update" }>;
 
@@ -36,44 +44,7 @@ export type ComposerUi = {
   closeLink: () => boolean;
 };
 
-export type Attaching = { key: number; name: string };
-
-export type DraftEdit = {
-  fields: DraftFields;
-  loaded: boolean;
-  dirty: boolean;
-  rev: number;
-  seenIds: string[];
-  loadedBody: string;
-};
-
-export type ComposeState = {
-  onScreen: { draft: string; thread: number | null } | null;
-  blurred: boolean;
-  attaching: Record<string, Attaching[]>;
-  drafts: Record<string, DraftEdit>;
-};
-
 const SAVE_DELAY = 500;
-
-export const EMPTY_FIELDS: DraftFields = {
-  from: null,
-  to: [],
-  cc: [],
-  bcc: [],
-  subject: "",
-  bodyHtml: "",
-  attachments: [],
-};
-
-const emptyEdit = (): DraftEdit => ({
-  fields: EMPTY_FIELDS,
-  loaded: false,
-  dirty: false,
-  rev: 0,
-  seenIds: [],
-  loadedBody: "",
-});
 
 const utf8 = new TextEncoder();
 const byteLength = (s: string) => utf8.encode(s).length;
@@ -118,25 +89,6 @@ function withLoaded(typed: DraftFields, loaded: DraftFields): DraftFields {
     attachments: [...loaded.attachments, ...typed.attachments.filter((a) => !ids.has(a.id))],
   };
 }
-
-const useCompose = create<ComposeState>(() => ({
-  onScreen: null,
-  blurred: false,
-  attaching: {},
-  drafts: {},
-}));
-
-export const useComposeState = <T>(select: (s: ComposeState) => T): T => useCompose(select);
-export const subscribeCompose = (listener: () => void) => useCompose.subscribe(listener);
-
-type ComposerKind = "inline" | "screen" | null;
-
-export const composerKind = (s: ComposeState): ComposerKind =>
-  s.onScreen === null ? null : s.onScreen.thread === null ? "screen" : "inline";
-
-export const composeState = () => useCompose.getState();
-export const composerOnScreen = () => useCompose.getState().onScreen;
-export const composeBlurred = () => useCompose.getState().blurred;
 
 let mounted: ComposerUi | null = null;
 
@@ -364,16 +316,7 @@ function filesIn(draft: string): Promise<boolean> | null {
 
 function whenReady(draft: string): Promise<boolean> | null {
   const files = filesIn(draft);
-  const loaded = () => !isDraftWatched(draft) || loadedDraft(draft) !== null;
-  const load = loaded()
-    ? null
-    : new Promise<void>((resolve) => {
-        const unsub = useQueries.subscribe(() => {
-          if (!loaded()) return;
-          unsub();
-          resolve();
-        });
-      });
+  const load = waitUntilQueries(() => !isDraftWatched(draft) || loadedDraft(draft) !== null);
   if (!files && !load) return null;
   return Promise.all([load, files]).then(([, ok]) => ok ?? true);
 }

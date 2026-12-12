@@ -7,27 +7,24 @@ import { ChevronDown, Paperclip, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import type { DraftAttachment } from "../../api/types";
-import { command, keyText, shortHintOf, useCommand } from "../../commands/table";
-import { openPalette } from "../../commands/navigation";
-import { useChrome } from "../../state/chrome";
-import { useAppState, useDraft } from "../../state/hooks";
-import { UntrustedFrame } from "../../components/UntrustedFrame";
-import { formatAddr } from "../../components/format";
-import { RecipientField, type RecipientHandle } from "./RecipientField";
 import {
-  EMPTY_FIELDS,
   attachFiles,
-  composeBlurred,
   composerFocused,
   focusNextFrame,
   hydrateDraft,
   registerComposer,
   updateDraft,
-  type Attaching,
   type ComposeField,
-  useComposeState,
 } from "../../commands/compose-session";
 import { takeTypedAhead } from "../../commands/compose-start";
+import { openPalette } from "../../commands/navigation";
+import { command, keyText, shortHintOf, useCommand } from "../../commands/runner";
+import { useChrome } from "../../state/chrome";
+import { EMPTY_FIELDS, composeBlurred, useComposeState, type Attaching } from "../../state/compose";
+import { useAppState, useDraft } from "../../state/hooks";
+import { UntrustedFrame } from "../../components/UntrustedFrame";
+import { formatAddr } from "../../components/format";
+import { RecipientField, type RecipientHandle } from "./RecipientField";
 
 const NONE: readonly Attaching[] = [];
 

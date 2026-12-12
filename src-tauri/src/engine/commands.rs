@@ -99,10 +99,18 @@ impl Core {
         })
         .await?;
         let max_attachment_bytes = u32::try_from(MAX_ATTACHMENT_BYTES).unwrap_or(u32::MAX);
+        let starter_splits = crate::model::STARTER_SPLITS
+            .iter()
+            .map(|s| crate::model::ipc::StarterSplitInfo {
+                name: s.name.to_owned(),
+                query: s.query.to_owned(),
+            })
+            .collect();
         Ok(LaunchInfo {
             event_seq: self.notifier.latest_seq(),
             debug: cfg!(debug_assertions),
             max_attachment_bytes,
+            starter_splits,
         })
     }
 

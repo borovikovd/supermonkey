@@ -17,13 +17,22 @@ pub fn avatar_hue(slot: i64) -> &'static str {
     AVATAR_HUES.get(idx).copied().unwrap_or(AVATAR_HUES[0])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StarterSplitInfo {
+    pub name: String,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LaunchInfo {
     pub event_seq: EventSeq,
     pub debug: bool,
     pub max_attachment_bytes: u32,
+    pub starter_splits: Vec<StarterSplitInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -12,6 +12,7 @@ import {
   splitIdOf,
   visibleIds,
 } from "../state/selectors";
+import { waitForQueries } from "../state/wait";
 
 const chrome = () => useChrome.getState();
 
@@ -32,32 +33,6 @@ export function visibleSplits(): { split: number; first: string }[] {
   return out;
 }
 
-function whenQueriesHave<T>(
-  find: () => T | undefined,
-  left: (s: ReturnType<typeof chrome>) => boolean,
-  run: (found: T) => void,
-): (() => void) | null {
-  const now = find();
-  if (now !== undefined) {
-    run(now);
-    return null;
-  }
-  const stop = () => {
-    unsubQueries();
-    unsubChrome();
-  };
-  const unsubQueries = useQueries.subscribe(() => {
-    const found = find();
-    if (found === undefined) return;
-    stop();
-    run(found);
-  });
-  const unsubChrome = useChrome.subscribe((s) => {
-    if (left(s)) stop();
-  });
-  return stop;
-}
-
 let stopSplitWait: (() => void) | null = null;
 
 export function goToSplit(kind: "important" | "other") {
@@ -66,11 +41,11 @@ export function goToSplit(kind: "important" | "other") {
   chrome().forceSplit(target);
   stopSplitWait?.();
   const { account } = chrome();
-  stopSplitWait = whenQueriesHave(
-    () => visibleSplits().find((s) => s.split === target),
-    (s) => s.account !== account || currentView()?.kind !== "inbox",
-    (split) => chrome().setHighlight(split.first),
-  );
+  stopSplitWait = waitForQueries({
+    find: () => visibleSplits().find((s) => s.split === target),
+    left: (s) => s.account !== account || currentView()?.kind !== "inbox",
+    run: (split) => chrome().setHighlight(split.first),
+  });
 }
 
 export function highlight(key: string, opts: { headerToTop?: boolean } = {}) {
@@ -98,16 +73,16 @@ function markReadWhenLoaded(account: number, thread: number, trashMode: boolean)
       screen.trashMode === trashMode
     );
   };
-  whenQueriesHave(
-    loaded,
-    () => !onScreen(),
-    (conv) =>
+  waitForQueries({
+    find: loaded,
+    left: () => !onScreen(),
+    run: (conv) =>
       markReadOnOpen(
         thread,
         conv.messages.some((m) => m.unread),
         account,
       ),
-  );
+  });
 }
 
 export function openConversation(thread: number, row?: string) {

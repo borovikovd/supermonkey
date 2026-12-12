@@ -1,52 +1,9 @@
 import { useEffect, useState } from "react";
 
-import { getBodies } from "../../api/client";
 import type { MessageBody } from "../../api/types";
 import { dispatchKey } from "../../commands/dispatch";
 import { UntrustedFrame } from "../../components/UntrustedFrame";
-
-const MAX_CACHED_BODIES = 200;
-const bodies = new Map<number, MessageBody>();
-const waiting = new Map<number, Promise<void>>();
-let batch: { ids: number[]; done: Promise<void> } | null = null;
-
-function cacheBody(body: MessageBody) {
-  bodies.delete(body.id);
-  bodies.set(body.id, body);
-  if (bodies.size > MAX_CACHED_BODIES) {
-    const oldest = bodies.keys().next().value;
-    if (oldest !== undefined) bodies.delete(oldest);
-  }
-}
-
-export function clearBodyCache() {
-  bodies.clear();
-}
-
-async function fetchBodies(ids: number[]): Promise<void> {
-  await Promise.resolve();
-  batch = null;
-  try {
-    for (const b of await getBodies(ids)) cacheBody(b);
-  } catch (err) {
-    console.warn("load message bodies", ids, err);
-  } finally {
-    for (const i of ids) waiting.delete(i);
-  }
-}
-
-function loadBody(id: number): Promise<void> {
-  if (bodies.has(id)) return Promise.resolve();
-  const pending = waiting.get(id);
-  if (pending) return pending;
-  if (!batch) {
-    const ids: number[] = [];
-    batch = { ids, done: fetchBodies(ids) };
-  }
-  batch.ids.push(id);
-  waiting.set(id, batch.done);
-  return batch.done;
-}
+import { cachedBody, loadBody } from "../../state/bodies";
 
 const BASE_STYLE = `
 html,body{margin:0;padding:0;background:transparent}
@@ -93,13 +50,13 @@ export function MessageFrame({
   quoteOpen: boolean;
   onSelect: (id: number) => void;
 }) {
-  const [body, setBody] = useState(() => bodies.get(id));
+  const [body, setBody] = useState(() => cachedBody(id));
   const [sized, setSized] = useState(false);
 
   useEffect(() => {
     if (body || !hasBody) return;
     let live = true;
-    void loadBody(id).then(() => live && setBody(bodies.get(id)));
+    void loadBody(id).then(() => live && setBody(cachedBody(id)));
     return () => {
       live = false;
     };

@@ -1,9 +1,9 @@
 import { ArrowLeft, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 
-import { composerKind, useComposeState } from "../../commands/compose-session";
-import type { CommandId } from "../../commands/table";
 import { editSearch, highlight as moveHighlightTo, visibleSplits } from "../../commands/navigation";
+import type { CommandId } from "../../commands/table";
 import { dom, useChrome } from "../../state/chrome";
+import { composerKind, useComposeState } from "../../state/compose";
 import {
   useAppState,
   useCurrent,

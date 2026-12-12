@@ -1,4 +1,4 @@
-import { useCommand, type CommandId } from "../commands/table";
+import { useCommand, type CommandId } from "../commands/runner";
 
 export function CommandButton({
   command,

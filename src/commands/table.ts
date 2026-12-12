@@ -1,11 +1,8 @@
-import { useSyncExternalStore } from "react";
-
 import {
   markDone,
   removeViewLabel,
   returnToInbox,
   spam,
-  targetsOf,
   toggleRead,
   toggleStar,
   trash,
@@ -14,18 +11,13 @@ import {
 import {
   blurComposer,
   closeComposerOnScreen,
-  composeState,
-  composerKind,
   discardOnScreen,
   mountedComposer,
   sendOnScreen,
-  subscribeCompose,
-  useComposeState,
-  type ComposeState,
 } from "./compose-session";
 import { notSent, resumeDraftById, startCompose, startReply } from "./compose-start";
 import { addAccount, queueSetSetting } from "../api/client";
-import type { ConversationData, View } from "../api/types";
+import type { ConversationData } from "../api/types";
 import {
   closeConversation,
   closeSearch,
@@ -40,18 +32,11 @@ import {
   switchAccountAt,
 } from "./navigation";
 import { useChrome } from "../state/chrome";
-import {
-  convKey,
-  listQuery,
-  listQueryKey,
-  undoTarget,
-  useQueries,
-  viewList,
-  type QueryState,
-} from "../state/queries";
+import { convKey, useQueries } from "../state/queries";
 import { canRemoveFromView, STATIC_VIEWS, type StaticViewCommand } from "../state/views";
 import { reportSignIn, signInAgainOnScreen } from "../state/auth";
-import { bindingChips, bindingText, chordMatches, parseBinding, type Binding } from "./keymap";
+import { isView, type Ctx } from "./context";
+import { parseBinding, type Binding } from "./keymap";
 import { clearLink, cycleLink, openLink } from "./links";
 import {
   extendSelection,
@@ -63,102 +48,6 @@ import {
   toggleExpandAll,
   toggleSelect,
 } from "./list-nav";
-import { measure } from "./meter";
-
-export type Ctx = {
-  account: number | null;
-  signedOut: boolean;
-  screen: "list" | "conversation";
-  composer: "inline" | "screen" | null;
-  composeBlurred: boolean;
-  view: View | null;
-  sheet: boolean;
-  searchOpen: boolean;
-  searchField: boolean;
-  targets: boolean;
-  rows: boolean;
-  highlight: boolean;
-  splits: number;
-  link: boolean;
-  selection: boolean;
-  loaded: boolean;
-  gone: boolean;
-  undo: boolean;
-  labels: boolean;
-  accounts: number;
-  muted: boolean;
-};
-
-type ChromeState = ReturnType<typeof useChrome.getState>;
-
-let cached: { chrome: ChromeState; queries: QueryState; compose: ComposeState; ctx: Ctx } | null =
-  null;
-
-function contextOf(chrome: ChromeState, queries: QueryState, compose: ComposeState): Ctx {
-  if (cached?.chrome === chrome && cached.queries === queries && cached.compose === compose) {
-    return cached.ctx;
-  }
-  const { account } = chrome;
-  const cur = account === null ? undefined : chrome.perAccount[account];
-  const app = queries.app;
-  const summary = account === null ? null : (queries.accounts[account] ?? null);
-  const lk = account !== null && cur ? listQueryKey(listQuery(account, cur.where)) : null;
-  const entries = lk ? viewList(queries, lk).ids : [];
-  const shown = new Set(entries.map((e) => e.key));
-  const view = cur?.where.kind === "view" ? cur.where.view : null;
-  const screen = cur?.screen ?? { kind: "list" as const };
-  const highlight = cur?.highlight != null && shown.has(cur.highlight);
-  const targets =
-    cur !== undefined &&
-    targetsOf(
-      screen.kind === "conversation" ? screen.thread : null,
-      chrome.selection,
-      cur.highlight,
-      shown,
-      view?.kind === "drafts",
-    ).length > 0;
-  const splits = new Set(entries.map((e) => e.split).filter((s) => s !== null)).size;
-  const open =
-    screen.kind === "conversation"
-      ? (queries.conversations[convKey(screen.thread, screen.trashMode)] ?? null)
-      : null;
-  const ctx: Ctx = {
-    account,
-    signedOut: app?.accounts.find((a) => a.id === account)?.needsSignin ?? false,
-    screen: screen.kind,
-    composer: composerKind(compose),
-    composeBlurred: compose.blurred,
-    view,
-    sheet: chrome.sheet !== null,
-    searchOpen: chrome.search !== null,
-    searchField: chrome.search?.focus === "field",
-    targets,
-    rows: entries.length > 0,
-    highlight,
-    splits: view?.kind === "inbox" ? splits : 0,
-    link: chrome.link !== null,
-    selection: chrome.selection.length > 0,
-    loaded: open !== null,
-    gone: open?.gone ?? false,
-    undo: account !== null && undoTarget(queries, account) !== null,
-    labels: summary?.labels.some((l) => !l.system) ?? false,
-    accounts: app?.accounts.length ?? 0,
-    muted: summary?.account.muted ?? false,
-  };
-  cached = { chrome, queries, compose, ctx };
-  return ctx;
-}
-
-export function context(): Ctx {
-  return contextOf(useChrome.getState(), useQueries.getState(), composeState());
-}
-
-export function useCtx(): Ctx {
-  const chrome = useChrome((s) => s);
-  const queries = useQueries((s) => s);
-  const compose = useComposeState((s) => s);
-  return contextOf(chrome, queries, compose);
-}
 
 const mailScreen = (c: Ctx) => c.account !== null && !c.signedOut && c.composer === null;
 const onList = (c: Ctx) => mailScreen(c) && c.screen === "list";
@@ -169,11 +58,9 @@ const accountScreen = (c: Ctx) => c.account !== null && !c.signedOut;
 const anyScreen = (c: Ctx) => c.account !== null;
 const composing = (c: Ctx) => c.composer !== null;
 
-const isView = (c: Ctx, kind: View["kind"]) => c.view?.kind === kind;
+export type Scope = "global" | "sheet" | "compose" | "search" | "mail";
 
-type Scope = "global" | "sheet" | "compose" | "search" | "mail";
-
-const GROUPS = ["Navigate", "Act", "Write", "Go to"] as const;
+export const GROUPS = ["Navigate", "Act", "Write", "Go to"] as const;
 
 export type PaletteTarget = { threads: number[]; highlight: string | null };
 
@@ -788,7 +675,7 @@ function toCommand(id: string, def: Def): Command {
   return { ...def, id, scope: def.scope ?? "mail", bindings: keys.map(parseBinding) };
 }
 
-const COMMANDS: readonly Command[] = [
+export const COMMANDS: readonly Command[] = [
   ...Object.entries(DEFS).map(([id, def]: [string, Def]) => toCommand(id, def)),
   ...STATIC_VIEW_COMMANDS,
   ...COMPOSE_FOCUS_COMMANDS,
@@ -800,144 +687,4 @@ export function command(id: CommandId): Command {
   const c = BY_ID.get(id);
   if (!c) throw new Error(`no command ${id}`);
   return c;
-}
-
-export const labelOf = (cmd: Command, c: Ctx) => cmd.dynamicLabel?.(c) ?? cmd.label;
-
-export const keyText = (cmd: Command) => (cmd.bindings[0] ? bindingText(cmd.bindings[0]) : "");
-
-export const keyChips = (cmd: Command) => (cmd.bindings[0] ? bindingChips(cmd.bindings[0]) : []);
-
-export const accountChips = (n: number) => bindingChips(parseBinding(`Control+${n}`));
-
-function titleOf(cmd: Command): string {
-  const name = cmd.button ?? cmd.label;
-  const keys = keyText(cmd);
-  return keys ? `${name} (${keys})` : name;
-}
-
-export const hintOf = (cmd: Command) => `${keyText(cmd)} ${cmd.hint ?? cmd.label}`;
-
-export const shortHintOf = (cmd: Command) => `${keyChips(cmd).join("")} ${cmd.hint ?? cmd.label}`;
-
-export function paletteCommands(c: Ctx): Command[] {
-  return COMMANDS.filter(
-    (cmd) =>
-      cmd.palette !== undefined &&
-      cmd.when(c) &&
-      (c.composer === null) === (cmd.scope !== "compose"),
-  );
-}
-
-export function runFromPalette(cmd: Command, target: PaletteTarget) {
-  if (typeof cmd.palette === "function") cmd.palette(target);
-  else cmd.run(context(), undefined, target);
-}
-
-export function hints(c: Ctx): Command[] {
-  const ids: CommandId[] =
-    c.composer !== null
-      ? ["send", "compose-escape", "compose-k"]
-      : c.signedOut
-        ? ["signin", "palette"]
-        : c.searchField
-          ? ["search-results", "search-close"]
-          : c.screen === "conversation"
-            ? ["done", "reply", "replyall", "palette"]
-            : isView(c, "drafts")
-              ? ["open-draft", "compose", "palette"]
-              : ["done", "snooze", "palette"];
-  return ids.map(command).filter((cmd) => cmd.when(c));
-}
-
-export function sheet(): { group: (typeof GROUPS)[number]; commands: Command[] }[] {
-  return GROUPS.map((group) => ({
-    group,
-    commands: COMMANDS.filter((cmd) => cmd.group === group && cmd.bindings.length > 0),
-  }));
-}
-
-function subscribeCtx(onStoreChange: () => void) {
-  const unsubChrome = useChrome.subscribe(onStoreChange);
-  const unsubQueries = useQueries.subscribe(onStoreChange);
-  const unsubCompose = subscribeCompose(onStoreChange);
-  return () => {
-    unsubChrome();
-    unsubQueries();
-    unsubCompose();
-  };
-}
-
-export function useCommand(id: CommandId) {
-  const cmd = command(id);
-  const enabled = useSyncExternalStore(subscribeCtx, () => cmd.when(context()));
-  return { title: titleOf(cmd), enabled, run: () => cmd.run(context()) };
-}
-
-type Chord = Binding[number];
-
-let prefix: Chord | null = null;
-let prefixTimer: ReturnType<typeof setTimeout> | undefined;
-
-const sameChord = (a: Chord, b: Chord) =>
-  a.key === b.key &&
-  a.meta === b.meta &&
-  a.shift === b.shift &&
-  a.ctrl === b.ctrl &&
-  a.alt === b.alt;
-
-function runCommand(cmd: Command, c: Ctx, e: KeyboardEvent, start: number) {
-  cmd.run(c, e);
-  const meter = typeof cmd.meter === "function" ? cmd.meter(c) : cmd.meter;
-  if (meter) measure(meter, start);
-}
-
-export function runKey(scope: Scope, e: KeyboardEvent, c: Ctx, start: number): boolean {
-  const inScope = COMMANDS.filter((cmd) => cmd.scope === scope);
-  if (prefix !== null && scope === "mail") {
-    if (e.repeat) {
-      e.preventDefault();
-      return true;
-    }
-    const first = prefix;
-    prefix = null;
-    clearTimeout(prefixTimer);
-    e.preventDefault();
-    const cmd = inScope.find(
-      (x) =>
-        x.when(c) &&
-        x.bindings.some(
-          (b) => b[0] !== undefined && sameChord(b[0], first) && b[1] && chordMatches(b[1], e),
-        ),
-    );
-    if (cmd) runCommand(cmd, c, e, start);
-    return true;
-  }
-  const starts = inScope.flatMap((x) =>
-    x.when(c) ? x.bindings.filter((b) => b.length === 2 && b[0] && chordMatches(b[0], e)) : [],
-  );
-  const opener = starts[0]?.[0];
-  if (opener) {
-    e.preventDefault();
-    prefix = opener;
-    clearTimeout(prefixTimer);
-    prefixTimer = setTimeout(() => {
-      prefix = null;
-    }, 1500);
-    return true;
-  }
-  const matching = inScope.filter((x) =>
-    x.bindings.some((b) => b.length === 1 && b[0] && chordMatches(b[0], e)),
-  );
-  const cmd = matching.find((x) => x.when(c));
-  if (cmd) {
-    e.preventDefault();
-    runCommand(cmd, c, e, start);
-    return true;
-  }
-  if (scope === "mail" && matching.length > 0 && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    e.preventDefault();
-    return true;
-  }
-  return false;
 }

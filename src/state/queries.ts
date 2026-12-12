@@ -17,6 +17,7 @@ import {
   watchListing,
 } from "../api/client";
 import type { DbChanged, ListQuery, ListRow, ListSnapshot } from "../api/types";
+import { clearBodyCache } from "./bodies";
 import type { Where } from "./chrome";
 import {
   dropUnheldRows,
@@ -170,7 +171,13 @@ export function settlePendingOp(id: number, committedRev: number, realUndoId: nu
 
 const refreshApp = () =>
   coalesced("app", async () => {
-    useQueries.setState({ app: await getAppState() });
+    const next = await getAppState();
+    const prev = useQueries.getState().app;
+    if (prev) {
+      const nextIds = new Set(next.accounts.map((a) => a.id));
+      if (prev.accounts.some((a) => !nextIds.has(a.id))) clearBodyCache();
+    }
+    useQueries.setState({ app: next });
   });
 
 function refreshAccount(account: number) {

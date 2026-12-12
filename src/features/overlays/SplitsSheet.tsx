@@ -1,19 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { queueSaveSplits } from "../../api/client";
+import { launch, queueSaveSplits } from "../../api/client";
 import type { SplitInfo } from "../../api/types";
 import { closeSheet } from "../../commands/navigation";
 import { useChrome } from "../../state/chrome";
 import { useCurrent, useSummary } from "../../state/hooks";
 import { Sheet, Toggle } from "./Sheet";
-
-const STARTERS: [string, string][] = [
-  ["Newsletters", "is:list"],
-  ["Promotions", "label:CATEGORY_PROMOTIONS"],
-  ["Social", "label:CATEGORY_SOCIAL"],
-  ["Updates", "label:CATEGORY_UPDATES"],
-];
 
 export function SplitsSheet() {
   const { account } = useCurrent();
@@ -164,15 +157,17 @@ export function SplitsSheet() {
         >
           Add split
         </button>
-        {STARTERS.filter(([n]) => !rows.some((r) => r.name === n)).map(([n, q]) => (
-          <button
-            key={n}
-            className="rounded-md border border-border px-2 py-1 text-row text-text-2"
-            onClick={() => add(n, q)}
-          >
-            + {n}
-          </button>
-        ))}
+        {launch.starterSplits
+          .filter((s) => !rows.some((r) => r.name === s.name))
+          .map((s) => (
+            <button
+              key={s.name}
+              className="rounded-md border border-border px-2 py-1 text-row text-text-2"
+              onClick={() => add(s.name, s.query)}
+            >
+              + {s.name}
+            </button>
+          ))}
         <div className="flex-1" />
         <button className="rounded-md bg-accent px-3 py-1 text-row text-inverse" onClick={save}>
           Save

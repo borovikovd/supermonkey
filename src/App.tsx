@@ -1,17 +1,16 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { Toaster } from "sonner";
 
 import { Composer } from "./features/compose/Composer";
-import { composerKind, useComposeState } from "./commands/compose-session";
 import { followAccounts } from "./commands/navigation";
 import { useChrome } from "./state/chrome";
+import { composerKind, useComposeState } from "./state/compose";
 import { useAppState, useNeedsSignin, useWatchAccount, useWatchList } from "./state/hooks";
 import { listQuery } from "./state/queries";
 import { FirstRun, SignInAgain } from "./features/shell/AuthScreens";
 import { ConversationView } from "./features/conversation/ConversationView";
 import { HintBar } from "./features/shell/HintBar";
 import { ListView } from "./features/list/ListView";
-import { clearBodyCache } from "./features/conversation/MessageFrame";
 import { Palette } from "./features/overlays/Palette";
 import { Prefetch } from "./features/conversation/Prefetch";
 import { Rail } from "./features/shell/Rail";
@@ -38,13 +37,9 @@ export function App() {
   const signedOut = useNeedsSignin(account);
   const searchOpen = useChrome((s) => s.search !== null);
 
-  const prevAccountIds = useRef<number[]>([]);
   useEffect(() => {
     if (!app) return;
-    const ids = app.accounts.map((a) => a.id);
-    if (prevAccountIds.current.some((id) => !ids.includes(id))) clearBodyCache();
-    prevAccountIds.current = ids;
-    followAccounts(ids);
+    followAccounts(app.accounts.map((a) => a.id));
   }, [app]);
 
   if (!app) return <div className="h-full bg-bg" />;

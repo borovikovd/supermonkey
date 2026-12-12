@@ -10,6 +10,6 @@ pub use wire::{
     BlockedSender, BlockedSenders, CommittedUndo, ContactSuggestion, ConversationData, DbChanged,
     DraftAttachment, DraftFields, DraftSave, DraftState, DraftSummary, GlobalSettings, LabelInfo,
     LaunchInfo, ListEntry, ListQuery, ListRow, ListSnapshot, MessageAddr, MessageBody,
-    MessageSummary, Notice, OutboxRow, SendAs, Setting, SnoozeChoice, SplitInfo, UndoEntryInfo,
-    UndoOutcome, Unsubscribed, avatar_hue,
+    MessageSummary, Notice, OutboxRow, SendAs, Setting, SnoozeChoice, SplitInfo, StarterSplitInfo,
+    UndoEntryInfo, UndoOutcome, Unsubscribed, avatar_hue,
 };

@@ -1,7 +1,8 @@
-import { composeBlurred } from "./compose-session";
-import { typeAhead } from "./compose-start";
 import { useChrome } from "../state/chrome";
-import { context, runKey, type Ctx } from "./table";
+import { composeBlurred } from "../state/compose";
+import { typeAhead } from "./compose-start";
+import { context, type Ctx } from "./context";
+import { runKey } from "./runner";
 
 type KeyHandler = (e: KeyboardEvent) => boolean;
 

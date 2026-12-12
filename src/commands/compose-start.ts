@@ -4,12 +4,13 @@ import { queueSaveDraft } from "../api/client";
 import type { ConversationData, DraftKind, Notice, OutboxRow } from "../api/types";
 import { openConversation, switchAccount } from "./navigation";
 import { useChrome } from "../state/chrome";
+import { composerOnScreen } from "../state/compose";
 import { runUndo } from "../state/mutations";
 import { convKey, trackDraftWrite, useQueries, viewConversation } from "../state/queries";
 import { openConversationData, visibleIds } from "../state/selectors";
+import { waitForQueries } from "../state/wait";
 import {
   closeComposerOnScreen,
-  composerOnScreen,
   inOverlay,
   mountedComposer,
   openInline,
@@ -84,42 +85,28 @@ let stopWaiting: (() => void) | null = null;
 
 function whenLoaded(thread: number, trashMode: boolean, run: (data: ConversationData) => void) {
   stopWaiting?.();
-  const ready = () => viewConversation(useQueries.getState(), convKey(thread, trashMode));
-  const aim = (data: ConversationData) => {
-    if (!data.gone) run(data);
-    else typedAhead = null;
-  };
-  const now = ready();
-  if (now) {
-    aim(now);
-    return;
-  }
-  const onScreen = () => {
-    const screen = useChrome.getState().current()?.screen;
-    return screen?.kind === "conversation" && screen.thread === thread;
-  };
-  let frame = 0;
-  const stop = () => {
-    unsubQueries();
-    unsubChrome();
-    cancelAnimationFrame(frame);
-    if (stopWaiting === stop) stopWaiting = null;
-  };
-  const unsubChrome = useChrome.subscribe((s) => {
-    if (onScreen() && s.palette === null && s.sheet === null) return;
-    stop();
-    typedAhead = null;
+  stopWaiting = waitForQueries({
+    find: () => viewConversation(useQueries.getState(), convKey(thread, trashMode)) ?? undefined,
+    left: (s) => {
+      const screen = s.current()?.screen;
+      return (
+        screen?.kind !== "conversation" ||
+        screen.thread !== thread ||
+        s.palette !== null ||
+        s.sheet !== null
+      );
+    },
+    run: (data) => {
+      stopWaiting = null;
+      if (!data.gone) run(data);
+      else typedAhead = null;
+    },
+    onAbort: () => {
+      stopWaiting = null;
+      typedAhead = null;
+    },
+    raf: true,
   });
-  const unsubQueries = useQueries.subscribe(() => {
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => {
-      const d = ready();
-      if (!d) return;
-      stop();
-      aim(d);
-    });
-  });
-  stopWaiting = stop;
 }
 
 export function startReply(mode: ReplyMode, boundHighlight?: string | null) {

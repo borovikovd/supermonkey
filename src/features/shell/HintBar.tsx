@@ -1,4 +1,5 @@
-import { hintOf, hints, useCtx } from "../../commands/table";
+import { useCtx } from "../../commands/context";
+import { hintOf, hints } from "../../commands/runner";
 
 export function HintBar() {
   const items = hints(useCtx()).map(hintOf);

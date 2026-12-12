@@ -1,4 +1,4 @@
-import { keyText, sheet as shortcutSheet } from "../../commands/table";
+import { keyText, sheet as shortcutSheet } from "../../commands/runner";
 import { Sheet } from "./Sheet";
 
 export function ShortcutsSheet() {

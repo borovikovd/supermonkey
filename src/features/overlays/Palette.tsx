@@ -24,16 +24,16 @@ import {
   unblockSender,
 } from "../../api/client";
 import type { BlockedSenders, PinKind, SnoozeChoice } from "../../api/types";
+import { context } from "../../commands/context";
 import { registerKeys } from "../../commands/dispatch";
 import { measure } from "../../commands/meter";
 import {
   accountChips,
-  context,
   keyChips,
   labelOf,
   paletteCommands,
   runFromPalette,
-} from "../../commands/table";
+} from "../../commands/runner";
 import { closePalette, goTo, switchAccount } from "../../commands/navigation";
 import { useChrome, type PaletteMode } from "../../state/chrome";
 import { useAppState, useCurrent, useSummary } from "../../state/hooks";

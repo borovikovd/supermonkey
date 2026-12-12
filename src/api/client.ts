@@ -120,7 +120,12 @@ export function bumpEventSeq(seq: number) {
   if (seq > pending.eventSeq) pending.eventSeq = seq;
 }
 
-export let launch: LaunchInfo = { eventSeq: 0, debug: false, maxAttachmentBytes: Infinity };
+export let launch: LaunchInfo = {
+  eventSeq: 0,
+  debug: false,
+  maxAttachmentBytes: Infinity,
+  starterSplits: [],
+};
 
 type QueuedOp = {
   run: () => Promise<void>;

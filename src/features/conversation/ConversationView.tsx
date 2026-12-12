@@ -3,12 +3,12 @@ import { useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import { Composer } from "../compose/Composer";
-import { composerOnScreen, useComposeState } from "../../commands/compose-session";
 import { resumeDraftById } from "../../commands/compose-start";
 import { errorText, openAttachment } from "../../api/client";
 import type { AttachmentInfo, DraftSummary, MessageSummary, OutboxRow } from "../../api/types";
 import { markReadOnOpen } from "../../commands/navigation";
 import { useChrome } from "../../state/chrome";
+import { composerOnScreen, useComposeState } from "../../state/compose";
 import { useAppState, useConversation, useWatchConversation } from "../../state/hooks";
 import { useQueries } from "../../state/queries";
 import { CommandButton } from "../../components/CommandButton";
