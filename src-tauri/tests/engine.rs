@@ -257,6 +257,79 @@ async fn session_focus_and_quit_work_from_non_tokio_thread() {
         exited.load(std::sync::atomic::Ordering::SeqCst),
         "request_quit from a non-Tokio thread completes exit cleanly"
     );
+    assert!(
+        !session.on_exit_requested(),
+        "already-exited session never prevents exit again"
+    );
+}
+
+#[tokio::test]
+async fn session_exit_requested_flushes_connected_client_and_never_wedges_after_exit() {
+    struct RecordingHost {
+        quit_requests: Arc<std::sync::atomic::AtomicUsize>,
+        exited: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Host for RecordingHost {
+        fn show_window(&self) {}
+
+        fn emit(&self, event: AppEvent) {
+            if matches!(event, AppEvent::QuitRequested) {
+                self.quit_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn exit(&self) {
+            self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let (_dir, core, _msgs) = open_test_core(Millis(3_000_000)).await;
+    let quit_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session = Session::new(
+        core,
+        Box::new(RecordingHost {
+            quit_requests: Arc::clone(&quit_requests),
+            exited: Arc::clone(&exited),
+        }),
+    );
+
+    let _ = session.connect().await.unwrap();
+    assert!(
+        session.on_exit_requested(),
+        "connected session prevents immediate exit so frontend can flush"
+    );
+    assert_eq!(
+        quit_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "emits QuitRequested once"
+    );
+    assert!(
+        !exited.load(std::sync::atomic::Ordering::SeqCst),
+        "waits for frontend quit_now before exiting"
+    );
+    assert!(
+        session.on_exit_requested(),
+        "repeated ExitRequested while quitting still defers exit"
+    );
+    assert_eq!(
+        quit_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "does not emit duplicate QuitRequested"
+    );
+
+    session.quit_now();
+    session.wait_exited().await;
+    assert!(
+        exited.load(std::sync::atomic::Ordering::SeqCst),
+        "quit_now finishes graceful exit"
+    );
+    assert!(
+        !session.on_exit_requested(),
+        "after exit completes, ExitRequested is not prevented"
+    );
 }
 
 struct ChaosRng(u64);
@@ -980,4 +1053,104 @@ fn tauri_command_handler_dispatches_ipc_and_serializes_command_errors() {
     );
 
     tauri::async_runtime::block_on(session.terminate());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "seeds uncached Done threads, holds all 4 threads.get concurrently, releases in reverse order, and checks exact page order"
+)]
+async fn listing_page_fetches_uncached_threads_concurrently_in_page_order() {
+    use supermonkey_lib::db::with_write_tx;
+    use supermonkey_lib::gmail::{RefreshToken, TokenFile};
+    use supermonkey_lib::model::View;
+    use supermonkey_lib::model::ipc::ListQuery;
+
+    let base_ms = 1_762_000_000_000_i64;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = sm_fake_gmail::FakeGmail::start();
+    let user = fake.add_user("ana@acme.test");
+    user.set_display_name("Ana");
+
+    let mut archived = Vec::new();
+    for i in 0..4_i64 {
+        let mut msg = sm_fake_gmail::NewMessage::inbox(
+            "Bob <bob@x.test>",
+            &format!("Done {i}"),
+            &format!("Done body {i}"),
+        );
+        msg.labels = Vec::new();
+        msg.internal_date = Some(u64::try_from(base_ms - i * 1_000).unwrap_or(0));
+        archived.push(user.add_message(msg).thread_id);
+    }
+
+    TokenFile::new(dir.path().join("tokens.json"))
+        .store(user.email(), RefreshToken::new(user.refresh_token()))
+        .unwrap();
+    let account = with_write_tx(&dir.path().join("mail.db"), |tx| {
+        Ok::<_, StoreError>(tx.create_account("ana@acme.test", "Ana")?.id)
+    })
+    .unwrap();
+
+    let core = ChaosEnv::open_core(dir.path(), &fake, Millis(base_ms))
+        .await
+        .unwrap();
+    assert!(
+        core.wait_idle(Duration::from_secs(10)).await,
+        "initial sync settles"
+    );
+
+    let holds: Vec<u64> = archived
+        .iter()
+        .map(|gtid| {
+            fake.inject(
+                sm_fake_gmail::Matcher::new("GET", &format!("*/threads/{gtid}"))
+                    .for_api("threads.get"),
+                sm_fake_gmail::Fault::Hold,
+            )
+        })
+        .collect();
+
+    let query = ListQuery::View {
+        account,
+        view: View::Done,
+    };
+    core.watch_listing(query.clone());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fake.held() < 4 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fake.held(),
+        4,
+        "all 4 uncached listing hits should fetch concurrently"
+    );
+
+    for &hold in holds.iter().rev() {
+        assert_eq!(fake.release(hold, None), 1, "release held thread fetch");
+    }
+    assert!(
+        core.wait_idle(Duration::from_secs(10)).await,
+        "listing finishes after releasing holds"
+    );
+
+    let snap = core.get_list(query).await.unwrap();
+    let by_key: std::collections::HashMap<&str, &str> = snap
+        .rows
+        .iter()
+        .map(|r| (r.key.as_str(), r.subject.as_str()))
+        .collect();
+    let subjects: Vec<&str> = snap
+        .ids
+        .iter()
+        .filter_map(|e| by_key.get(e.key.as_str()).copied())
+        .collect();
+    assert_eq!(
+        subjects,
+        vec!["Done 0", "Done 1", "Done 2", "Done 3"],
+        "listing preserves exact display order despite reverse fetch completion"
+    );
+
+    core.stop().await;
 }

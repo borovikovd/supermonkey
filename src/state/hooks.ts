@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 
 import type {
   AccountSummary,
@@ -30,14 +30,25 @@ export function useWatchAccount(account: number) {
 }
 
 export function useWatchList(query: ListQuery | null) {
-  const [stable, setStable] = useState(query);
-  const k = query ? listQueryKey(query) : null;
-  if (k !== (stable ? listQueryKey(stable) : null)) setStable(query);
+  const account = query?.account ?? null;
+  const search = query?.type === "search" ? query.query : null;
+  const viewKind = query?.type === "view" ? query.view.kind : null;
+  const label = query?.type === "view" && query.view.kind === "label" ? query.view.label : null;
   useEffect(() => {
-    if (!stable) return;
-    watchList(stable);
-    return () => unwatchList(stable);
-  }, [stable]);
+    if (account === null) return;
+    let q: ListQuery;
+    if (search !== null) {
+      q = { type: "search", account, query: search };
+    } else if (viewKind === "label" && label !== null) {
+      q = { type: "view", account, view: { kind: "label", label } };
+    } else if (viewKind !== null && viewKind !== "label") {
+      q = { type: "view", account, view: { kind: viewKind } };
+    } else {
+      return;
+    }
+    watchList(q);
+    return () => unwatchList(q);
+  }, [account, search, viewKind, label]);
 }
 
 export function useWatchConversation(thread: number, trashMode: boolean, open: boolean) {

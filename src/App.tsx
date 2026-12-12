@@ -38,12 +38,13 @@ export function App() {
   const signedOut = useNeedsSignin(account);
   const searchOpen = useChrome((s) => s.search !== null);
 
-  const prevAccountCount = useRef(0);
+  const prevAccountIds = useRef<number[]>([]);
   useEffect(() => {
     if (!app) return;
-    if (app.accounts.length < prevAccountCount.current) clearBodyCache();
-    prevAccountCount.current = app.accounts.length;
-    followAccounts(app.accounts.map((a) => a.id));
+    const ids = app.accounts.map((a) => a.id);
+    if (prevAccountIds.current.some((id) => !ids.includes(id))) clearBodyCache();
+    prevAccountIds.current = ids;
+    followAccounts(ids);
   }, [app]);
 
   if (!app) return <div className="h-full bg-bg" />;

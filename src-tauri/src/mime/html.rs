@@ -210,7 +210,7 @@ fn ammonia_builder() -> ammonia::Builder<'static> {
 
 fn filter_attribute<'a>(tag: &str, attr: &str, value: &'a str) -> Option<Cow<'a, str>> {
     match attr {
-        "style" => Some(sanitize_css(value)),
+        "style" => Some(sanitize_css(value, true)),
         "src" | "background" => {
             let trimmed = value.trim();
             if trimmed
@@ -293,7 +293,18 @@ struct StyleBlockReplacer;
 impl regex::Replacer for StyleBlockReplacer {
     fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
         dst.push_str(caps.get(1).map_or("", |m| m.as_str()));
-        dst.push_str(&sanitize_css(caps.get(2).map_or("", |m| m.as_str())));
+        let cleaned = sanitize_css(caps.get(2).map_or("", |m| m.as_str()), false);
+        if cleaned.contains('<') {
+            for ch in cleaned.chars() {
+                if ch == '<' {
+                    dst.push_str("\\3c ");
+                } else {
+                    dst.push(ch);
+                }
+            }
+        } else {
+            dst.push_str(&cleaned);
+        }
         dst.push_str(caps.get(3).map_or("", |m| m.as_str()));
     }
 }
@@ -330,7 +341,7 @@ fn cow_replace(s: Cow<'_, str>, f: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'_,
     }
 }
 
-fn sanitize_css(css: &str) -> Cow<'_, str> {
+fn sanitize_css(css: &str, decode_entities: bool) -> Cow<'_, str> {
     static COMMENT_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").ok());
     static IMPORT_RE: LazyLock<Option<Regex>> =
@@ -340,7 +351,11 @@ fn sanitize_css(css: &str) -> Cow<'_, str> {
     static EXPR_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?is)expression\s*\([^)]*\)").ok());
 
-    let mut out = html_escape::decode_html_entities(css);
+    let mut out = if decode_entities {
+        html_escape::decode_html_entities(css)
+    } else {
+        Cow::Borrowed(css)
+    };
     out = cow_replace(out, decode_css_escapes);
     if let Some(re) = COMMENT_RE.as_ref() {
         out = cow_replace(out, |s| re.replace_all(s, ""));

@@ -77,7 +77,7 @@ const emptyEdit = (): DraftEdit => ({
 
 const utf8 = new TextEncoder();
 const byteLength = (s: string) => utf8.encode(s).length;
-const BAD_LOCAL = /[\p{White_Space}\p{Cc}<>()[\],;:\\"@]/u;
+const LOCAL_OK = /^[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~.]+$/;
 const DOMAIN_LABEL = /^[\p{Alphabetic}\p{N}-]+$/u;
 
 export function isValidEmail(s: string): boolean {
@@ -89,7 +89,7 @@ export function isValidEmail(s: string): boolean {
     byteLength(s) > 254 ||
     local === "" ||
     byteLength(local) > 64 ||
-    BAD_LOCAL.test(local) ||
+    !LOCAL_OK.test(local) ||
     local.startsWith(".") ||
     local.endsWith(".") ||
     local.includes("..")

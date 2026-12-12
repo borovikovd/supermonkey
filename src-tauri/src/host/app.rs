@@ -136,8 +136,12 @@ pub fn run() {
         {
             show_main_window(app_handle);
         }
-        if let RunEvent::ExitRequested { code: None, .. } = event {
-            tauri::async_runtime::block_on(app_handle.state::<Session>().terminate());
+        if let RunEvent::ExitRequested {
+            api, code: None, ..
+        } = event
+            && app_handle.state::<Session>().on_exit_requested()
+        {
+            api.prevent_exit();
         }
     });
 }

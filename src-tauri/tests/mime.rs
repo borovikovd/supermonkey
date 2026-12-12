@@ -129,6 +129,66 @@ fn sanitizer_strips_css_import_rules_including_escapes_and_comments() {
     assert!(clean.contains("Safe"), "body text preserved: {clean}");
 }
 
+#[test]
+fn sanitizer_blocks_style_block_html_breakout() {
+    let cases = [
+        concat!(
+            "<style>&lt;/style&gt;&lt;meta http-equiv=\"refresh\" ",
+            "content=\"0;url=data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;\"&gt;",
+            "</style><p>Safe</p>",
+        ),
+        concat!(
+            "<style>\\3c /style\\3e \\3c meta http-equiv=\"refresh\" ",
+            "content=\"0;url=data:text/html,alert\"\\3e </style><p>Safe</p>",
+        ),
+        concat!(
+            "<style>p { color: red; } \\3c /style\\3e ",
+            "\\3c form action=\"https://evil.test\"\\3e ",
+            "\\3c input name=\"pw\"\\3e \\3c /form\\3e </style><p>Safe</p>",
+        ),
+        concat!(
+            "<style>p { color: red; } \\<\\/style\\>",
+            "\\<img src=x onerror=alert(1)\\></style><p>Safe</p>",
+        ),
+    ];
+
+    for html in cases {
+        let clean = sanitize_html(html, &CidImages::new());
+        let lower = clean.to_ascii_lowercase();
+        assert_eq!(
+            lower.matches("</style>").count(),
+            1,
+            "exactly one closing style tag allowed: {clean}"
+        );
+        let style_start = lower.find("<style").unwrap();
+        let body_start = lower[style_start..].find('>').unwrap() + style_start + 1;
+        let style_end = lower.find("</style>").unwrap();
+        assert!(
+            !lower[body_start..style_end].contains('<'),
+            "style block must never contain raw '<': {clean}"
+        );
+        for tag in ["<meta", "<form", "<input", "<script", "<img"] {
+            assert!(
+                !lower.contains(tag),
+                "injected {tag} escaped style: {clean}"
+            );
+        }
+        assert!(
+            clean.contains("<p>Safe</p>"),
+            "safe body preserved: {clean}"
+        );
+    }
+
+    let preserved = sanitize_html(
+        "<style>p { color: red; } \\3c /style\\3e </style><p>Safe</p>",
+        &CidImages::new(),
+    );
+    assert!(
+        preserved.contains("color: red"),
+        "benign CSS alongside breakout attempt preserved: {preserved}"
+    );
+}
+
 fn wire_header(name: &str, value: &str) -> WireHeader {
     WireHeader {
         name: name.to_owned(),

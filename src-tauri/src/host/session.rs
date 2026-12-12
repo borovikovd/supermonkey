@@ -154,13 +154,25 @@ impl Session {
     }
 
     pub fn request_quit(&self) {
+        let _ = self.start_quit();
+    }
+
+    #[must_use]
+    pub fn on_exit_requested(&self) -> bool {
+        self.start_quit()
+    }
+
+    fn start_quit(&self) -> bool {
         let connected = {
             let mut st = self.inner.state.lock();
-            if st.quit != QuitPhase::Running {
-                return;
+            match st.quit {
+                QuitPhase::Running => {
+                    st.quit = QuitPhase::Quitting;
+                    st.connected
+                }
+                QuitPhase::Quitting => return true,
+                QuitPhase::Exited => return false,
             }
-            st.quit = QuitPhase::Quitting;
-            st.connected
         };
 
         if !connected {
@@ -168,7 +180,7 @@ impl Session {
             self.inner.handle.spawn(async move {
                 this.finish_exit(true).await;
             });
-            return;
+            return true;
         }
 
         self.inner.host.emit(AppEvent::QuitRequested);
@@ -183,6 +195,7 @@ impl Session {
                 }
             }
         });
+        true
     }
 
     pub fn quit_now(&self) {

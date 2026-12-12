@@ -22,6 +22,7 @@ use super::sync::worker::AccountSlot;
 use super::writer_state::ChangeNotifier;
 
 const LISTING_PAGE_SIZE: u32 = 15;
+const LISTING_FETCH_CONCURRENCY: usize = 4;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -424,38 +425,30 @@ async fn fetch_listing_page(
     }
 }
 
-async fn resolve_or_fetch_hit(
-    slot: &AccountSlot,
-    gmail: &Gmail,
-    gtid: GmailThreadId,
-) -> Result<Option<ThreadId>, GmailError> {
-    let acct = slot.account;
-    let Ok((gtid, found)) = slot
-        .pool
-        .read(move |db| {
-            let found = db.thread_by_gmail(acct, &gtid)?;
-            Ok::<_, crate::db::StoreError>((gtid, found))
-        })
+fn spawn_listing_fetch(
+    in_flight: &mut tokio::task::JoinSet<(usize, Result<Option<ThreadId>, GmailError>)>,
+    slot: &Arc<AccountSlot>,
+    gmail: &Arc<Gmail>,
+    (idx, gtid): (usize, GmailThreadId),
+) {
+    let slot = Arc::clone(slot);
+    let gmail = Arc::clone(gmail);
+    in_flight.spawn(async move {
+        let res = fetch_and_ingest_thread(
+            &slot,
+            &gmail,
+            &gtid,
+            IngestOpts {
+                format: Format::Metadata,
+                priority: GmailPriority::P3,
+                notify_new_mail: false,
+                save_attachments: false,
+            },
+        )
         .await
-    else {
-        return Ok(None);
-    };
-    if let Some(tid) = found {
-        return Ok(Some(tid));
-    }
-    fetch_and_ingest_thread(
-        slot,
-        gmail,
-        &gtid,
-        IngestOpts {
-            format: Format::Metadata,
-            priority: GmailPriority::P3,
-            notify_new_mail: false,
-            save_attachments: false,
-        },
-    )
-    .await
-    .map(|r| r.thread_id)
+        .map(|r| r.thread_id);
+        (idx, res)
+    });
 }
 
 struct LoadedPage {
@@ -464,24 +457,57 @@ struct LoadedPage {
 }
 
 async fn load_listing_page(
-    slot: &AccountSlot,
-    gmail: &Gmail,
+    slot: &Arc<AccountSlot>,
+    gmail: &Arc<Gmail>,
     query: &RemoteQuery,
     page_token: Option<&PageToken>,
 ) -> Result<LoadedPage, GmailError> {
     let page = fetch_listing_page(gmail, &slot.pool, slot.account, query, page_token).await?;
-    let mut hits = Vec::with_capacity(page.threads.len());
-    for tref in page.threads {
-        match resolve_or_fetch_hit(slot, gmail, tref.id).await {
-            Ok(Some(tid)) => hits.push(tid),
-            Err(err) if err.is_transient() || err.is_auth_failed() => {
-                return Err(err);
+    let acct = slot.account;
+    let ids: Vec<GmailThreadId> = page.threads.into_iter().map(|t| t.id).collect();
+    let (mut resolved, missing) = slot
+        .pool
+        .read(move |db| {
+            let mut resolved = vec![None; ids.len()];
+            let mut missing = Vec::new();
+            for (idx, gtid) in ids.into_iter().enumerate() {
+                if let Some(tid) = db.thread_by_gmail(acct, &gtid)? {
+                    if let Some(cell) = resolved.get_mut(idx) {
+                        *cell = Some(tid);
+                    }
+                } else {
+                    missing.push((idx, gtid));
+                }
             }
-            Ok(None) | Err(_) => {}
+            Ok::<_, crate::db::StoreError>((resolved, missing))
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut pending = missing.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    for item in pending.by_ref().take(LISTING_FETCH_CONCURRENCY) {
+        spawn_listing_fetch(&mut in_flight, slot, gmail, item);
+    }
+    while let Some(joined) = in_flight.join_next().await {
+        if let Ok((idx, res)) = joined {
+            match res {
+                Ok(tid) => {
+                    if let Some(cell) = resolved.get_mut(idx) {
+                        *cell = tid;
+                    }
+                }
+                Err(err) if err.is_transient() || err.is_auth_failed() => return Err(err),
+                Err(_) => {}
+            }
+        }
+        if let Some(item) = pending.next() {
+            spawn_listing_fetch(&mut in_flight, slot, gmail, item);
         }
     }
+
     Ok(LoadedPage {
-        hits,
+        hits: resolved.into_iter().flatten().collect(),
         next: page.next_page_token,
     })
 }

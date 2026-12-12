@@ -135,6 +135,11 @@
     "why": "an @ in the local part"
   },
   {
+    "address": "josé@kite.test",
+    "valid": false,
+    "why": "a non-ASCII character in the local part"
+  },
+  {
     "address": "@kite.test",
     "valid": false,
     "why": "no local part"
