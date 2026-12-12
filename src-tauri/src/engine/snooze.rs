@@ -9,8 +9,9 @@ use crate::model::{
 };
 
 use super::events::Effect;
+use super::ops_payload::{ModifyOpPayloadRef, ThreadChangeRef};
 use super::runtime::{Activity, Clock, Kick, WaitOutcome};
-use super::writer_state::{ModifyOpPayloadRef, ThreadChangeRef, WriterState};
+use super::writer_state::WriterState;
 
 pub(crate) async fn wake_due_snoozes(
     writer: &Writer<WriterState>,

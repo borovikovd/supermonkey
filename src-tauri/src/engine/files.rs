@@ -10,11 +10,11 @@ use crate::model::DraftId;
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-pub struct DraftFiles {
+pub struct FileStore {
     root: PathBuf,
 }
 
-impl DraftFiles {
+impl FileStore {
     #[must_use]
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn read_attachment_rejects_paths_outside_draft_and_attachment_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        let files = DraftFiles::new(dir.path());
+        let files = FileStore::new(dir.path());
         let draft = DraftId("d1".to_owned());
         let (_id, stored) = files.store_attachment(&draft, "ok.txt", b"hello").unwrap();
         assert_eq!(

@@ -8,24 +8,30 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::db::{OpenedWriter, Priority as StorePriority, ReadPool, StoreError, Writer};
+use crate::db::{
+    AccountRecord, Db, OpenedWriter, Priority as StorePriority, ReadPool, StoreError, Writer,
+};
 use crate::gmail::{
     HttpClient, OAuthConfig, Priority as GmailPriority, QuotaConfig, Scheduler, TokenFile,
 };
 use crate::model::ipc::{CommandError, ErrorKind};
 use crate::model::{AccountId, EventSeq, SettingKey, SplitId, ThreadId};
 
-use super::actions;
+use super::draft_actions;
 use super::events::{Effect, EffectBus, NewMailAlert};
-use super::files::DraftFiles;
+use super::files::FileStore;
+use super::invalidation::{ChangeNotifier, ChangeSink};
 use super::listings::ListingManager;
 use super::network::Network;
 use super::notify::{NotificationTracker, refresh_badge};
+use super::outbox;
+use super::presence::Presence;
 use super::runtime::{Activity, Busy, Clock, Kick, Tasks};
 use super::snooze::{next_snooze, run_snooze_loop, wake_due_snoozes};
-use super::sync::drafts::{download_carried_draft_attachments, reload_single_draft_from_gmail};
+use super::sync::draft_reconcile::reload_single_draft_from_gmail;
+use super::sync::draft_upload::download_carried_draft_attachments;
 use super::sync::{AccountManager, GmailEnv};
-use super::writer_state::{ChangeNotifier, ChangeSink, Presence, WriterState};
+use super::writer_state::WriterState;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -33,6 +39,11 @@ pub(crate) fn log_err<T, E: std::fmt::Display>(what: &'static str, res: Result<T
     if let Err(err) = res {
         tracing::warn!(error = %err, "failed to {what}");
     }
+}
+
+pub(super) fn require_account(db: Db<'_>, account: AccountId) -> Result<AccountRecord, CoreError> {
+    db.account(account)?
+        .ok_or_else(|| CoreError::other("That account is no longer in Supermonkey"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +164,7 @@ pub(crate) struct SyncEnv {
     pub(crate) clock: Clock,
     pub(crate) network: Network,
     pub(crate) activity: Activity,
-    pub(crate) files: DraftFiles,
+    pub(crate) files: FileStore,
     pub(crate) bus: EffectBus,
     pub(crate) notifier: ChangeNotifier,
 }
@@ -172,7 +183,7 @@ pub struct Core {
     pub(super) clock: Clock,
     activity: Activity,
     tasks: Tasks,
-    pub(super) files: DraftFiles,
+    pub(super) files: FileStore,
     pub(super) accounts: AccountManager,
     pub(super) listings: ListingManager,
     pub(super) network: Network,
@@ -203,7 +214,7 @@ impl Core {
         let http = HttpClient::new().map_err(|e| CoreError::internal(e.to_string()))?;
         let db_path = config.data_dir.join("mail.db");
         let tokens = Arc::new(TokenFile::new(config.data_dir.join("tokens.json")));
-        let files = DraftFiles::new(&config.data_dir);
+        let files = FileStore::new(&config.data_dir);
         let activity = Activity::new();
         let (bus, effects_rx) = EffectBus::new(activity.clone());
         let presence = Arc::new(Mutex::new(Presence::default()));
@@ -299,21 +310,8 @@ impl Core {
             "sweep untouched local drafts at launch",
             self.writer
                 .call(StorePriority::Sync, move |tx, state| {
-                    actions::sweep_untouched_drafts(tx, state)?;
-                    for mut ob in tx.read().outbox_all()? {
-                        if ob.item.state == crate::model::OutboxState::Sent {
-                            tx.delete_undo_for_outbox(ob.item.account, ob.item.id)?;
-                            tx.delete_outbox(ob.item.id)?;
-                            tx.delete_draft(&ob.item.draft)?;
-                            state.emit(Effect::RemoveDraftFiles(ob.item.draft));
-                        } else if ob.item.state == crate::model::OutboxState::Waiting
-                            && ob.item.send_after < now
-                            && !ob.item.delayed
-                        {
-                            ob.item.delayed = true;
-                            tx.update_outbox(&ob.item)?;
-                        }
-                    }
+                    draft_actions::sweep_untouched_drafts(tx, state)?;
+                    outbox::sweep_outbox_on_launch(tx, state, now)?;
                     Ok::<_, StoreError>(())
                 })
                 .await,
@@ -481,7 +479,7 @@ where
 
 fn spawn_file_cleanup<F>(core: &Arc<Core>, busy: Busy, what: &'static str, job: F)
 where
-    F: FnOnce(&DraftFiles) + Send + 'static,
+    F: FnOnce(&FileStore) + Send + 'static,
 {
     spawn_effect(core, busy, move |c| async move {
         let files = c.files.clone();

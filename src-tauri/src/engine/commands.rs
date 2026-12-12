@@ -1,8 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use parking_lot::Mutex;
-
 use crate::db::{Db, DraftAttachmentItem, Priority as StorePriority, WriteTx};
 use crate::model::contacts::{contact_matches_lower, is_excluded, rank};
 use crate::model::ipc::{
@@ -17,53 +15,28 @@ use crate::model::{
     SplitId, ThreadAction, ThreadId, UndoEntryId,
 };
 
-use super::actions::{
-    apply_add_attachment, apply_close_composer, apply_close_toast, apply_create_label,
-    apply_discard_draft, apply_pin, apply_remove_account, apply_save_draft, apply_save_splits,
-    apply_send_draft, apply_setting, apply_thread_action, apply_undo, sweep_untouched_drafts,
-};
 use super::attachments::open_attachment;
+use super::draft_actions::{
+    apply_add_attachment, apply_close_composer, apply_close_toast, apply_discard_draft,
+    apply_save_draft, apply_send_draft, sweep_untouched_drafts,
+};
 use super::drafts::has_carried_sources_needing_download;
 use super::events::Effect;
 use super::files::MAX_ATTACHMENT_BYTES;
+use super::mail_actions::{apply_create_label, apply_thread_action, apply_undo};
+use super::presence::DraftOpenGuard;
 use super::queries::{
     fetch_rows, project_account_summary, project_app_state, project_conversation, project_draft,
     project_draft_record, project_list,
 };
+use super::settings::{apply_pin, apply_remove_account, apply_save_splits, apply_setting};
 use super::unwanted::{
     block_sender, list_blocked_senders, sender_threads, unblock_sender, unsubscribe_thread,
 };
-use super::writer_state::{Presence, WriterState};
+use super::writer_state::WriterState;
 use super::{Core, CoreError};
 
 const MAX_AUTOCOMPLETE: usize = 6;
-
-struct DraftOpenGuard<'a> {
-    presence: &'a Mutex<Presence>,
-    draft: Option<DraftId>,
-}
-
-impl<'a> DraftOpenGuard<'a> {
-    fn enter(presence: &'a Mutex<Presence>, draft: DraftId) -> Self {
-        presence.lock().open_draft(draft.clone());
-        Self {
-            presence,
-            draft: Some(draft),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.draft = None;
-    }
-}
-
-impl Drop for DraftOpenGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(draft) = self.draft.take() {
-            self.presence.lock().close_draft(&draft);
-        }
-    }
-}
 
 impl Core {
     async fn read_ui<T, F>(&self, job: F) -> Result<T, CoreError>
@@ -546,36 +519,4 @@ async fn cleanup_unattached_file(path: std::path::PathBuf) {
         })
         .await,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn draft_open_guard_rolls_back_unless_disarmed() {
-        let presence = Mutex::new(Presence::default());
-        let first = DraftId("d-1".to_owned());
-        {
-            let _guard = DraftOpenGuard::enter(&presence, first.clone());
-            assert!(
-                presence.lock().is_draft_open(&first),
-                "guard marks draft open"
-            );
-        }
-        assert!(
-            !presence.lock().is_draft_open(&first),
-            "dropping armed guard closes draft in presence"
-        );
-
-        let second = DraftId("d-2".to_owned());
-        {
-            let mut guard = DraftOpenGuard::enter(&presence, second.clone());
-            guard.disarm();
-        }
-        assert!(
-            presence.lock().is_draft_open(&second),
-            "disarmed guard keeps draft open"
-        );
-    }
 }

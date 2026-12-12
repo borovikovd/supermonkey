@@ -15,7 +15,7 @@ use crate::model::{
     addressing,
 };
 
-use super::files::DraftFiles;
+use super::files::FileStore;
 use super::runtime::local_offset_at;
 
 #[must_use]
@@ -421,7 +421,7 @@ pub(crate) fn validate_sendable(draft: &DraftRecord) -> Result<(), String> {
 }
 
 pub(crate) fn build_draft_mime(
-    files: &DraftFiles,
+    files: &FileStore,
     draft: DraftRecord,
     identity: &Identity,
     now: Millis,

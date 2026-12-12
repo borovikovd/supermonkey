@@ -501,10 +501,11 @@ mod tests {
     use super::*;
     use crate::db::{ReadPool, Writer, open_writer};
     use crate::engine::events::EffectBus;
-    use crate::engine::files::DraftFiles;
+    use crate::engine::files::FileStore;
+    use crate::engine::invalidation::ChangeNotifier;
     use crate::engine::network::Network;
+    use crate::engine::presence::Presence;
     use crate::engine::runtime::{Activity, Clock};
-    use crate::engine::writer_state::{ChangeNotifier, Presence};
     use crate::gmail::{
         HttpClient, OAuthConfig, Outcome, QuotaConfig, RefreshToken, Scheduler, Tokens,
     };
@@ -572,7 +573,7 @@ mod tests {
             clock,
             network,
             activity,
-            files: DraftFiles::new(dir.path()),
+            files: FileStore::new(dir.path()),
             bus,
             notifier,
         });

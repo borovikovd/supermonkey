@@ -9,11 +9,10 @@ use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as Gmai
 use crate::model::{AccountId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange};
 
 use super::super::events::Effect;
+use super::super::ops_payload::{CreateLabelOpPayload, ModifyOpPayload, TrashSentOpPayload};
 use super::super::runtime::{Kick, KickGuard, WaitOutcome};
-use super::super::writer_state::{
-    CreateLabelOpPayload, LandedOp, ModifyOpPayload, TrashSentOpPayload,
-};
-use super::drafts::execute_draft_op;
+use super::super::writer_state::LandedOp;
+use super::draft_upload::execute_draft_op;
 use super::worker::AccountSlot;
 
 pub(super) enum OpOutcome {
@@ -284,7 +283,6 @@ async fn finish_modify_success(slot: &AccountSlot, op_id: OpId, payload: ModifyO
                 add: payload.add,
                 remove: payload.remove,
                 at_rev: rev,
-                min_history_id: None,
             },
         );
         Ok(())

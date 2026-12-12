@@ -8,7 +8,9 @@ use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as Gmai
 use crate::model::{GmailDraftId, GmailThreadId, OutboxId, OutboxState};
 
 use super::super::outbox::{OutboxEvent, OutboxOutcome, apply_outbox_event_tx};
-use super::drafts::{WriteDraftError, download_carried_draft_attachments, write_draft_to_gmail};
+use super::draft_upload::{
+    WriteDraftError, download_carried_draft_attachments, write_draft_to_gmail,
+};
 use super::ops::{OpOutcome, apply_worker_outcome, wait_kick};
 use super::queue::FetchPriority;
 use super::worker::AccountSlot;

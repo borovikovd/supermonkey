@@ -12,7 +12,7 @@ use crate::gmail::{
 use crate::model::{GmailMessageId, GmailThreadId, HistoryId, SyncStatus, SystemLabel, ThreadId};
 
 use super::super::events::{Effect, NewMailAlert};
-use super::drafts::reconcile_drafts_with_gmail;
+use super::draft_reconcile::reconcile_drafts_with_gmail;
 use super::ingest::{IngestOpts, IngestResult, fetch_and_ingest_thread, sighting_from_wire};
 use super::manager::paginate;
 use super::ops::wait_kick;

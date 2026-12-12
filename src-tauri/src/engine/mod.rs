@@ -1,16 +1,21 @@
-mod actions;
 mod attachments;
 mod commands;
 mod core;
+mod draft_actions;
 mod drafts;
 mod events;
 mod files;
+mod invalidation;
 mod listings;
+mod mail_actions;
 mod network;
 mod notify;
+mod ops_payload;
 mod outbox;
+mod presence;
 mod queries;
 mod runtime;
+mod settings;
 mod snooze;
 mod sync;
 mod unwanted;
@@ -18,8 +23,9 @@ mod writer_state;
 
 pub(crate) use core::log_err;
 pub use core::{Core, CoreConfig, CoreError, Notification, Platform};
-pub use files::DraftFiles;
+pub use files::FileStore;
+pub use invalidation::ChangeSink;
 #[cfg(any(test, feature = "fake"))]
 pub use runtime::ManualClock;
 pub use runtime::{Activity, Busy, Clock, ClockSleep};
-pub use writer_state::{ChangeSink, WriterState};
+pub use writer_state::WriterState;

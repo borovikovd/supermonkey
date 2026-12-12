@@ -12,15 +12,17 @@ use crate::gmail::{
 use crate::mime::{CidImages, Part, parse_message, snippet_text};
 use crate::model::{
     AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, Identity, LabelId, LabelSet, Millis,
-    OpKind, OutboxState, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
+    OpKind, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
 };
 
-use super::super::actions::schedule_draft_upsert;
 use super::super::attachments::apply_quarantine;
+use super::super::draft_actions::schedule_draft_upsert;
 use super::super::drafts::complete_waiting_drafts_for_message;
 use super::super::events::{Effect, NewMailAlert};
 use super::super::files::sanitize_filename;
-use super::super::writer_state::{ModifyOpPayload, TrashSentOpPayload, WriterState};
+use super::super::ops_payload::{ModifyOpPayload, TrashSentOpPayload};
+use super::super::outbox::cleanup_landed_outbox;
+use super::super::writer_state::WriterState;
 use super::worker::AccountSlot;
 
 #[derive(Debug, Default)]
@@ -405,14 +407,7 @@ fn commit_ingested_thread(
         }
     }
 
-    reapply_local_ops(
-        tx,
-        state,
-        account,
-        args.start_rev,
-        args.wire_history,
-        &mut prepared,
-    )?;
+    reapply_local_ops(tx, state, account, args.start_rev, &mut prepared)?;
 
     if prepared.iter().all(|p| p.new_msg.is_draft) {
         if let Some(tid) = existing_tid {
@@ -475,21 +470,9 @@ fn commit_ingested_thread(
         tx.set_thread_history_id(tid, h)?;
     }
 
-    for ob in tx.read().outbox_for_thread(tid)? {
-        if ob.item.state == OutboxState::Sent
-            && ob.item.toast_closed
-            && ob
-                .item
-                .sent_message_id
-                .as_ref()
-                .is_some_and(|gmid| sightings.iter().any(|s| s.gmail_msg_id == *gmid))
-        {
-            tx.delete_undo_for_outbox(account, ob.item.id)?;
-            tx.delete_outbox(ob.item.id)?;
-            tx.delete_draft(&ob.item.draft)?;
-            state.emit(Effect::RemoveDraftFiles(ob.item.draft));
-        }
-    }
+    cleanup_landed_outbox(tx, state, tid, |gmid| {
+        sightings.iter().any(|s| s.gmail_msg_id == *gmid)
+    })?;
 
     for msg_id in stored_body_ids {
         for draft in complete_waiting_drafts_for_message(tx, msg_id)? {
@@ -653,28 +636,17 @@ fn load_label_maps(
     Ok((remapped, known_locals))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "local-wins overlay applies both recently landed and still-queued ops against incoming thread"
-)]
 fn reapply_local_ops(
     tx: &WriteTx<'_>,
     state: &WriterState,
     account: AccountId,
     start_rev: Rev,
-    wire_history: Option<HistoryId>,
     prepared: &mut [PreparedMessage],
 ) -> Result<(), StoreError> {
     let landed = state.freshness.landed_since(account, start_rev);
     let queued = tx.read().all_ops(account)?;
 
     for op in landed {
-        if wire_history
-            .zip(op.min_history_id)
-            .is_some_and(|(wh, mh)| wh >= mh)
-        {
-            continue;
-        }
         apply_label_overlay(prepared, &op.gmail_msg_ids, &op.add, &op.remove);
     }
 

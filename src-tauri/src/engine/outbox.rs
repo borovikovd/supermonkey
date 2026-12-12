@@ -1,11 +1,15 @@
-use crate::db::{NewNotice, NewOp, OutboxItem, StoreError, WriteTx};
+use crate::db::{NewNotice, NewOp, NewOutbox, OutboxItem, StoreError, UndoAction, WriteTx};
 use crate::model::{
-    AccountId, GmailDraftId, GmailMessageId, NoticeKind, OpKind, OutboxId, OutboxState, SystemLabel,
+    AccountId, DraftId, GmailDraftId, GmailMessageId, Millis, NoticeKind, OpKind, OutboxId,
+    OutboxState, SystemLabel, ThreadId, UndoEntryId,
 };
 
-use super::actions::schedule_draft_upsert;
+use super::draft_actions::schedule_draft_upsert;
 use super::events::Effect;
-use super::writer_state::{TrashSentOpPayload, WriterState};
+use super::ops_payload::TrashSentOpPayload;
+use super::writer_state::WriterState;
+
+const SEND_DELAY_MS: i64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutboxEvent {
@@ -211,6 +215,66 @@ fn step_send_succeeded(item: &mut OutboxItem, message_id: GmailMessageId) -> Out
     OutboxCommand::FetchSentThread { keep_row: true }
 }
 
+pub(crate) fn enqueue_outbox_send(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    account: AccountId,
+    draft: DraftId,
+    thread: Option<ThreadId>,
+) -> Result<UndoEntryId, StoreError> {
+    let send_after = Millis(state.clock.now().0.saturating_add(SEND_DELAY_MS));
+    let outbox_id = tx.insert_outbox(NewOutbox {
+        account,
+        draft,
+        thread,
+        send_after,
+        gmail_draft_id: None,
+    })?;
+    let undo_id = tx.record_undo(
+        account,
+        Some(outbox_id),
+        &UndoAction::Send { outbox: outbox_id },
+    )?;
+    state.emit(Effect::KickOutbox(account));
+    Ok(undo_id)
+}
+
+pub(crate) fn sweep_outbox_on_launch(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    now: Millis,
+) -> Result<(), StoreError> {
+    for mut ob in tx.read().outbox_all()? {
+        if ob.item.state == OutboxState::Sent {
+            delete_outbox_and_draft(tx, state, ob.item)?;
+        } else if ob.item.state == OutboxState::Waiting
+            && ob.item.send_after < now
+            && !ob.item.delayed
+        {
+            ob.item.delayed = true;
+            tx.update_outbox(&ob.item)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_landed_outbox(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    thread: ThreadId,
+    is_landed: impl Fn(&GmailMessageId) -> bool,
+) -> Result<(), StoreError> {
+    for ob in tx.read().outbox_for_thread(thread)? {
+        if ob.item.state == OutboxState::Sent
+            && ob.item.toast_closed
+            && ob.item.sent_message_id.as_ref().is_some_and(&is_landed)
+        {
+            delete_outbox_and_draft(tx, state, ob.item)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_outbox_event_tx(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
@@ -373,7 +437,7 @@ fn trash_local_sent_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DraftId, Millis, Rev};
+    use crate::model::Rev;
 
     fn mid() -> GmailMessageId {
         GmailMessageId("m1".to_owned())

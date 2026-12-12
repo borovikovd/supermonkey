@@ -7,8 +7,8 @@ use crate::gmail::{GmailError, HttpClient, Outcome};
 use crate::model::ipc::DbChanged;
 
 use super::events::{Effect, EffectBus};
+use super::invalidation::ChangeNotifier;
 use super::runtime::{Activity, Clock, Kick, Signal, Tasks, WaitOutcome};
-use super::writer_state::ChangeNotifier;
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
