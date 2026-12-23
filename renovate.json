@@ -1,0 +1,81 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "schedule": ["before 6am on monday"],
+  "minimumReleaseAge": "7 days",
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "platformAutomerge": true,
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^src-tauri/Cargo\\.toml$/"],
+      "matchStrings": ["rust-version\\s*=\\s*\"(?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+)",
+      "versioningTemplate": "semver-coerced"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "automerge": true
+    },
+    {
+      "matchDatasources": ["rust-version"],
+      "groupName": "Rust toolchain",
+      "automerge": true
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust minor and patch"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tauri", "/^tauri-/"],
+      "groupName": "Tauri (Rust)"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "JS minor and patch"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["react", "react-dom", "@types/react", "@types/react-dom"],
+      "groupName": "React"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["/^@tiptap\\//"],
+      "groupName": "TipTap"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["/^@tauri-apps\\//"],
+      "groupName": "Tauri (JS)"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": [
+        "vite",
+        "vite-plus",
+        "/^@vitejs\\//",
+        "tailwindcss",
+        "/^@tailwindcss\\//",
+        "/^oxc-/"
+      ],
+      "groupName": "Vite+ and Tailwind"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "automerge": true
+    }
+  ]
+}
