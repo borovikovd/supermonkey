@@ -1,6 +1,6 @@
 use std::str::FromStr as _;
 
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension as _, Params, Row, ToSql};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -18,8 +18,8 @@ macro_rules! sql_int_id {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl ToSql for $ty {
-                fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                    Ok(ToSqlOutput::from(self.0))
+                fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+                    self.0.to_sql(assign)
                 }
             }
 
@@ -36,8 +36,8 @@ macro_rules! sql_str_id {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl ToSql for $ty {
-                fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                    Ok(ToSqlOutput::from(self.0.as_str()))
+                fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+                    self.0.as_str().to_sql(assign)
                 }
             }
 
@@ -54,8 +54,8 @@ macro_rules! sql_text_enum {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl ToSql for $ty {
-                fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                    Ok(ToSqlOutput::from(self.as_str()))
+                fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+                    self.as_str().to_sql(assign)
                 }
             }
 
@@ -105,10 +105,8 @@ sql_text_enum!(
 );
 
 impl ToSql for HistoryId {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Owned(rusqlite::types::Value::Text(
-            self.0.to_string(),
-        )))
+    fn to_sql(&self, assign: Assign<'_>) -> rusqlite::Result<()> {
+        self.0.to_string().to_sql(assign)
     }
 }
 
