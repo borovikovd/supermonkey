@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.25",
-    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/api": "^2.13.0",
     "@tiptap/extension-hard-break": "^3.32.2",
     "@tiptap/extension-strike": "^3.32.2",
     "@tiptap/extensions": "^3.32.2",
@@ -33,7 +33,7 @@
     "@commitlint/config-conventional": "^21.2.4",
     "@playwright/test": "^1.64.1",
     "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/cli": "^2.12.4",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
