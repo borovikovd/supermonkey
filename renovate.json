@@ -8,6 +8,11 @@
   "platformAutomerge": true,
   "automergeType": "pr",
   "automergeStrategy": "squash",
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["before 6am on monday"]
+  },
   "customManagers": [
     {
       "customType": "regex",
@@ -45,6 +50,12 @@
       "matchCurrentVersion": "!/^0\\./",
       "matchUpdateTypes": ["minor"],
       "groupName": "Rust minor and patch"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tauri", "/^tauri-/"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "enabled": false
     },
     {
       "matchManagers": ["cargo"],
