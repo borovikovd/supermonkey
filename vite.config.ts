@@ -153,7 +153,7 @@ export default defineConfig({
           // A release build needs an OAuth client; linting gets a placeholder,
           // so the gate runs without the real, git-ignored one.
           "SUPERMONKEY_OAUTH_CLIENT=lint/oauth-client.json cargo clippy -p supermonkey --release -q -- -D warnings",
-          "cargo doc --workspace --no-deps -q",
+          "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps -q",
         ],
         cwd: "src-tauri",
       },
