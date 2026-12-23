@@ -1,8 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "menu integration test fails via expect when standard menu setup breaks"
-)]
-
 use supermonkey_lib::host::menu::{QUIT_ID, build};
 use tauri::menu::{MenuItemKind, Submenu};
 

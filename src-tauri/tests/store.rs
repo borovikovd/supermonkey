@@ -65,7 +65,6 @@ fn writer_savepoints_rollbacks_panics_rev_and_idempotent_stop() {
 
 #[expect(
     clippy::redundant_closure_for_method_calls,
-    clippy::unwrap_used,
     reason = "test helper closure preserves higher-ranked lifetime over Db<'_>"
 )]
 fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::db::AccountRecord> {
@@ -74,7 +73,6 @@ fn read_accounts(pool: &ReadPool) -> Vec<supermonkey_lib::db::AccountRecord> {
 
 #[expect(
     clippy::redundant_closure_for_method_calls,
-    clippy::unwrap_used,
     reason = "test helper closure preserves higher-ranked lifetime over Db<'_>"
 )]
 fn read_rev(pool: &ReadPool) -> Rev {

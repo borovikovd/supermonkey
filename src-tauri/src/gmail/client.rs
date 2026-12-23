@@ -292,11 +292,7 @@ impl Gmail {
                 COST_ATTACHMENT,
             )
             .await?;
-        Ok(part
-            .data
-            .as_deref()
-            .map(decode_base64_lenient)
-            .unwrap_or_default())
+        Ok(part.data.as_deref().map_or_default(decode_base64_lenient))
     }
 
     pub async fn list_drafts(

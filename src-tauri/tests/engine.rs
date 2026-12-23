@@ -38,10 +38,6 @@ impl Platform for TestPlatform {
     }
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "integration test harness fails via unwrap on setup errors"
-)]
 async fn open_core_in(data_dir: &Path, start: Millis) -> (Arc<Core>, Arc<Mutex<Vec<DbChanged>>>) {
     let cfg = CoreConfig {
         data_dir: data_dir.to_path_buf(),
@@ -61,10 +57,6 @@ async fn open_core_in(data_dir: &Path, start: Millis) -> (Arc<Core>, Arc<Mutex<V
     (core, changes)
 }
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "integration test harness fails via unwrap on setup errors"
-)]
 async fn open_test_core(
     start: Millis,
 ) -> (tempfile::TempDir, Arc<Core>, Arc<Mutex<Vec<DbChanged>>>) {

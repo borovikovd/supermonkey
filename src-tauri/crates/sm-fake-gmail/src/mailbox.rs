@@ -486,7 +486,7 @@ impl Mailbox {
 fn thread_summary_json(thread_id: &str, messages: &[&Msg]) -> Value {
     json!({
         "id": thread_id,
-        "snippet": messages.last().map(|m| m.snippet.as_str()).unwrap_or_default(),
+        "snippet": messages.last().map_or_default(|m| m.snippet.as_str()),
         "historyId": messages.iter().map(|m| m.history_id).max().unwrap_or_default().to_string(),
     })
 }

@@ -1,8 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "IPC contract test fails via expect when command bindings or handlers diverge"
-)]
-
 use std::collections::HashSet;
 use std::path::Path;
 

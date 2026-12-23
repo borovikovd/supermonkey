@@ -76,8 +76,7 @@ impl ListingManager {
             .active
             .lock()
             .get(key)
-            .map(|e| e.state.clone())
-            .unwrap_or_default()
+            .map_or_default(|e| e.state.clone())
     }
 
     pub(crate) fn watch(&self, key: ListQuery) {

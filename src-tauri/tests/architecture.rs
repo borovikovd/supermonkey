@@ -1,8 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "integration tests fail via expect on broken invariants"
-)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 

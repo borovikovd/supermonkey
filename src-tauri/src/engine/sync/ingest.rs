@@ -270,9 +270,7 @@ async fn prepare_wire_thread(
         };
 
         let snippet = if msg.snippet.is_empty() {
-            body.as_ref()
-                .map(|b| snippet_text(&b.html))
-                .unwrap_or_default()
+            body.as_ref().map_or_default(|b| snippet_text(&b.html))
         } else {
             match html_escape::decode_html_entities(&msg.snippet) {
                 std::borrow::Cow::Borrowed(_) => msg.snippet,
@@ -594,9 +592,8 @@ fn collect_new_mail_alerts(
     before_thread: Option<&Thread>,
     after_thread: &Thread,
 ) -> Result<Vec<NewMailAlert>, StoreError> {
-    let old_ids: HashSet<&GmailMessageId> = before_thread
-        .map(|t| t.messages().iter().map(|m| &m.gmail_id).collect())
-        .unwrap_or_default();
+    let old_ids: HashSet<&GmailMessageId> =
+        before_thread.map_or_default(|t| t.messages().iter().map(|m| &m.gmail_id).collect());
     let mut all_identities: Option<Vec<Identity>> = None;
     let mut alerts = Vec::new();
     for msg in after_thread.messages() {

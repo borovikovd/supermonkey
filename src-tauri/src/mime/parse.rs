@@ -572,17 +572,13 @@ pub(crate) fn bare_id(raw: &str) -> Option<String> {
 
 pub(crate) fn message_ids(raw: &str) -> Vec<String> {
     let parsed = HeaderForm::MessageIds.parse(raw.as_bytes());
-    let mut out: Vec<String> = parsed
-        .value()
-        .as_text_list()
-        .map(|list| {
-            list.iter()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>')))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out: Vec<String> = parsed.value().as_text_list().map_or_default(|list| {
+        list.iter()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("<{}>", id.trim_matches(|c| c == '<' || c == '>')))
+            .collect()
+    });
     if out.is_empty() {
         for tok in raw.split_whitespace() {
             if tok.contains('@') {

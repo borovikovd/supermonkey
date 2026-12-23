@@ -276,8 +276,7 @@ fn json_body(body: &Bytes) -> ApiResult<Value> {
 fn string_list(value: &Value) -> Vec<&str> {
     value
         .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect())
 }
 
 async fn profile(caller: Caller) -> ApiResult {
@@ -517,14 +516,11 @@ async fn create_filter(caller: Caller, body: Bytes) -> ApiResult {
             .filter(|f| !f.is_empty())
             .ok_or_else(|| ApiError::BadRequest("Filter criteria must have from".into()))?;
         let labels = |key: &str| -> Vec<String> {
-            body["action"][key]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|l| l.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
+            body["action"][key].as_array().map_or_default(|a| {
+                a.iter()
+                    .filter_map(|l| l.as_str().map(str::to_owned))
+                    .collect()
+            })
         };
         let (add, remove) = (labels("addLabelIds"), labels("removeLabelIds"));
         if mb
