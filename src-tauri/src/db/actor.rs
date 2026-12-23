@@ -302,6 +302,8 @@ impl<S> Runner<S> {
             rolled_back(on_rollback.as_mut(), state);
             return Err(err.into());
         }
+        // Rev(0) signals a read-only / no-op job so UI optimistic settlement can
+        // evict the pending op immediately without waiting for a DbChanged bump.
         let committed_rev = if finished.wrote {
             *rev = next;
             next

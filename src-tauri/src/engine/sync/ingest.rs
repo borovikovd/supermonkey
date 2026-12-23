@@ -11,8 +11,9 @@ use crate::gmail::{
 };
 use crate::mime::{CidImages, Part, parse_message, snippet_text};
 use crate::model::{
-    AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, Identity, LabelId, LabelSet, Millis,
-    OpKind, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim, is_forward_subject,
+    AccountId, Addr, GmailMessageId, GmailThreadId, HistoryId, Identity, LabelId, LabelSet,
+    MessageId, Millis, OpKind, Rev, SystemLabel, Thread, ThreadId, gmail_draft_aim,
+    is_forward_subject,
 };
 
 use super::super::attachments::apply_quarantine;
@@ -325,11 +326,58 @@ struct CommitArgs<'a> {
     notify_new_mail: bool,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "single transaction commits messages, local-wins overlay, bodies, waiting drafts, snooze, contacts, and alerts"
-)]
+struct PriorThread {
+    identity: Identity,
+    tid: Option<ThreadId>,
+    row: Option<crate::db::ThreadRow>,
+    thread: Option<Thread>,
+    messages: Vec<MessageRecord>,
+}
+
+impl PriorThread {
+    fn load(
+        tx: &WriteTx<'_>,
+        account: AccountId,
+        gmail_tid: &GmailThreadId,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(acct) = tx.read().account(account)? else {
+            return Ok(None);
+        };
+        let tid = tx.read().thread_by_gmail(account, gmail_tid)?;
+        let row = tid
+            .map(|id| tx.read().thread_row(id))
+            .transpose()?
+            .flatten();
+        let thread = tid.map(|id| tx.read().thread_facts(id)).transpose()?;
+        let messages = tid
+            .map(|id| tx.read().thread_messages(id))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Some(Self {
+            identity: acct.into_identity(),
+            tid,
+            row,
+            thread,
+            messages,
+        }))
+    }
+
+    fn is_outdated(&self, incoming: Option<HistoryId>) -> bool {
+        self.row
+            .as_ref()
+            .and_then(|r| r.history_id)
+            .zip(incoming)
+            .is_some_and(|(cur, wire)| wire < cur)
+    }
+}
+
+struct SyncedMessages {
+    tid: ThreadId,
+    added_messages: bool,
+    sightings: Vec<ContactSighting>,
+    stored_body_ids: Vec<MessageId>,
+}
+
 fn commit_ingested_thread(
     tx: &mut WriteTx<'_>,
     state: &mut WriterState,
@@ -337,49 +385,103 @@ fn commit_ingested_thread(
     mut prepared: Vec<PreparedMessage>,
 ) -> Result<IngestResult, StoreError> {
     let account = args.account;
-    let Some(acct) = tx.read().account(account)? else {
+    let Some(prior) = PriorThread::load(tx, account, args.gmail_tid)? else {
         return Ok(IngestResult::default());
     };
-    let identity = acct.into_identity();
 
-    let existing_tid = tx.read().thread_by_gmail(account, args.gmail_tid)?;
-    let before_row = existing_tid
-        .map(|tid| tx.read().thread_row(tid))
-        .transpose()?
-        .flatten();
-    let before_thread = existing_tid
-        .map(|tid| tx.read().thread_facts(tid))
-        .transpose()?;
-    let prior_msgs = existing_tid
-        .map(|tid| tx.read().thread_messages(tid))
-        .transpose()?
-        .unwrap_or_default();
-
-    let is_outdated = before_row
-        .as_ref()
-        .and_then(|r| r.history_id)
-        .zip(args.wire_history)
-        .is_some_and(|(cur, incoming)| incoming < cur);
-
-    if is_outdated {
-        if args.full_fetch
-            && let Some(tid) = existing_tid
-        {
-            store_missing_bodies(tx, state, &prior_msgs, &prepared)?;
-            return Ok(IngestResult {
-                thread_id: Some(tid),
-                ..IngestResult::default()
-            });
+    if prior.is_outdated(args.wire_history) {
+        // An outdated response must not regress metadata/labels, but a Full fetch
+        // can still safely backfill missing bodies on already-known messages.
+        if args.full_fetch && prior.tid.is_some() {
+            store_missing_bodies(tx, state, &prior.messages, &prepared)?;
         }
         return Ok(IngestResult {
-            thread_id: existing_tid,
+            thread_id: prior.tid,
             ..IngestResult::default()
         });
     }
 
+    let unknown_labels = remap_and_check_labels(tx, account, &mut prepared)?;
+    reapply_local_ops(tx, state, account, args.start_rev, &mut prepared)?;
+
+    if prepared.iter().all(|p| p.new_msg.is_draft) {
+        if let Some(tid) = prior.tid {
+            tx.delete_thread(tid)?;
+            state.emit(Effect::RefreshBadge);
+        }
+        return Ok(IngestResult {
+            unknown_labels,
+            ..IngestResult::default()
+        });
+    }
+
+    let tid = tx.place_thread(account, args.gmail_tid, args.wire_history)?;
+    let synced = sync_thread_messages(tx, account, tid, &prior.messages, prepared)?;
+    tx.derive_thread(tid)?;
+    if let Some(h) = args.wire_history {
+        tx.set_thread_history_id(tid, h)?;
+    }
+
+    let alerts = reconcile_post_commit(tx, state, &args, &prior, &synced)?;
+    state.emit(Effect::RefreshBadge);
+    Ok(IngestResult {
+        thread_id: Some(tid),
+        unknown_labels,
+        added_messages: synced.added_messages,
+        alerts,
+    })
+}
+
+fn reconcile_post_commit(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    args: &CommitArgs<'_>,
+    prior: &PriorThread,
+    synced: &SyncedMessages,
+) -> Result<Vec<NewMailAlert>, StoreError> {
+    let tid = synced.tid;
+    cleanup_landed_outbox(tx, state, tid, |gmid| {
+        synced.sightings.iter().any(|s| s.gmail_msg_id == *gmid)
+    })?;
+    complete_waiting_drafts(tx, state, &synced.stored_body_ids)?;
+
+    let after_row = tx.read().thread_row(tid)?;
+    let after_thread = tx.read().thread_facts(tid)?;
+
+    if prior.row.as_ref().and_then(|r| r.snooze_until).is_some()
+        && after_row.as_ref().is_some_and(|r| r.in_inbox)
+        && Thread::gained_inbox(prior.thread.as_ref(), &after_thread, &prior.identity)
+    {
+        tx.set_thread_snooze(tid, None)?;
+        state.emit(Effect::KickSnooze);
+    }
+
+    if !synced.sightings.is_empty() {
+        tx.record_contacts(args.account, &synced.sightings)?;
+    }
+    relink_unlinked_drafts_to_thread(tx, args.account, tid, args.gmail_tid, &after_thread)?;
+
+    if args.notify_new_mail {
+        collect_new_mail_alerts(
+            tx,
+            tid,
+            args.gmail_tid,
+            prior.thread.as_ref(),
+            &after_thread,
+        )
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn remap_and_check_labels(
+    tx: &WriteTx<'_>,
+    account: AccountId,
+    prepared: &mut [PreparedMessage],
+) -> Result<bool, StoreError> {
     let (remapped, known_locals) = load_label_maps(tx, account)?;
     let mut unknown_labels = false;
-    for item in &mut prepared {
+    for item in prepared {
         let needs_remap = !remapped.is_empty()
             && item
                 .new_msg
@@ -406,21 +508,16 @@ fn commit_ingested_thread(
                 });
         }
     }
+    Ok(unknown_labels)
+}
 
-    reapply_local_ops(tx, state, account, args.start_rev, &mut prepared)?;
-
-    if prepared.iter().all(|p| p.new_msg.is_draft) {
-        if let Some(tid) = existing_tid {
-            tx.delete_thread(tid)?;
-            state.emit(Effect::RefreshBadge);
-        }
-        return Ok(IngestResult {
-            unknown_labels,
-            ..IngestResult::default()
-        });
-    }
-
-    let tid = tx.place_thread(account, args.gmail_tid, args.wire_history)?;
+fn sync_thread_messages(
+    tx: &mut WriteTx<'_>,
+    account: AccountId,
+    tid: ThreadId,
+    prior_msgs: &[MessageRecord],
+    prepared: Vec<PreparedMessage>,
+) -> Result<SyncedMessages, StoreError> {
     let prior_gids: HashSet<&GmailMessageId> = prior_msgs.iter().map(|m| &m.gmail_id).collect();
     let added_messages = prepared
         .iter()
@@ -428,7 +525,7 @@ fn commit_ingested_thread(
     if !prior_msgs.is_empty() {
         let incoming_gids: HashSet<&GmailMessageId> =
             prepared.iter().map(|p| &p.new_msg.gmail_id).collect();
-        for old in &prior_msgs {
+        for old in prior_msgs {
             if !incoming_gids.contains(&old.gmail_id) {
                 tx.delete_message(old.id)?;
             }
@@ -465,16 +562,20 @@ fn commit_ingested_thread(
         });
     }
 
-    tx.derive_thread(tid)?;
-    if let Some(h) = args.wire_history {
-        tx.set_thread_history_id(tid, h)?;
-    }
+    Ok(SyncedMessages {
+        tid,
+        added_messages,
+        sightings,
+        stored_body_ids,
+    })
+}
 
-    cleanup_landed_outbox(tx, state, tid, |gmid| {
-        sightings.iter().any(|s| s.gmail_msg_id == *gmid)
-    })?;
-
-    for msg_id in stored_body_ids {
+fn complete_waiting_drafts(
+    tx: &mut WriteTx<'_>,
+    state: &mut WriterState,
+    msg_ids: &[MessageId],
+) -> Result<(), StoreError> {
+    for &msg_id in msg_ids {
         for draft in complete_waiting_drafts_for_message(tx, msg_id)? {
             if draft.in_outbox {
                 state.emit(Effect::KickOutbox(draft.account));
@@ -483,69 +584,51 @@ fn commit_ingested_thread(
             }
         }
     }
+    Ok(())
+}
 
-    let after_row = tx.read().thread_row(tid)?;
-    let after_thread = tx.read().thread_facts(tid)?;
-
-    if before_row.as_ref().and_then(|r| r.snooze_until).is_some()
-        && after_row.as_ref().is_some_and(|r| r.in_inbox)
-        && Thread::gained_inbox(before_thread.as_ref(), &after_thread, &identity)
-    {
-        tx.set_thread_snooze(tid, None)?;
-        state.emit(Effect::KickSnooze);
-    }
-
-    if !sightings.is_empty() {
-        tx.record_contacts(account, &sightings)?;
-    }
-
-    relink_unlinked_drafts_to_thread(tx, account, tid, args.gmail_tid, &after_thread)?;
-
+fn collect_new_mail_alerts(
+    tx: &WriteTx<'_>,
+    tid: ThreadId,
+    gmail_tid: &GmailThreadId,
+    before_thread: Option<&Thread>,
+    after_thread: &Thread,
+) -> Result<Vec<NewMailAlert>, StoreError> {
+    let old_ids: HashSet<&GmailMessageId> = before_thread
+        .map(|t| t.messages().iter().map(|m| &m.gmail_id).collect())
+        .unwrap_or_default();
+    let mut all_identities: Option<Vec<Identity>> = None;
     let mut alerts = Vec::new();
-    if args.notify_new_mail {
-        let old_ids: HashSet<&GmailMessageId> = before_thread
-            .as_ref()
-            .map(|t| t.messages().iter().map(|m| &m.gmail_id).collect())
-            .unwrap_or_default();
-        let mut all_identities: Option<Vec<Identity>> = None;
-        for msg in after_thread.messages() {
-            if !msg.is_live()
-                || !msg.has(SystemLabel::Inbox)
-                || !msg.has(SystemLabel::Unread)
-                || old_ids.contains(&msg.gmail_id)
-            {
-                continue;
-            }
-            let identities = match all_identities.as_deref() {
-                Some(ids) => ids,
-                None => all_identities.insert(
-                    tx.read()
-                        .accounts()?
-                        .into_iter()
-                        .map(AccountRecord::into_identity)
-                        .collect(),
-                ),
-            };
-            if identities.iter().any(|id| id.is_mine(&msg.from.email)) {
-                continue;
-            }
-            alerts.push(NewMailAlert {
-                thread_id: tid,
-                gmail_thread_id: args.gmail_tid.clone(),
-                sender: msg.sender_display().to_owned(),
-                subject: msg.subject.clone(),
-                snippet: msg.snippet.clone(),
-            });
+    for msg in after_thread.messages() {
+        if !msg.is_live()
+            || !msg.has(SystemLabel::Inbox)
+            || !msg.has(SystemLabel::Unread)
+            || old_ids.contains(&msg.gmail_id)
+        {
+            continue;
         }
+        let identities = match all_identities.as_deref() {
+            Some(ids) => ids,
+            None => all_identities.insert(
+                tx.read()
+                    .accounts()?
+                    .into_iter()
+                    .map(AccountRecord::into_identity)
+                    .collect(),
+            ),
+        };
+        if identities.iter().any(|id| id.is_mine(&msg.from.email)) {
+            continue;
+        }
+        alerts.push(NewMailAlert {
+            thread_id: tid,
+            gmail_thread_id: gmail_tid.clone(),
+            sender: msg.sender_display().to_owned(),
+            subject: msg.subject.clone(),
+            snippet: msg.snippet.clone(),
+        });
     }
-
-    state.emit(Effect::RefreshBadge);
-    Ok(IngestResult {
-        thread_id: Some(tid),
-        unknown_labels,
-        added_messages,
-        alerts,
-    })
+    Ok(alerts)
 }
 
 fn store_missing_bodies(
@@ -556,6 +639,7 @@ fn store_missing_bodies(
 ) -> Result<(), StoreError> {
     let by_gid: HashMap<&GmailMessageId, &MessageRecord> =
         existing.iter().map(|m| (&m.gmail_id, m)).collect();
+    let mut stored_body_ids = Vec::new();
     for item in prepared {
         if let Some(body) = &item.body
             && let Some(rec) = by_gid.get(&item.new_msg.gmail_id)
@@ -570,16 +654,10 @@ fn store_missing_bodies(
                     attachments: &body.attachments,
                 },
             )?;
-            for draft in complete_waiting_drafts_for_message(tx, rec.id)? {
-                if draft.in_outbox {
-                    state.emit(Effect::KickOutbox(draft.account));
-                } else {
-                    schedule_draft_upsert(tx, state, draft)?;
-                }
-            }
+            stored_body_ids.push(rec.id);
         }
     }
-    Ok(())
+    complete_waiting_drafts(tx, state, &stored_body_ids)
 }
 
 fn inline_attachment_path(

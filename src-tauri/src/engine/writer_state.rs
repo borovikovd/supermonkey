@@ -13,6 +13,9 @@ use super::runtime::Clock;
 
 const MAX_LANDED_OPS: usize = 128;
 
+// Recently completed remote mutations kept in memory so an in-flight thread
+// fetch that started before `at_rev` re-applies them instead of regressing
+// local state with stale Gmail labels.
 #[derive(Debug, Clone)]
 pub(crate) struct LandedOp {
     pub(crate) gmail_msg_ids: Vec<GmailMessageId>,
@@ -21,6 +24,8 @@ pub(crate) struct LandedOp {
     pub(crate) at_rev: Rev,
 }
 
+// Per-account monotonic generations (labels/send-as) and landed-op ring buffer
+// owned exclusively by the writer thread for lock-free local-wins reconciliation.
 #[derive(Debug, Default)]
 pub(crate) struct Freshness {
     labels_gen: HashMap<AccountId, u64>,

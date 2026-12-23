@@ -56,9 +56,6 @@ export const listQuery = (account: number, where: Where): ListQuery =>
 export const convKey = (thread: number, trashMode: boolean): string =>
   `${thread}:${trashMode ? 1 : 0}`;
 
-const LISTING_VIEWS = new Set(["done", "trash", "spam", "allMail", "label"]);
-const hasGmailListing = (q: ListQuery) => q.type === "search" || LISTING_VIEWS.has(q.view.kind);
-
 export const useQueries = create<QueryState>(emptyQueries);
 
 export function putRows(incoming: ListRow[]) {
@@ -97,10 +94,15 @@ const watchedConvs = new Map<
   { thread: number; trashMode: boolean; openRefs: number; prefetchRefs: number }
 >();
 const watchedDrafts = new Set<string>();
+// Tracks in-flight save/close IPC writes per draft so openDraft waits for them
+// before reading SQLite and never hydrates stale pre-write state.
 const pendingDraftWrites = new Map<string, Promise<void>>();
 const dirtyRowKeys = new Set<string>();
 const dirtyDraftRowKeys = new Set<string>();
 
+// An optimistic op stays overlaid until every watched snapshot it can affect
+// has caught up to its committed SQLite rev. committedRev === 0 is the
+// backend's sentinel for a no-op write (nothing changed, evict immediately).
 function isOpSettled(op: PendingOp, s: QueryState): boolean {
   const rev = op.committedRev;
   if (rev === null) return false;
@@ -355,7 +357,6 @@ export function unwatchAccount(account: number) {
 }
 
 function syncListing(lk: string, query: ListQuery) {
-  if (!hasGmailListing(query)) return;
   coalesced(`listing:${lk}`, async () => {
     const want = watchedLists.has(lk);
     const have = remoteListings.has(lk);

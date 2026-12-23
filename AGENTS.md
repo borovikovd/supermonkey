@@ -245,9 +245,10 @@ Assume every `.await` lets the world change.
 - **Releases:** `.github/workflows/release.yml` manages a "release X.Y.Z" PR on
   `main` (merged only by the user) using `GOOGLE_OAUTH_CLIENT_JSON`. Versions
   live in `package.json` and `src-tauri/Cargo.toml`.
-- **No comments:** Code and tests carry no comments, doc comments included
-  (`missing_docs` is off). Keep lint directives with inline reasons (`--` or
-  `reason = "..."`).
+- **Minimal comments:** Keep code and tests free of narration, boilerplate, and
+  doc comments (`missing_docs` is off). Write brief comments only for
+  non-obvious concurrency, ordering, or protocol invariants, and keep lint
+  directives with inline reasons (`--` or `reason = "..."`).
 - **Secrets:** `google-oauth-client.json` is git-ignored;
   `src-tauri/lint/oauth-client.json` is the gate placeholder; refresh tokens live
   in `tokens.json` (`0600`) in the app's data folder.

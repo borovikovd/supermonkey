@@ -9,6 +9,7 @@ import {
   queueCloseComposer,
   queueSaveDraft,
 } from "../api/client";
+import { isValidEmail } from "../api/email";
 import type { Addr, DraftAttachment, DraftFields, DraftSave, DraftState } from "../api/types";
 import { dom, useChrome } from "../state/chrome";
 import {
@@ -44,37 +45,46 @@ export type ComposerUi = {
   closeLink: () => boolean;
 };
 
+type DeferredAction = { done: Promise<void>; cancelled: boolean };
+
+// Per-draft runtime handles live in one map so close/send/discard/upload races
+// transition a single session record and prune cleanly once all async work settles.
+type DraftSession = {
+  phase: "active" | "gone";
+  saveTimer: (() => void) | null;
+  uploads: Set<Promise<boolean>>;
+  deferred: DeferredAction | null;
+};
+
 const SAVE_DELAY = 500;
 
-const utf8 = new TextEncoder();
-const byteLength = (s: string) => utf8.encode(s).length;
-const LOCAL_OK = /^[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~.]+$/;
-const DOMAIN_LABEL = /^[\p{Alphabetic}\p{N}-]+$/u;
+const sessions = new Map<string, DraftSession>();
+let mounted: ComposerUi | null = null;
+let attachSeq = 0;
+// Generation counter: blurComposer() increments this so a rAF focus scheduled
+// before Escape/blur becomes a no-op instead of stealing focus back.
+let blurs = 0;
 
-export function isValidEmail(s: string): boolean {
-  const at = s.lastIndexOf("@");
-  if (at < 0) return false;
-  const local = s.slice(0, at);
-  const domain = s.slice(at + 1);
-  if (
-    byteLength(s) > 254 ||
-    local === "" ||
-    byteLength(local) > 64 ||
-    !LOCAL_OK.test(local) ||
-    local.startsWith(".") ||
-    local.endsWith(".") ||
-    local.includes("..")
-  ) {
-    return false;
+function ensureSession(draft: string): DraftSession {
+  let s = sessions.get(draft);
+  if (!s) {
+    s = { phase: "active", saveTimer: null, uploads: new Set(), deferred: null };
+    sessions.set(draft, s);
   }
-  const labels = domain.split(".");
-  if (labels.length < 2) return false;
-  for (const l of labels) {
-    if (l === "" || byteLength(l) > 63 || l.startsWith("-") || l.endsWith("-")) return false;
-    if (!DOMAIN_LABEL.test(l)) return false;
-  }
-  const tld = labels.at(-1) ?? "";
-  return /^.{2,}$/su.test(tld) && !/^[0-9]*$/.test(tld);
+  return s;
+}
+
+function pruneSession(draft: string) {
+  const s = sessions.get(draft);
+  if (!s || s.saveTimer !== null || s.uploads.size > 0 || s.deferred !== null) return;
+  if (s.phase === "gone" && draft in useCompose.getState().drafts) return;
+  sessions.delete(draft);
+}
+
+const isGone = (draft: string): boolean => sessions.get(draft)?.phase === "gone";
+
+function markGone(draft: string) {
+  ensureSession(draft).phase = "gone";
 }
 
 function withLoaded(typed: DraftFields, loaded: DraftFields): DraftFields {
@@ -89,8 +99,6 @@ function withLoaded(typed: DraftFields, loaded: DraftFields): DraftFields {
     attachments: [...loaded.attachments, ...typed.attachments.filter((a) => !ids.has(a.id))],
   };
 }
-
-let mounted: ComposerUi | null = null;
 
 export function registerComposer(ui: ComposerUi): () => void {
   mounted = ui;
@@ -117,28 +125,25 @@ export function loadedDraft(draft: string): DraftState | null {
   return useQueries.getState().drafts[draft] ?? null;
 }
 
-const timers = new Map<string, () => void>();
-const uploads = new Map<string, Set<Promise<boolean>>>();
-let attachSeq = 0;
-const gone = new Set<string>();
-
 function clearSaveTimer(draft: string) {
-  timers.get(draft)?.();
-  timers.delete(draft);
+  const s = sessions.get(draft);
+  if (!s?.saveTimer) return;
+  s.saveTimer();
+  s.saveTimer = null;
+  pruneSession(draft);
 }
 
 function scheduleSave(draft: string) {
   const entry = useCompose.getState().drafts[draft];
   if (!entry?.loaded) return;
   clearSaveTimer(draft);
-  timers.set(
-    draft,
-    later(() => {
-      timers.delete(draft);
-      const save = takePendingSave(draft, false);
-      if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
-    }, SAVE_DELAY),
-  );
+  const s = ensureSession(draft);
+  s.saveTimer = later(() => {
+    s.saveTimer = null;
+    pruneSession(draft);
+    const save = takePendingSave(draft, false);
+    if (save) trackDraftWrite(draft, queueSaveDraft(draft, save));
+  }, SAVE_DELAY);
 }
 
 function patchDraft(draft: string, fn: (cur: DraftEdit) => DraftEdit) {
@@ -155,6 +160,7 @@ function dropDraft(draft: string) {
     const { [draft]: _, ...rest } = s.drafts;
     return { drafts: rest };
   });
+  pruneSession(draft);
 }
 
 export function updateDraft(draft: string, patch: Partial<DraftFields>) {
@@ -193,6 +199,8 @@ export function hydrateDraft(draft: string, state: DraftState) {
     if (cur.dirty) scheduleSave(draft);
     return;
   }
+  // seenIds distinguishes attachments the UI intentionally removed from ones
+  // added asynchronously by Rust (e.g. carried forward attachments arriving late).
   const seen = new Set(cur.seenIds);
   const added = state.attachments.filter((a) => !seen.has(a.id));
   if (added.length === 0 && cur.rev === state.rev) return;
@@ -258,15 +266,14 @@ export function attachFiles(draft: string, files: File[]) {
   if (fits.length === 0) return;
   const picked = fits.map((file) => ({ file, key: ++attachSeq }));
   setAttaching(draft, (a) => [...a, ...picked.map((p) => ({ key: p.key, name: p.file.name }))]);
-  const pending = uploads.get(draft) ?? new Set<Promise<boolean>>();
-  uploads.set(draft, pending);
+  const session = ensureSession(draft);
   const store = async (): Promise<boolean> => {
     const results = await Promise.all(
       picked.map(async ({ file }): Promise<DraftAttachment | null> => {
         try {
           return await addAttachment(draft, file.name, file.type, await readFile(file));
         } catch (err) {
-          if (failedWith(err, "draftGone")) gone.add(draft);
+          if (failedWith(err, "draftGone")) markGone(draft);
           else toast.error(`Couldn't attach ${file.name}: ${errorText(err)}`);
           return null;
         }
@@ -274,18 +281,18 @@ export function attachFiles(draft: string, files: File[]) {
     );
     const added = results.filter((a): a is DraftAttachment => a !== null);
     if (added.length > 0) deliver(draft, added);
-    pending.delete(done);
-    if (pending.size === 0 && uploads.get(draft) === pending) uploads.delete(draft);
+    session.uploads.delete(done);
+    pruneSession(draft);
     const keys = new Set(picked.map((p) => p.key));
     setAttaching(draft, (a) => a.filter((x) => !keys.has(x.key)));
     return added.length === results.length;
   };
   const done = store();
-  pending.add(done);
+  session.uploads.add(done);
 }
 
 function deliver(draft: string, added: DraftAttachment[]) {
-  if (gone.has(draft)) return;
+  if (isGone(draft)) return;
   const cur = useCompose.getState().drafts[draft];
   if (cur) {
     const seen = new Set(cur.seenIds);
@@ -304,9 +311,9 @@ function deliver(draft: string, added: DraftAttachment[]) {
 }
 
 function filesIn(draft: string): Promise<boolean> | null {
-  const pending = uploads.get(draft);
-  if (!pending || pending.size === 0) return null;
-  const all = Promise.all(pending);
+  const s = sessions.get(draft);
+  if (!s || s.uploads.size === 0) return null;
+  const all = Promise.all(s.uploads);
   return (async () => {
     const attached = (await all).every(Boolean);
     const laterFiles = filesIn(draft);
@@ -324,7 +331,7 @@ function whenReady(draft: string): Promise<boolean> | null {
 const draftOnScreen = (): string | null => composerOnScreen()?.draft ?? null;
 
 function open(draft: string) {
-  const left = cancelWaiting(draft);
+  const left = cancelDeferred(draft);
   if (!left) {
     useCompose.setState((s) => ({
       drafts: { ...s.drafts, [draft]: emptyEdit() },
@@ -351,8 +358,6 @@ export function openInline(draft: string, thread: number, target: number | null)
   if (target !== null) useChrome.getState().selectMessage(target);
 }
 
-let blurs = 0;
-
 export function blurComposer() {
   blurs += 1;
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -370,35 +375,38 @@ export function composerFocused() {
   if (composeBlurred()) useCompose.setState({ blurred: false });
 }
 
-type Waiting = { done: Promise<void>; cancelled: boolean };
-
-const waiting = new Map<string, Waiting>();
-
-function cancelWaiting(draft: string): Waiting | undefined {
-  const left = waiting.get(draft);
-  if (!left) return undefined;
+function cancelDeferred(draft: string): DeferredAction | null {
+  const s = sessions.get(draft);
+  const left = s?.deferred ?? null;
+  if (!s || !left) return null;
   left.cancelled = true;
-  waiting.delete(draft);
+  s.deferred = null;
+  pruneSession(draft);
   return left;
 }
 
 function defer(draft: string, ready: Promise<boolean>, then: (ok: boolean) => void) {
-  const entry: Waiting = { done: Promise.resolve(), cancelled: false };
+  const s = ensureSession(draft);
+  const entry: DeferredAction = { done: Promise.resolve(), cancelled: false };
   entry.done = (async () => {
     const ok = await ready;
     if (entry.cancelled) return;
-    waiting.delete(draft);
-    if (gone.has(draft)) return;
+    if (s.deferred === entry) s.deferred = null;
+    if (s.phase === "gone") {
+      pruneSession(draft);
+      return;
+    }
     then(ok);
+    pruneSession(draft);
   })();
-  waiting.set(draft, entry);
+  s.deferred = entry;
 }
 
 export function closeComposerOnScreen() {
   const draft = draftOnScreen();
   if (!draft) return;
   mountedComposer(draft)?.commitTyped();
-  if (waiting.has(draft)) {
+  if (sessions.get(draft)?.deferred) {
     leave(draft, false);
     return;
   }
@@ -410,7 +418,8 @@ export function closeComposerOnScreen() {
 
 export function closeComposers(): Promise<void> {
   closeComposerOnScreen();
-  return Promise.all([...waiting.values()].map((w) => w.done)).then(() => undefined);
+  const pending = [...sessions.values()].flatMap((s) => (s.deferred ? [s.deferred.done] : []));
+  return Promise.all(pending).then(() => undefined);
 }
 
 function close(draft: string) {
@@ -440,7 +449,7 @@ function closeIfGone() {
 
 export function leaveGoneDraft(draft: string) {
   if (draftOnScreen() !== draft) return;
-  cancelWaiting(draft);
+  cancelDeferred(draft);
   leave(draft);
   dropDraft(draft);
   toast("Draft was sent or deleted elsewhere");
@@ -456,7 +465,7 @@ type Refused = (account: number, draft: string, thread: number | null, why: stri
 
 export function sendOnScreen(refused: Refused) {
   const draft = draftOnScreen();
-  if (!draft || waiting.has(draft)) return;
+  if (!draft || sessions.get(draft)?.deferred) return;
   mountedComposer(draft)?.commitTyped();
   const ready = whenReady(draft);
   if (!ready) {
@@ -511,8 +520,8 @@ export function discardOnScreen() {
   const cur = loadedDraft(draft);
   const account = cur?.account ?? useChrome.getState().account;
   const thread = cur?.thread ?? composerOnScreen()?.thread ?? null;
-  gone.add(draft);
-  cancelWaiting(draft);
+  markGone(draft);
+  cancelDeferred(draft);
   runDiscardDraft(account, draft, thread);
   leave(draft);
   dropDraft(draft);

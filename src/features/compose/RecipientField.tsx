@@ -4,7 +4,7 @@ import { autocomplete, later } from "../../api/client";
 import type { Addr, ContactSuggestion } from "../../api/types";
 import { registerKeys } from "../../commands/dispatch";
 import { measure } from "../../commands/meter";
-import { isValidEmail } from "../../commands/compose-session";
+import { isValidEmail } from "../../api/email";
 
 function parseAddr(text: string): Addr | null {
   const t = text.trim().replace(/[,;]+$/, "");
