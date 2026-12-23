@@ -9,8 +9,9 @@ export default defineConfig({
   fullyParallel: true,
   // Each worker drives its own WebKit window. Several full runs at once (as
   // parallel agents did) exhausted macOS WindowServer's image buffers and
-  // crashed the login session, so one run stays small.
-  workers: 4,
+  // crashed the login session, so one run stays small. GitHub macOS runners
+  // have 3 vCPUs, so cap CI at 2 workers to avoid toast-timeout starvation.
+  workers: process.env.CI ? 2 : 4,
   // The gate runs locally, so a committed test.only must fail it everywhere.
   forbidOnly: true,
   retries: 0,

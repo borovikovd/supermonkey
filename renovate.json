@@ -3,6 +3,7 @@
   "extends": ["config:recommended", ":semanticCommitTypeAll(chore)"],
   "schedule": ["before 6am on monday"],
   "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 3,
   "semanticCommits": "enabled",
   "semanticCommitScope": "deps",
   "platformAutomerge": true,
