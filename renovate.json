@@ -1,10 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": ["config:recommended", ":semanticCommitTypeAll(chore)"],
   "schedule": ["before 6am on monday"],
   "minimumReleaseAge": "7 days",
   "semanticCommits": "enabled",
-  "semanticCommitType": "chore",
   "semanticCommitScope": "deps",
   "platformAutomerge": true,
   "automergeType": "pr",
@@ -26,13 +25,25 @@
       "automerge": true
     },
     {
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "automerge": false
+    },
+    {
       "matchDatasources": ["rust-version"],
       "groupName": "Rust toolchain",
       "automerge": true
     },
     {
       "matchManagers": ["cargo"],
-      "matchUpdateTypes": ["minor", "patch"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Rust minor and patch"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "!/^0\\./",
+      "matchUpdateTypes": ["minor"],
       "groupName": "Rust minor and patch"
     },
     {
@@ -62,9 +73,11 @@
     },
     {
       "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
       "matchPackageNames": [
         "vite",
         "vite-plus",
+        "@voidzero-dev/vite-plus-core",
         "/^@vitejs\\//",
         "tailwindcss",
         "/^@tailwindcss\\//",
