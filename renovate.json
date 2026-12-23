@@ -86,7 +86,6 @@
     },
     {
       "matchManagers": ["npm"],
-      "matchUpdateTypes": ["minor", "patch"],
       "matchPackageNames": [
         "vite",
         "vite-plus",
