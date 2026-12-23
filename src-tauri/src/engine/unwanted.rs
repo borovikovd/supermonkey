@@ -33,9 +33,16 @@ fn load_thread_target_db(
     }
     let identity = acct.into_identity();
     let mut msgs = db.thread_messages(thread)?;
+    // Prefer the latest live message from someone else, then any non-draft
+    // message from someone else so concurrent trash/spam (or acting from Trash/Spam)
+    // still targets the external sender instead of our own reply.
     let other_pos = msgs
         .iter()
-        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email));
+        .rposition(|m| m.is_live && !identity.is_mine(&m.from.email))
+        .or_else(|| {
+            msgs.iter()
+                .rposition(|m| !m.is_draft && !identity.is_mine(&m.from.email))
+        });
     let other_msg = other_pos.map(|i| msgs.swap_remove(i));
     let fallback_msg = if other_msg.is_none() {
         msgs.iter()
@@ -264,4 +271,73 @@ pub(crate) async fn unblock_sender(
         )
         .await
         .map_err(|err| CoreError::other(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewMessage, with_write_tx};
+    use crate::model::{GmailMessageId, GmailThreadId, LabelSet, Millis, SystemLabel};
+
+    fn trashed_msg(gmail_id: &str, date: i64, from: Addr, to: &str) -> NewMessage {
+        let mut labels = LabelSet::new();
+        labels.insert(SystemLabel::Trash.label_id());
+        NewMessage {
+            gmail_id: GmailMessageId(gmail_id.to_owned()),
+            date: Millis(date),
+            from,
+            to: vec![Addr::new(to)],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: "Weekly news".to_owned(),
+            snippet: "hi".to_owned(),
+            message_id_hdr: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            is_list: true,
+            is_draft: false,
+            sm_draft_id: None,
+            labels,
+            has_attachments: Some(false),
+        }
+    }
+
+    #[test]
+    fn thread_target_prefers_external_sender_even_after_thread_is_trashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unwanted.db");
+        let target = with_write_tx(&path, |tx| {
+            let acct = tx.create_account("me@acme.test", "Me")?;
+            let tid = tx.place_thread(acct.id, &GmailThreadId("gt-1".to_owned()), None)?;
+            tx.upsert_message(
+                acct.id,
+                tid,
+                &trashed_msg(
+                    "gm-1",
+                    1_000,
+                    Addr::named("News Co", "news@news.test"),
+                    "me@acme.test",
+                ),
+            )?;
+            tx.upsert_message(
+                acct.id,
+                tid,
+                &trashed_msg(
+                    "gm-2",
+                    2_000,
+                    Addr::named("Me", "me@acme.test"),
+                    "news@news.test",
+                ),
+            )?;
+            tx.derive_thread(tid)?;
+            load_thread_target_db(tx.read(), acct.id, tid)
+        })
+        .unwrap();
+
+        let other = target
+            .other_msg
+            .expect("external sender must still be selected when thread is trashed");
+        assert_eq!(other.from.email, "news@news.test");
+    }
 }
