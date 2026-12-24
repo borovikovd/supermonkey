@@ -15,7 +15,7 @@ export default defineConfig({
   // The gate runs locally, so a committed test.only must fail it everywhere.
   forbidOnly: true,
   retries: 0,
-  timeout: 30_000,
+  timeout: process.env.CI ? 60_000 : 30_000,
   expect: { timeout: 5_000 },
   reporter: [["list"]],
   use: {

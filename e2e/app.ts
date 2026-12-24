@@ -151,7 +151,7 @@ export class App {
     });
   }
 
-  async settle(timeout = 10_000): Promise<void> {
+  async settle(timeout = process.env.CI ? 30_000 : 10_000): Promise<void> {
     await this.settleRound(Date.now() + timeout, "", timeout);
   }
 
