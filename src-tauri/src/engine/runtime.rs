@@ -77,6 +77,18 @@ impl Clock {
     }
 
     #[must_use]
+    pub fn sleep_tracked(&self, dur: Duration, activity: &Activity) -> TrackedSleep {
+        match self {
+            Self::System => {
+                let _ = activity;
+                TrackedSleep::System(Box::pin(tokio::time::sleep(dur)))
+            }
+            #[cfg(any(test, feature = "fake"))]
+            Self::Manual(m) => m.sleep_tracked(dur, activity),
+        }
+    }
+
+    #[must_use]
     pub fn sleep_until(&self, at: Millis) -> ClockSleep {
         let now = self.now().0;
         if at.0 <= now {
@@ -136,7 +148,7 @@ pub enum ClockSleep {
     Ready,
     System(Pin<Box<tokio::time::Sleep>>),
     #[cfg(any(test, feature = "fake"))]
-    Manual(oneshot::Receiver<()>),
+    Manual(oneshot::Receiver<Option<Busy>>),
 }
 
 impl std::fmt::Debug for ClockSleep {
@@ -166,6 +178,50 @@ impl Future for ClockSleep {
     }
 }
 
+pub enum TrackedSleep {
+    #[cfg(any(test, feature = "fake"))]
+    Ready(Option<Busy>),
+    System(Pin<Box<tokio::time::Sleep>>),
+    #[cfg(any(test, feature = "fake"))]
+    Manual(oneshot::Receiver<Option<Busy>>),
+}
+
+impl std::fmt::Debug for TrackedSleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(any(test, feature = "fake"))]
+            Self::Ready(_) => f.write_str("TrackedSleep::Ready"),
+            Self::System(_) => f.write_str("TrackedSleep::System"),
+            #[cfg(any(test, feature = "fake"))]
+            Self::Manual(_) => f.write_str("TrackedSleep::Manual"),
+        }
+    }
+}
+
+impl Future for TrackedSleep {
+    type Output = Option<Busy>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut *self {
+            #[cfg(any(test, feature = "fake"))]
+            Self::Ready(busy) => Poll::Ready(busy.take()),
+            Self::System(s) => s.as_mut().poll(cx).map(|()| None),
+            #[cfg(any(test, feature = "fake"))]
+            Self::Manual(rx) => match Pin::new(rx).poll(cx) {
+                Poll::Ready(res) => Poll::Ready(res.ok().flatten()),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fake"))]
+#[derive(Debug)]
+struct ManualTimer {
+    tx: oneshot::Sender<Option<Busy>>,
+    activity: Option<Activity>,
+}
+
 #[cfg(any(test, feature = "fake"))]
 #[derive(Debug)]
 pub struct ManualClock {
@@ -177,7 +233,7 @@ pub struct ManualClock {
 struct ManualState {
     wall: i64,
     monotonic: u64,
-    timers: BTreeMap<u64, Vec<oneshot::Sender<()>>>,
+    timers: BTreeMap<u64, Vec<ManualTimer>>,
 }
 
 #[cfg(any(test, feature = "fake"))]
@@ -208,8 +264,27 @@ impl ManualClock {
         let (tx, rx) = oneshot::channel();
         let mut state = self.inner.lock();
         let deadline = state.monotonic.saturating_add(ms);
-        state.timers.entry(deadline).or_default().push(tx);
+        state
+            .timers
+            .entry(deadline)
+            .or_default()
+            .push(ManualTimer { tx, activity: None });
         ClockSleep::Manual(rx)
+    }
+
+    fn sleep_tracked(&self, dur: Duration, activity: &Activity) -> TrackedSleep {
+        let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+        if ms == 0 {
+            return TrackedSleep::Ready(Some(activity.enter()));
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut state = self.inner.lock();
+        let deadline = state.monotonic.saturating_add(ms);
+        state.timers.entry(deadline).or_default().push(ManualTimer {
+            tx,
+            activity: Some(activity.clone()),
+        });
+        TrackedSleep::Manual(rx)
     }
 
     fn advance(&self, ms: u64) -> Millis {
@@ -227,8 +302,14 @@ impl ManualClock {
             }
             Millis(state.wall)
         };
-        for tx in to_wake {
-            if tx.send(()).is_err() {}
+        for timer in to_wake {
+            if timer.tx.is_closed() {
+                continue;
+            }
+            // Acquire Busy before returning from advance() so wait_idle cannot
+            // finish before the woken timer task runs its side effects.
+            let busy = timer.activity.map(|a| a.enter());
+            if timer.tx.send(busy).is_err() {}
         }
         now
     }
@@ -243,7 +324,7 @@ impl ManualClock {
     fn next_deadline_within(&self, target: u64) -> Option<u64> {
         let mut state = self.inner.lock();
         state.timers.retain(|_, list| {
-            list.retain(|tx| !tx.is_closed());
+            list.retain(|t| !t.tx.is_closed());
             !list.is_empty()
         });
         state.timers.keys().next().copied().filter(|&d| d <= target)
@@ -576,7 +657,7 @@ impl Kick {
         activity: &Activity,
         cancel: &CancellationToken,
     ) -> (WaitOutcome, Option<KickGuard>) {
-        let sleep = clock.sleep(dur);
+        let sleep = clock.sleep_tracked(dur, activity);
         tokio::pin!(sleep);
         loop {
             let notified = self.inner.notify.notified();
@@ -596,7 +677,7 @@ impl Kick {
                     return (WaitOutcome::Cancelled, None);
                 }
                 () = notified => {}
-                () = &mut sleep => {
+                _busy = &mut sleep => {
                     return (WaitOutcome::Elapsed, Some(self.enter_elapsed(activity)));
                 }
             }

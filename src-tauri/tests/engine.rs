@@ -324,6 +324,62 @@ async fn session_exit_requested_flushes_connected_client_and_never_wedges_after_
     );
 }
 
+#[tokio::test]
+async fn session_deadlines_arm_synchronously_and_track_activity_on_wake() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHost {
+        shown: Arc<AtomicUsize>,
+        exits: Arc<AtomicUsize>,
+    }
+
+    impl Host for CountingHost {
+        fn show_window(&self) {
+            self.shown.fetch_add(1, Ordering::SeqCst);
+        }
+        fn emit(&self, _event: AppEvent) {}
+        fn exit(&self) {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (_dir, core, _msgs) = open_test_core(Millis(3_000_000)).await;
+    let shown = Arc::new(AtomicUsize::new(0));
+    let exits = Arc::new(AtomicUsize::new(0));
+    let session = Session::new(
+        Arc::clone(&core),
+        Box::new(CountingHost {
+            shown: Arc::clone(&shown),
+            exits: Arc::clone(&exits),
+        }),
+    );
+
+    // On a current_thread runtime, advancing before yielding forces the race
+    // where the spawned show-deadline task has not polled yet.
+    assert_eq!(core.clock().advance(4_999), Millis(3_004_999));
+    assert!(core.wait_idle(Duration::from_secs(2)).await);
+    assert_eq!(shown.load(Ordering::SeqCst), 0);
+
+    assert_eq!(core.clock().advance(1), Millis(3_005_000));
+    assert!(
+        core.activity().busy_count() >= 1,
+        "waking show deadline must hold activity busy until show_window finishes"
+    );
+    assert!(core.wait_idle(Duration::from_secs(2)).await);
+    assert_eq!(shown.load(Ordering::SeqCst), 1);
+
+    let _ = session.connect().await.unwrap();
+    assert!(session.on_exit_requested());
+    // Force the same pre-poll race on the quit deadline.
+    assert_eq!(core.clock().advance(9_999), Millis(3_014_999));
+    assert!(core.wait_idle(Duration::from_secs(2)).await);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+
+    assert_eq!(core.clock().advance(1), Millis(3_015_000));
+    assert!(core.wait_idle(Duration::from_secs(2)).await);
+    assert_eq!(exits.load(Ordering::SeqCst), 1);
+}
+
 struct ChaosRng(u64);
 
 impl ChaosRng {

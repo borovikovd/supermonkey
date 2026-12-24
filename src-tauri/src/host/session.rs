@@ -81,13 +81,16 @@ impl Session {
             })));
 
         let weak = Arc::downgrade(&session.inner);
-        let clock = session.inner.core.clock().clone();
+        // Arm before spawning so advancing a manual clock immediately after
+        // Session::new anchors the deadline at creation time and tracks busy
+        // until show_window_once completes.
+        let sleep = session.inner.core.sleep_tracked(WINDOW_SHOW_DEADLINE);
         let cancel = session.inner.show_cancel.clone();
         session.inner.handle.spawn(async move {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}
-                () = clock.sleep(WINDOW_SHOW_DEADLINE) => {
+                _busy = sleep => {
                     if let Some(inner) = weak.upgrade() {
                         let s = Self { inner };
                         s.show_window_once();
@@ -186,11 +189,12 @@ impl Session {
         self.inner.host.emit(AppEvent::QuitRequested);
 
         let this = self.clone();
+        let sleep = self.inner.core.sleep_tracked(QUIT_DEADLINE);
         self.inner.handle.spawn(async move {
             tokio::select! {
                 biased;
                 () = this.inner.quit_cancel.cancelled() => {}
-                () = this.inner.core.clock().sleep(QUIT_DEADLINE) => {
+                _busy = sleep => {
                     this.finish_exit(true).await;
                 }
             }

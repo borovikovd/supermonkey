@@ -1,7 +1,6 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(test, feature = "fake"))]
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -26,7 +25,7 @@ use super::network::Network;
 use super::notify::{NotificationTracker, refresh_badge};
 use super::outbox;
 use super::presence::Presence;
-use super::runtime::{Activity, Busy, Clock, Kick, Tasks};
+use super::runtime::{Activity, Busy, Clock, Kick, Tasks, TrackedSleep};
 use super::snooze::{next_snooze, run_snooze_loop, wake_due_snoozes};
 use super::sync::draft_reconcile::reload_single_draft_from_gmail;
 use super::sync::draft_upload::download_carried_draft_attachments;
@@ -391,6 +390,11 @@ impl Core {
     #[must_use]
     pub const fn clock(&self) -> &Clock {
         &self.clock
+    }
+
+    #[must_use]
+    pub fn sleep_tracked(&self, dur: Duration) -> TrackedSleep {
+        self.clock.sleep_tracked(dur, &self.activity)
     }
 
     #[must_use]

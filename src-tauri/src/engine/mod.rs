@@ -27,5 +27,5 @@ pub use files::FileStore;
 pub use invalidation::ChangeSink;
 #[cfg(any(test, feature = "fake"))]
 pub use runtime::ManualClock;
-pub use runtime::{Activity, Busy, Clock, ClockSleep};
+pub use runtime::{Activity, Busy, Clock, ClockSleep, TrackedSleep};
 pub use writer_state::WriterState;
