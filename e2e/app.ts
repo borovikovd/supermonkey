@@ -191,10 +191,12 @@ export class App {
 
   async advance(ms: number, opts: { stepwise?: boolean } = {}): Promise<void> {
     await this.settle();
-    const { now } = await this.gmail.advanceServerClock(ms, opts);
-    await this.page.clock.setFixedTime(now);
+    // Advance browser timers before server timers so server-triggered toasts
+    // created at T + ms are not fast-forwarded past their own auto-dismiss TTL.
     if (opts.stepwise) await this.page.clock.runFor(ms);
     else await this.page.clock.fastForward(ms);
+    const { now } = await this.gmail.advanceServerClock(ms, opts);
+    await this.page.clock.setFixedTime(now);
   }
 
   async advanceTo(time: number, opts: { stepwise?: boolean } = {}): Promise<void> {
@@ -268,12 +270,17 @@ export class App {
     }, text);
   }
 
-  async chooseFiles(open: () => Promise<void>, chosen: FileFixture[]): Promise<void> {
+  async chooseFiles(open: () => Promise<void>, chosen: FileFixture[] | string[]): Promise<void> {
     const chooser = this.page.waitForEvent("filechooser");
     await open();
-    await (
-      await chooser
-    ).setFiles(chosen.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer })));
+    const fc = await chooser;
+    if (chosen.every((f) => typeof f === "string")) {
+      await fc.setFiles(chosen);
+    } else {
+      await fc.setFiles(
+        chosen.map((f) => ({ name: f.name, mimeType: f.mimeType, buffer: f.buffer })),
+      );
+    }
   }
 
   async watchRows(): Promise<{ added: () => Promise<string[]> }> {

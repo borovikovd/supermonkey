@@ -1,5 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import type { Route } from "@playwright/test";
 
@@ -288,26 +291,30 @@ test.describe("attachments", () => {
     app.page.on("request", (r) => {
       if (r.url().endsWith("/invoke/add_attachment")) added.push(r.url());
     });
-    const big = {
-      name: "big.bin",
-      mimeType: "application/octet-stream",
-      buffer: Buffer.alloc(25 * 1024 * 1024 + 1),
-    };
-    await app.chooseFiles(() => app.press("Meta+Shift+a"), [big]);
-    await expect(
-      app.toast("Couldn't attach big.bin: attachments can be at most 25 MB"),
-    ).toBeVisible();
-    await app.settle();
-    expect(added, "the file never went to the core").toEqual([]);
-    await expect(app.page.locator('[aria-busy="true"]')).toHaveCount(0);
+    const dir = await mkdtemp(join(tmpdir(), "sm-att-"));
+    try {
+      const bigPath = join(dir, "big.bin");
+      const maxPath = join(dir, "max.bin");
+      await writeFile(bigPath, "");
+      await truncate(bigPath, 25 * 1024 * 1024 + 1);
+      await writeFile(maxPath, "");
+      await truncate(maxPath, 25 * 1024 * 1024);
 
-    await app.chooseFiles(
-      () => app.press("Meta+Shift+a"),
-      [{ ...big, name: "max.bin", buffer: Buffer.alloc(25 * 1024 * 1024) }],
-    );
-    await app.settle();
-    await expect(app.page.getByRole("button", { name: "Remove max.bin" })).toBeVisible();
-    expect(added).toHaveLength(1);
+      await app.chooseFiles(() => app.press("Meta+Shift+a"), [bigPath]);
+      await expect(
+        app.toast("Couldn't attach big.bin: attachments can be at most 25 MB"),
+      ).toBeVisible();
+      await app.settle();
+      expect(added, "the file never went to the core").toEqual([]);
+      await expect(app.page.locator('[aria-busy="true"]')).toHaveCount(0);
+
+      await app.chooseFiles(() => app.press("Meta+Shift+a"), [maxPath]);
+      await app.settle();
+      await expect(app.page.getByRole("button", { name: "Remove max.bin" })).toBeVisible();
+      expect(added).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("ATT-09 Cmd+Q while a file is attaching quits once the composer's close is sent", async ({
