@@ -69,29 +69,37 @@ export function putRows(incoming: ListRow[]) {
 
 let nextLocalOp = -1;
 
-const inFlight = new Map<string, (() => Promise<void>) | null>();
+type RefreshTask = (markApplied: () => void) => Promise<void>;
+const inFlight = new Map<string, RefreshTask | null>();
+const pendingRefreshes = new Set<string>();
 
-function coalesced(token: string, run: () => Promise<void>) {
+function coalesced(token: string, run: RefreshTask) {
+  pendingRefreshes.add(token);
   if (inFlight.has(token)) {
     inFlight.set(token, run);
     return;
   }
   inFlight.set(token, null);
-  void run()
+  const markApplied = () => {
+    if (inFlight.get(token) === null) pendingRefreshes.delete(token);
+  };
+  void run(markApplied)
     .catch((err: unknown) => console.warn(`refresh ${token}`, err))
     .finally(() => {
       const next = inFlight.get(token);
       inFlight.delete(token);
       if (next) coalesced(token, next);
+      else pendingRefreshes.delete(token);
     });
 }
 
 const watchedAccounts = new Map<number, number>();
 const watchedLists = new Map<string, { query: ListQuery; refs: number }>();
-const pendingLists = new Set<string>();
 const remoteListings = new Set<string>();
 
-export const isListRefreshing = (lk: string): boolean => pendingLists.has(lk);
+export const isAccountRefreshing = (account: number): boolean =>
+  pendingRefreshes.has(`acct:${account}`);
+export const isListRefreshing = (lk: string): boolean => pendingRefreshes.has(`list:${lk}`);
 const watchedConvs = new Map<
   string,
   { thread: number; trashMode: boolean; openRefs: number; prefetchRefs: number }
@@ -186,9 +194,10 @@ const refreshApp = () =>
   });
 
 function refreshAccount(account: number) {
-  coalesced(`acct:${account}`, async () => {
+  coalesced(`acct:${account}`, async (markApplied) => {
     const summary = await getAccountSummary(account);
     if (!watchedAccounts.has(account)) return;
+    markApplied();
     useQueries.setState((s) => {
       const accounts = { ...s.accounts };
       if (summary) accounts[account] = summary;
@@ -199,37 +208,31 @@ function refreshAccount(account: number) {
 }
 
 function refreshList(lk: string, query: ListQuery) {
-  const token = `list:${lk}`;
-  pendingLists.add(lk);
-  coalesced(token, async () => {
-    try {
-      const snap = await getList(query);
-      if (!watchedLists.has(lk)) return;
-      if (inFlight.get(token) === null) pendingLists.delete(lk);
-      useQueries.setState((s) => {
-        const prev = s.lists[lk];
-        const left = prev ? prev.ids.map((e) => e.key) : [];
-        const sameTerms =
-          prev &&
-          snap.terms.length === prev.terms.length &&
-          snap.terms.every((t, i) => t === prev.terms[i]);
-        const lists = {
-          ...s.lists,
-          [lk]: { ...snap, key: query, loaded: true, terms: sameTerms ? prev.terms : snap.terms },
-        };
-        const rows = { ...s.rows };
-        for (const r of snap.rows) mergeRow(rows, r);
-        const next = pruneSettled({ ...s, lists, rows });
-        const nextRows = dropUnheldRows(
-          next.rows,
-          { lists: next.lists, conversations: next.conversations, removals: next.removals },
-          left,
-        );
-        return { ...next, rows: nextRows };
-      });
-    } finally {
-      if (inFlight.get(token) === null) pendingLists.delete(lk);
-    }
+  coalesced(`list:${lk}`, async (markApplied) => {
+    const snap = await getList(query);
+    if (!watchedLists.has(lk)) return;
+    markApplied();
+    useQueries.setState((s) => {
+      const prev = s.lists[lk];
+      const left = prev ? prev.ids.map((e) => e.key) : [];
+      const sameTerms =
+        prev &&
+        snap.terms.length === prev.terms.length &&
+        snap.terms.every((t, i) => t === prev.terms[i]);
+      const lists = {
+        ...s.lists,
+        [lk]: { ...snap, key: query, loaded: true, terms: sameTerms ? prev.terms : snap.terms },
+      };
+      const rows = { ...s.rows };
+      for (const r of snap.rows) mergeRow(rows, r);
+      const next = pruneSettled({ ...s, lists, rows });
+      const nextRows = dropUnheldRows(
+        next.rows,
+        { lists: next.lists, conversations: next.conversations, removals: next.removals },
+        left,
+      );
+      return { ...next, rows: nextRows };
+    });
   });
 }
 

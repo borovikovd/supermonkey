@@ -2,7 +2,13 @@ import { closeComposerOnScreen } from "./compose-session";
 import type { View } from "../api/types";
 import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "../state/chrome";
 import { runThreadAction } from "../state/mutations";
-import { convKey, isListRefreshing, listQueryKey, useQueries } from "../state/queries";
+import {
+  convKey,
+  isAccountRefreshing,
+  isListRefreshing,
+  listQueryKey,
+  useQueries,
+} from "../state/queries";
 import {
   currentListLoaded,
   currentListQuery,
@@ -131,7 +137,7 @@ function listSettled(account: number): boolean {
   const q = currentListQuery();
   if (!q) return false;
   const lk = listQueryKey(q);
-  if (isListRefreshing(lk)) return false;
+  if (isAccountRefreshing(account) || isListRefreshing(lk)) return false;
   const s = useQueries.getState();
   const acct = s.accounts[account];
   if (!acct || acct.account.syncStatus === "syncing") return false;

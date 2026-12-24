@@ -3,7 +3,15 @@ import { afterAll, afterEach, describe, expect, test, vi } from "vite-plus/test"
 import type { AccountSummary, ConversationData } from "../api/types";
 import { useChrome } from "../state/chrome";
 import { emptyQueries } from "../state/optimistic";
-import { convKey, listQueryKey, useQueries } from "../state/queries";
+import {
+  convKey,
+  listQueryKey,
+  unwatchAccount,
+  unwatchList,
+  useQueries,
+  watchAccount,
+  watchList,
+} from "../state/queries";
 import { highlight, openConversation, trackFocus } from "./navigation";
 
 const makeConv = (thread: number, unread: boolean): ConversationData => ({
@@ -170,5 +178,57 @@ describe("navigation followFocus during initial sync", () => {
     highlight("6");
     setInbox(["4", "5", "6"], "syncing", 2);
     expect(useChrome.getState().current()?.highlight).toBe("6");
+  });
+
+  test("does not pin a partial list while a newer account summary refresh is still in flight", async () => {
+    let resolveAcct: ((r: Response) => void) | undefined;
+    const acctPending = new Promise<Response>((r) => {
+      resolveAcct = r;
+    });
+    vi.stubGlobal("fetch", (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/invoke/get_account_summary")) return acctPending;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            rev: 2,
+            ids: [{ key: "5", split: 1 }],
+            rows: [],
+            searching: false,
+            needsGmail: false,
+            looksInTrash: false,
+            terms: [],
+            more: false,
+            oldestHit: null,
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    useChrome.getState().setAccount(1);
+    useChrome.getState().showList({ kind: "view", view: { kind: "inbox" } });
+    // Seed a stale idle account summary before watchAccount kicks off a refresh.
+    useQueries.setState({ ...emptyQueries(), accounts: { 1: makeAccount("idle") } });
+
+    watchAccount(1);
+    watchList(inboxQuery);
+    try {
+      await new Promise<void>((r) => setTimeout(r, 0));
+
+      // get_list resolved with ["5"] while get_account_summary("syncing") is still in flight.
+      expect(useChrome.getState().current()?.highlight).toBe("5");
+      expect(useChrome.getState().current()?.highlightPinned).toBe(false);
+
+      resolveAcct?.(new Response(JSON.stringify(makeAccount("syncing")), { status: 200 }));
+      await new Promise<void>((r) => setTimeout(r, 0));
+
+      setInbox(["4", "5"], "syncing", 3);
+      expect(useChrome.getState().current()?.highlight).toBe("4");
+    } finally {
+      unwatchList(inboxQuery);
+      unwatchAccount(1);
+      vi.unstubAllGlobals();
+    }
   });
 });
