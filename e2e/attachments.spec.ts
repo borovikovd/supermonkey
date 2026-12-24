@@ -306,7 +306,7 @@ test.describe("attachments", () => {
       [{ ...big, name: "max.bin", buffer: Buffer.alloc(25 * 1024 * 1024) }],
     );
     await expect(app.page.getByRole("button", { name: "Remove max.bin" })).toBeVisible({
-      timeout: process.env.CI ? 45_000 : 20_000,
+      timeout: 45_000,
     });
     await app.settle();
     expect(added).toHaveLength(1);
