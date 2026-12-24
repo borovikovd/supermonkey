@@ -88,7 +88,10 @@ function coalesced(token: string, run: () => Promise<void>) {
 
 const watchedAccounts = new Map<number, number>();
 const watchedLists = new Map<string, { query: ListQuery; refs: number }>();
+const pendingLists = new Set<string>();
 const remoteListings = new Set<string>();
+
+export const isListRefreshing = (lk: string): boolean => pendingLists.has(lk);
 const watchedConvs = new Map<
   string,
   { thread: number; trashMode: boolean; openRefs: number; prefetchRefs: number }
@@ -196,30 +199,37 @@ function refreshAccount(account: number) {
 }
 
 function refreshList(lk: string, query: ListQuery) {
-  coalesced(`list:${lk}`, async () => {
-    const snap = await getList(query);
-    if (!watchedLists.has(lk)) return;
-    useQueries.setState((s) => {
-      const prev = s.lists[lk];
-      const left = prev ? prev.ids.map((e) => e.key) : [];
-      const sameTerms =
-        prev &&
-        snap.terms.length === prev.terms.length &&
-        snap.terms.every((t, i) => t === prev.terms[i]);
-      const lists = {
-        ...s.lists,
-        [lk]: { ...snap, key: query, loaded: true, terms: sameTerms ? prev.terms : snap.terms },
-      };
-      const rows = { ...s.rows };
-      for (const r of snap.rows) mergeRow(rows, r);
-      const next = pruneSettled({ ...s, lists, rows });
-      const nextRows = dropUnheldRows(
-        next.rows,
-        { lists: next.lists, conversations: next.conversations, removals: next.removals },
-        left,
-      );
-      return { ...next, rows: nextRows };
-    });
+  const token = `list:${lk}`;
+  pendingLists.add(lk);
+  coalesced(token, async () => {
+    try {
+      const snap = await getList(query);
+      if (!watchedLists.has(lk)) return;
+      if (inFlight.get(token) === null) pendingLists.delete(lk);
+      useQueries.setState((s) => {
+        const prev = s.lists[lk];
+        const left = prev ? prev.ids.map((e) => e.key) : [];
+        const sameTerms =
+          prev &&
+          snap.terms.length === prev.terms.length &&
+          snap.terms.every((t, i) => t === prev.terms[i]);
+        const lists = {
+          ...s.lists,
+          [lk]: { ...snap, key: query, loaded: true, terms: sameTerms ? prev.terms : snap.terms },
+        };
+        const rows = { ...s.rows };
+        for (const r of snap.rows) mergeRow(rows, r);
+        const next = pruneSettled({ ...s, lists, rows });
+        const nextRows = dropUnheldRows(
+          next.rows,
+          { lists: next.lists, conversations: next.conversations, removals: next.removals },
+          left,
+        );
+        return { ...next, rows: nextRows };
+      });
+    } finally {
+      if (inFlight.get(token) === null) pendingLists.delete(lk);
+    }
   });
 }
 

@@ -2,9 +2,10 @@ import { closeComposerOnScreen } from "./compose-session";
 import type { View } from "../api/types";
 import { dom, listScroll, useChrome, type PaletteMode, type Sheet } from "../state/chrome";
 import { runThreadAction } from "../state/mutations";
-import { convKey, useQueries } from "../state/queries";
+import { convKey, isListRefreshing, listQueryKey, useQueries } from "../state/queries";
 import {
   currentListLoaded,
+  currentListQuery,
   currentListView,
   currentView,
   listShowsTrash,
@@ -126,16 +127,41 @@ export function formerNeighbor(
   return (forward ? (after ?? before) : (before ?? after)) ?? null;
 }
 
+function listSettled(account: number): boolean {
+  const q = currentListQuery();
+  if (!q) return false;
+  const lk = listQueryKey(q);
+  if (isListRefreshing(lk)) return false;
+  const s = useQueries.getState();
+  const acct = s.accounts[account];
+  if (!acct || acct.account.syncStatus === "syncing") return false;
+  const list = s.lists[lk];
+  return Boolean(list?.loaded && !list.searching);
+}
+
 function followFocus() {
   const c = chrome();
   const cur = c.current();
   if (c.account === null || !cur) return;
   const ids = visibleIds();
   const focus = focusOf();
+  const settled = listSettled(c.account);
   if (focus === null) {
     const top = ids[0];
-    if (cur.screen.kind === "list" && top !== undefined) c.setHighlight(top);
+    if (cur.screen.kind === "list" && top !== undefined) {
+      c.setDefaultHighlight(top, settled);
+    }
     return;
+  }
+  // Keep an unpinned default highlight anchored to the top row while initial
+  // sync or a remote listing streams rows out of order, then pin once settled.
+  if (cur.screen.kind === "list" && !cur.highlightPinned) {
+    const top = ids[0];
+    if (top !== undefined && (top !== focus || settled)) {
+      c.setDefaultHighlight(top, settled);
+      lastSeen.set(c.account, { focus: top, ids });
+      return;
+    }
   }
   if (ids.includes(focus)) {
     lastSeen.set(c.account, { focus, ids });
@@ -146,8 +172,12 @@ function followFocus() {
 }
 
 export function trackFocus() {
-  useQueries.subscribe(followFocus);
-  useChrome.subscribe(followFocus);
+  const stopQueries = useQueries.subscribe(followFocus);
+  const stopChrome = useChrome.subscribe(followFocus);
+  return () => {
+    stopQueries();
+    stopChrome();
+  };
 }
 
 export function moveOn(acted: number[]) {
