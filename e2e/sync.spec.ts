@@ -358,7 +358,7 @@ test("SYN-07 an opened thread fetches its bodies right away", async ({ app, gmai
   await expect(app.conversationTitle).toHaveText("Offer 10");
   await expect(
     app.conversation.locator("iframe[data-frame]").last().contentFrame().locator("body"),
-  ).toContainText("Promotion 10.", { timeout: 5_000 });
+  ).toContainText("Promotion 10.");
   expect((await bodies()).filter((r) => r.answer === 200).length).toBeLessThan(60);
 });
 

@@ -97,6 +97,15 @@ export function invoke<K extends CommandName>(command: K, args: ArgsOf<K>): Prom
   return sendInvoke<ReplyOf<K>>(command, args);
 }
 
+export async function trackPending<T>(work: () => Promise<T>): Promise<T> {
+  pending.invokes++;
+  try {
+    return await work();
+  } finally {
+    pending.invokes--;
+  }
+}
+
 export function later(fn: () => void, ms: number): () => void {
   let live = true;
   pending.timers++;

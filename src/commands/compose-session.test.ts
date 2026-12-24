@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
-import { whenCommitted } from "../api/client";
+import { pendingWork, whenCommitted } from "../api/client";
 import type { DraftAttachment, DraftState } from "../api/types";
 import { useChrome } from "../state/chrome";
 import { useCompose } from "../state/compose";
@@ -208,5 +208,53 @@ describe("compose-session lifecycle", () => {
     expect(refused).not.toHaveBeenCalled();
     expect(useCompose.getState().drafts[draft]).toBeUndefined();
     expect(useCompose.getState().attaching[draft]).toBeUndefined();
+  });
+
+  test("attachFiles marks pending work while reading the file before invoke starts", async () => {
+    const draft = "draft-pending-read";
+    const state = makeDraftState(draft);
+    const readGate = deferred<ArrayBuffer>();
+    let fetchCalled = false;
+
+    vi.stubGlobal("fetch", (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/invoke/add_attachment")) {
+        fetchCalled = true;
+        const uploaded: DraftAttachment = {
+          id: "att-read",
+          filename: "big.bin",
+          mimeType: "application/octet-stream",
+          size: 4,
+        };
+        return Promise.resolve(new Response(JSON.stringify(uploaded), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify(state), { status: 200 }));
+    });
+
+    openScreen(draft);
+    await flush();
+    hydrateDraft(draft, state);
+
+    const file = new File(["abcd"], "big.bin", { type: "application/octet-stream" });
+    vi.spyOn(file, "arrayBuffer").mockReturnValue(readGate.promise);
+
+    expect(pendingWork().invokes).toBe(0);
+    attachFiles(draft, [file]);
+    expect(fetchCalled).toBe(false);
+    expect(pendingWork().invokes).toBeGreaterThan(0);
+
+    readGate.resolve(new Uint8Array([97, 98, 99, 100]).buffer);
+    await flush();
+    await flush();
+
+    expect(fetchCalled).toBe(true);
+    expect(pendingWork().invokes).toBe(0);
+    expect(useCompose.getState().drafts[draft]?.fields.attachments.map((a) => a.id)).toEqual([
+      "att-read",
+    ]);
+
+    await closeComposers();
+    await whenCommitted(1_000);
+    await flush();
   });
 });

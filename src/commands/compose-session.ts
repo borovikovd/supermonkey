@@ -8,6 +8,7 @@ import {
   launch,
   queueCloseComposer,
   queueSaveDraft,
+  trackPending,
 } from "../api/client";
 import { isValidEmail } from "../api/email";
 import type { Addr, DraftAttachment, DraftFields, DraftSave, DraftState } from "../api/types";
@@ -238,6 +239,26 @@ function takePendingSave(draft: string, commit: boolean): UpdateSave | null {
 }
 
 async function readFile(file: File): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.addEventListener(
+        "load",
+        () => {
+          const result = typeof reader.result === "string" ? reader.result : "";
+          const comma = result.indexOf(",");
+          resolve(comma === -1 ? "" : result.slice(comma + 1));
+        },
+        { once: true },
+      );
+      reader.addEventListener(
+        "error",
+        () => reject(reader.error ?? new Error("Couldn't read file")),
+        { once: true },
+      );
+      reader.readAsDataURL(file);
+    });
+  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -287,7 +308,7 @@ export function attachFiles(draft: string, files: File[]) {
     setAttaching(draft, (a) => a.filter((x) => !keys.has(x.key)));
     return added.length === results.length;
   };
-  const done = store();
+  const done = trackPending(store);
   session.uploads.add(done);
 }
 

@@ -3,7 +3,7 @@ import { Paperclip, Star } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { resumeDraftById } from "../../commands/compose-start";
-import { fetchRows } from "../../api/client";
+import { fetchRows, later } from "../../api/client";
 import type { ListRow } from "../../api/types";
 import { highlight as setHighlight, openConversation } from "../../commands/navigation";
 import { listScroll, useChrome } from "../../state/chrome";
@@ -208,7 +208,7 @@ export function ListView() {
       if (it?.type === "row" && !rows[it.key] && !fetching.has(it.key)) missing.push(it.key);
     }
     if (missing.length === 0) return;
-    const t = setTimeout(() => {
+    return later(() => {
       for (const k of missing) fetching.add(k);
       fetchRows(isDrafts, missing)
         .then(putRows)
@@ -217,7 +217,6 @@ export function ListView() {
           for (const k of missing) fetching.delete(k);
         });
     }, 0);
-    return () => clearTimeout(t);
   }, [virtual, items, rows, isDrafts]);
 
   const asked = useRef("");
