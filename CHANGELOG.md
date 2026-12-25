@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/borovikovd/supermonkey/compare/v0.7.5...v0.8.0) (2026-12-25)
+
+
+### Features
+
+* **sync:** show syncing indicator during initial and full sync ([a0fe518](https://github.com/borovikovd/supermonkey/commit/a0fe518d4e057288e348a9a2ddeecf5237e520b3))
+
 ## [0.7.5](https://github.com/borovikovd/supermonkey/compare/v0.7.4...v0.7.5) (2026-12-25)
 
 
