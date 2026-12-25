@@ -574,8 +574,8 @@ test("DRF-10 text deleted while its save is on the way stays deleted", async ({ 
   const s = await seeds.standard(gmail, app);
   await app.openThread("Person 3");
   await app.reply();
-  await app.type("Hello");
   const release = await app.park("save_draft");
+  await app.type("Hello");
   await app.page.clock.runFor(500);
   await app.press("Meta+a", "Backspace");
   await expect(app.editor).toHaveText("");
