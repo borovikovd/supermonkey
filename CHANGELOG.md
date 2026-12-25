@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.5](https://github.com/borovikovd/supermonkey/compare/v0.7.4...v0.7.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **build:** align Rust tauri crate with @tauri-apps/api 2.13 ([f2d5a18](https://github.com/borovikovd/supermonkey/commit/f2d5a18aa8de13dd44acb40e0d8897d80b4b948f))
+
 ## [0.7.4](https://github.com/borovikovd/supermonkey/compare/v0.7.3...v0.7.4) (2026-12-25)
 
 
