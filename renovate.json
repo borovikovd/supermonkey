@@ -7,6 +7,7 @@
   "semanticCommits": "enabled",
   "semanticCommitScope": "deps",
   "platformAutomerge": true,
+  "automerge": true,
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "rebaseWhen": "conflicted",
@@ -28,19 +29,8 @@
   ],
   "packageRules": [
     {
-      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
-      "automerge": true
-    },
-    {
-      "matchManagers": ["cargo"],
-      "matchCurrentVersion": "/^0\\./",
-      "matchUpdateTypes": ["minor"],
-      "automerge": false
-    },
-    {
       "matchDatasources": ["rust-version"],
-      "groupName": "Rust toolchain",
-      "automerge": true
+      "groupName": "Rust toolchain"
     },
     {
       "matchManagers": ["cargo"],
@@ -99,8 +89,7 @@
     },
     {
       "matchManagers": ["github-actions"],
-      "groupName": "GitHub Actions",
-      "automerge": true
+      "groupName": "GitHub Actions"
     }
   ]
 }
