@@ -56,7 +56,7 @@ reqwest = { version = "0.13", default-features = false, features = ["form", "jso
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 sm-fake-gmail = { path = "crates/sm-fake-gmail", optional = true }
 tauri = { version = "2.12", features = [] }
 tauri-plugin-notification = "2"
