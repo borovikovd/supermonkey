@@ -233,11 +233,18 @@ fn enqueue_in_flight(
     let Some(flight_fmt) = g.in_flight.get(&req.gmail_id).map(|f| f.format) else {
         return false;
     };
+    // Only requeue an in-flight fetch when upgrading Metadata/Minimal to Full,
+    // carrying a new-mail alert, or triggered by a remote mutation (SyncNew /
+    // SentThread). OpenConversation only requests missing bodies, so an already
+    // in-flight Full fetch satisfies it without a duplicate request.
     let needs_requeue = matches!(
         (flight_fmt, req.format),
         (Format::Metadata | Format::Minimal, Format::Full)
     ) || req.notify_new_mail
-        || req.priority <= FetchPriority::SyncNew;
+        || matches!(
+            req.priority,
+            FetchPriority::SentThread | FetchPriority::SyncNew
+        );
     if needs_requeue {
         let next_seq = g.next_seq.saturating_add(1);
         let mut used_seq = false;
@@ -264,10 +271,16 @@ fn enqueue_in_flight(
         if used_seq {
             g.next_seq = next_seq;
         }
-    } else if let Some(b) = barrier
-        && let Some(flight) = g.in_flight.get_mut(&req.gmail_id)
-    {
-        flight.barriers.push(b.clone());
+    } else if let Some(flight) = g.in_flight.get_mut(&req.gmail_id) {
+        if let Some(rq) = &mut flight.requeue {
+            rq.priority = rq.priority.min(req.priority);
+            rq.format = merge_format(rq.format, req.format);
+            if let Some(b) = barrier {
+                rq.barriers.push(b.clone());
+            }
+        } else if let Some(b) = barrier {
+            flight.barriers.push(b.clone());
+        }
     }
     true
 }
@@ -277,5 +290,97 @@ const fn merge_format(a: Format, b: Format) -> Format {
         (Format::Full, _) | (_, Format::Full) => Format::Full,
         (Format::Metadata, _) | (_, Format::Metadata) => Format::Metadata,
         (Format::Minimal, Format::Minimal) => Format::Minimal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: &str, format: Format, priority: FetchPriority) -> FetchReq {
+        FetchReq {
+            gmail_id: GmailThreadId(id.to_owned()),
+            format,
+            priority,
+            notify_new_mail: false,
+        }
+    }
+
+    #[test]
+    fn open_conversation_coalesces_with_in_flight_full_fetch_but_upgrades_metadata() {
+        let q = FetchQueue::new();
+        let activity = Activity::new();
+
+        q.enqueue(
+            req("t1", Format::Full, FetchPriority::OpenConversation),
+            None,
+            &activity,
+        );
+        let job = q.try_pop().expect("first full fetch");
+        q.enqueue(
+            req("t1", Format::Full, FetchPriority::OpenConversation),
+            None,
+            &activity,
+        );
+        q.finish(job, true);
+        assert!(
+            q.try_pop().is_none(),
+            "duplicate OpenConversation must not requeue an already in-flight Full fetch"
+        );
+
+        q.enqueue(
+            req("t2", Format::Metadata, FetchPriority::ConnectInbox),
+            None,
+            &activity,
+        );
+        let meta = q.try_pop().expect("metadata fetch");
+        q.enqueue(
+            req("t2", Format::Full, FetchPriority::OpenConversation),
+            None,
+            &activity,
+        );
+        q.finish(meta, true);
+        let upgraded = q
+            .try_pop()
+            .expect("OpenConversation must upgrade in-flight Metadata to Full");
+        assert_eq!(upgraded.format, Format::Full);
+        assert_eq!(upgraded.priority, FetchPriority::OpenConversation);
+        q.finish(upgraded, true);
+    }
+
+    #[test]
+    fn sync_new_and_sent_thread_still_requeue_in_flight_full_fetch() {
+        let q = FetchQueue::new();
+        let activity = Activity::new();
+
+        for prio in [FetchPriority::SyncNew, FetchPriority::SentThread] {
+            q.enqueue(
+                req("t1", Format::Full, FetchPriority::OpenConversation),
+                None,
+                &activity,
+            );
+            let job = q.try_pop().expect("in-flight full fetch");
+            q.enqueue(req("t1", Format::Full, prio), None, &activity);
+            if prio == FetchPriority::SyncNew {
+                // OpenConversation promotes an existing requeue to P1 without duplicating.
+                q.enqueue(
+                    req("t1", Format::Full, FetchPriority::OpenConversation),
+                    None,
+                    &activity,
+                );
+            }
+            q.finish(job, true);
+            let follow_up = q.try_pop().expect("mutation priority must requeue");
+            assert_eq!(
+                follow_up.priority,
+                if prio == FetchPriority::SyncNew {
+                    FetchPriority::OpenConversation
+                } else {
+                    prio
+                }
+            );
+            q.finish(follow_up, true);
+            assert!(q.try_pop().is_none());
+        }
     }
 }
