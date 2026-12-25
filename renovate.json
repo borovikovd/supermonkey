@@ -72,6 +72,12 @@
     {
       "matchManagers": ["npm"],
       "matchPackageNames": ["/^@tauri-apps\\//"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["/^@tauri-apps\\//"],
       "groupName": "Tauri (JS)"
     },
     {

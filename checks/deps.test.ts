@@ -18,6 +18,50 @@ function sources(dir: string, exts: string[]): string[] {
     .map((e) => path.join(e.parentPath, e.name));
 }
 
+function readVersion(pkgJsonPath: string): string {
+  const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+  const version: unknown =
+    typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, "version") : null;
+  if (typeof version !== "string") throw new Error(`missing version in ${pkgJsonPath}`);
+  return version;
+}
+
+function cargoLockVersions(crateName: string): string[] {
+  const lock = readFileSync(path.join(root, "src-tauri", "Cargo.lock"), "utf8");
+  const versions: string[] = [];
+  for (const m of lock.matchAll(/\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"/g)) {
+    if (m[1] === crateName && m[2]) versions.push(m[2]);
+  }
+  return versions;
+}
+
+function majorMinor(version: string): string {
+  const match = /^(\d+\.\d+)\./.exec(version);
+  if (!match?.[1]) throw new Error(`unexpected semver: ${version}`);
+  return match[1];
+}
+
+test("Tauri JS packages match their Rust crate major.minor versions", () => {
+  const deps = names(path.join(root, "package.json"), "dependencies");
+  const pairs: [string, string][] = [["@tauri-apps/api", "tauri"]];
+  for (const dep of deps) {
+    if (dep.startsWith("@tauri-apps/plugin-")) {
+      pairs.push([dep, `tauri-plugin-${dep.slice("@tauri-apps/plugin-".length)}`]);
+    }
+  }
+
+  for (const [jsPkg, rustCrate] of pairs) {
+    const jsVersion = readVersion(path.join(root, "node_modules", jsPkg, "package.json"));
+    const rustVersions = cargoLockVersions(rustCrate);
+    expect(rustVersions, `${rustCrate} in Cargo.lock`).toHaveLength(1);
+    const rustVersion = rustVersions[0] ?? "";
+    expect(
+      majorMinor(jsVersion),
+      `${jsPkg}@${jsVersion} must match ${rustCrate}@${rustVersion} major.minor`,
+    ).toBe(majorMinor(rustVersion));
+  }
+});
+
 test("every UI dependency is imported by the UI, or is a peer of one that is", () => {
   const deps = names(path.join(root, "package.json"), "dependencies");
   const code = sources(path.join(root, "src"), [".ts", ".tsx", ".css"])
