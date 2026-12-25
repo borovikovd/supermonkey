@@ -579,6 +579,10 @@ export class App {
     return this.account(email).locator('[data-marker="retrying"]');
   }
 
+  syncingMarker(email: string): Locator {
+    return this.account(email).locator('[data-marker="syncing"]');
+  }
+
   signInMarker(email: string): Locator {
     return this.account(email).locator('[data-marker="signin"]');
   }

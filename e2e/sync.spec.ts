@@ -622,3 +622,63 @@ test("SYN-11 a slower label or sendAs read never undoes a newer one", async ({ a
   await app.settle();
   expect(await fromPicker(), "the stale sendAs drops no alias").toBe(1);
 });
+
+test("SYN-17 initial sync shows a syncing indicator and avoids false Inbox zero until done", async ({
+  app,
+  gmail,
+}) => {
+  await seeds.empty(gmail, app, { open: false });
+  await gmail.deliver({
+    account: A,
+    from: "Ana One <ana@one.test>",
+    subject: "First synced",
+    text: "First body.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(2),
+    poll: false,
+  });
+  const second = await gmail.deliver({
+    account: A,
+    from: "Ben Two <ben@two.test>",
+    subject: "Second synced",
+    text: "Second body.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(1),
+    poll: false,
+  });
+
+  const listHold = await gmail.hold("threads.list", { account: A });
+  const secondHold = await gmail.hold("threads.get", {
+    account: A,
+    path: `*/threads/${second.threadId}`,
+  });
+
+  await app.open();
+  const status = app.page.getByRole("status").filter({ hasText: "Syncing…" });
+  await expect(status).toBeVisible();
+  await expect(app.syncingMarker(A)).toBeVisible();
+  await expect(app.account(A)).toHaveAttribute("title", /· Syncing…$/);
+  await expect(app.page.getByText("Syncing with Gmail…")).toBeVisible();
+  await expect(app.page.getByText("Inbox zero.")).toHaveCount(0);
+
+  await listHold.release();
+  await expect(app.row("First synced")).toHaveCount(1);
+  await expect(status).toBeVisible();
+  await expect(app.syncingMarker(A)).toBeVisible();
+
+  await app.press("e");
+  await expect(app.row("First synced")).toHaveCount(0);
+  await expect(app.page.getByText("Syncing with Gmail…")).toBeVisible();
+  await expect(app.page.getByText("Inbox zero.")).toHaveCount(0);
+
+  await secondHold.release();
+  await app.settle();
+  await expect(app.row("Second synced")).toHaveCount(1);
+  await expect(status).toHaveCount(0);
+  await expect(app.syncingMarker(A)).toHaveCount(0);
+  await expect(app.account(A)).not.toHaveAttribute("title", /Syncing…/);
+
+  await app.press("e");
+  await expect(app.page.getByText("You're all done.")).toBeVisible();
+  await expect(app.page.getByText("Inbox zero.")).toBeVisible();
+});

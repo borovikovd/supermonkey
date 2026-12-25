@@ -10,6 +10,7 @@ import {
   useCurrentList,
   useSplitCounts,
   useSummary,
+  useSyncStatus,
 } from "../../state/hooks";
 import { viewTitle } from "../../state/views";
 import { CommandButton } from "../../components/CommandButton";
@@ -90,7 +91,8 @@ function ViewTitle() {
 }
 
 export function TopBar() {
-  const { cur } = useCurrent();
+  const { account, cur } = useCurrent();
+  const syncing = useSyncStatus(account) === "syncing";
   const searchOpen = useChrome((s) => s.search !== null);
   const composing = useComposeState(composerKind) === "screen";
 
@@ -120,7 +122,7 @@ export function TopBar() {
   return (
     <div
       data-tauri-drag-region
-      className="relative flex h-12 shrink-0 items-center gap-6 border-b border-border-2 px-5"
+      className="relative flex h-12 shrink-0 items-center gap-3 border-b border-border-2 px-5"
     >
       {searchOpen ? (
         <SearchField />
@@ -128,11 +130,18 @@ export function TopBar() {
         <>
           <ViewTitle />
           <div className="flex-1" data-tauri-drag-region />
+          {syncing && (
+            <output className="sync-fade flex shrink-0 items-center gap-1.5 text-hint text-text-3">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-accent" />
+              Syncing…
+            </output>
+          )}
           <IconButton command="search">
             <Search size={16} strokeWidth={1.5} />
           </IconButton>
         </>
       )}
+      {syncing && <div aria-hidden="true" className="loading-bar inset-x-0 bottom-0" />}
     </div>
   );
 }

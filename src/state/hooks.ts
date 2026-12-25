@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 
 import type {
+  AccountInfo,
   AccountSummary,
   AppState,
   ConversationData,
@@ -61,6 +62,8 @@ export function useWatchConversation(thread: number, trashMode: boolean, open: b
 export const useAppState = (): AppState | null => useQueries((s) => s.app);
 export const useNeedsSignin = (account: number | null): boolean =>
   useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.needsSignin ?? false);
+export const useSyncStatus = (account: number | null): AccountInfo["syncStatus"] | null =>
+  useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.syncStatus ?? null);
 export const useSummary = (account: number | null): AccountSummary | null =>
   useQueries((s) => (account === null ? null : (s.accounts[account] ?? null)));
 export const useDraft = (draft: string | null): DraftState | null =>

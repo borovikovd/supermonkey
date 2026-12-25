@@ -124,9 +124,18 @@
   animation: fade-in 150ms ease;
 }
 
+.sync-fade {
+  opacity: 0;
+  animation: fade-in 150ms ease 300ms forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fade-in {
     animation: none;
+  }
+  .sync-fade {
+    animation: none;
+    opacity: 1;
   }
 }
 

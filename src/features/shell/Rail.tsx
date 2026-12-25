@@ -40,6 +40,7 @@ function ViewButton({
 function status(a: AccountInfo): string {
   if (a.needsSignin) return " · Sign in again";
   if (a.syncStatus === "retrying") return " · Can't reach Gmail";
+  if (a.syncStatus === "syncing") return " · Syncing…";
   return "";
 }
 
@@ -89,11 +90,16 @@ export function Rail({ accounts }: { accounts: AccountInfo[] }) {
                 data-marker="signin"
                 className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-danger"
               />
+            ) : a.syncStatus === "retrying" ? (
+              <span
+                data-marker="retrying"
+                className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-text-3"
+              />
             ) : (
-              a.syncStatus === "retrying" && (
+              a.syncStatus === "syncing" && (
                 <span
-                  data-marker="retrying"
-                  className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-text-3"
+                  data-marker="syncing"
+                  className="absolute -right-0.5 -bottom-0.5 h-2 w-2 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
                 />
               )
             )}

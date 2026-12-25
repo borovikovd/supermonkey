@@ -7,7 +7,13 @@ import { fetchRows, later } from "../../api/client";
 import type { ListRow } from "../../api/types";
 import { highlight as setHighlight, openConversation } from "../../commands/navigation";
 import { listScroll, useChrome } from "../../state/chrome";
-import { useAppState, useCurrent, useCurrentList, useSplitCounts } from "../../state/hooks";
+import {
+  useAppState,
+  useCurrent,
+  useCurrentList,
+  useSplitCounts,
+  useSyncStatus,
+} from "../../state/hooks";
 import { putRows, requestMoreResults } from "../../state/queries";
 import { countLabel, formatTime } from "../../components/format";
 import { marked } from "./highlight";
@@ -105,8 +111,16 @@ function SplitHeader({ split, name, count }: { split: number; name: string; coun
   );
 }
 
-function Empty({ inbox, loaded }: { inbox: boolean; loaded: boolean }) {
+function Empty({ inbox, loaded, syncing }: { inbox: boolean; loaded: boolean; syncing: boolean }) {
   if (!loaded) return null;
+  if (inbox && syncing) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-1 text-text-2">
+        <span className="text-zero font-medium text-text">Syncing with Gmail…</span>
+        <span className="text-row">Messages will appear as they arrive.</span>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-1 text-text-2">
       <span className="text-zero font-medium text-text">
@@ -120,7 +134,8 @@ function Empty({ inbox, loaded }: { inbox: boolean; loaded: boolean }) {
 const fetching = new Set<string>();
 
 export function ListView() {
-  const { cur } = useCurrent();
+  const { account, cur } = useCurrent();
+  const syncing = useSyncStatus(account) === "syncing";
   const list = useCurrentList();
   const selection = useChrome((s) => s.selection);
   const splits = useSplitCounts();
@@ -272,7 +287,7 @@ export function ListView() {
             This search needs Gmail. Results show when it can be reached.
           </div>
         ) : (
-          <Empty inbox={isInbox} loaded={list.loaded && !list.searching} />
+          <Empty inbox={isInbox} loaded={list.loaded && !list.searching} syncing={syncing} />
         )}
       </div>
     );
