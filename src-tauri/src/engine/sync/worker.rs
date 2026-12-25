@@ -309,13 +309,17 @@ impl AccountSlot {
     fn spawn_retrying_timer(self: &Arc<Self>, grant_gen: u64, since: Millis) {
         let slot = Arc::clone(self);
         let cancel = self.tasks.token();
+        let dur = Duration::from_millis(u64::try_from(RETRYING_THRESHOLD_MS).unwrap_or(30_000));
+        // Arm before spawning so advancing a manual clock immediately after a
+        // failure anchors the threshold at failure time and keeps Activity busy
+        // until persist_current_status completes.
+        let sleep = self.env.clock.sleep_tracked(dur, &self.env.activity);
         self.tasks.spawn(async move {
-            let dur = Duration::from_millis(u64::try_from(RETRYING_THRESHOLD_MS).unwrap_or(30_000));
-            let sleep = slot.env.clock.sleep(dur);
-            tokio::select! {
+            let _wake_busy = tokio::select! {
+                biased;
                 () = cancel.cancelled() => return,
-                () = sleep => {}
-            }
+                busy = sleep => busy,
+            };
             let _busy = slot.env.activity.enter();
             let write_retrying = slot.is_online() && {
                 let mut st = slot.state.lock();

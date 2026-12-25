@@ -1002,6 +1002,68 @@ async fn reopening_mid_first_sync_downloads_remaining_bodies() {
     );
 }
 
+#[tokio::test]
+async fn listing_search_debounce_and_retrying_timer_arm_synchronously() {
+    use supermonkey_lib::model::SyncStatus;
+    use supermonkey_lib::model::ipc::ListQuery;
+
+    let base_ms = 1_762_000_000_000_i64;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = sm_fake_gmail::FakeGmail::start();
+    let (user, account) = seed_body_recovery_fixture(dir.path(), &fake, base_ms).unwrap();
+    let mut archived = sm_fake_gmail::NewMessage::inbox(
+        "Arch <arch@x.test>",
+        "Needle 42",
+        "Only searchable on Gmail",
+    );
+    archived.labels.clear();
+    archived.internal_date = Some(u64::try_from(base_ms - 5_000).unwrap_or(0));
+    drop(user.add_message(archived));
+
+    let core = ChaosEnv::open_core(dir.path(), &fake, Millis(base_ms))
+        .await
+        .unwrap();
+    assert!(core.wait_idle(Duration::from_secs(10)).await);
+
+    let search = ListQuery::Search {
+        account,
+        query: "Needle 42".to_owned(),
+    };
+    core.watch_listing(search.clone());
+    // Advance without yielding on current_thread to force the pre-poll spawn race.
+    assert_eq!(core.clock().advance(300), Millis(base_ms + 300));
+    assert!(
+        core.activity().busy_count() >= 1,
+        "waking search debounce must hold activity busy until listing starts"
+    );
+    assert!(core.wait_idle(Duration::from_secs(10)).await);
+    let snap = core.get_list(search.clone()).await.unwrap();
+    assert_eq!(snap.ids.len(), 1, "remote search hit must be fetched");
+    core.unwatch_listing(&search);
+
+    let fault_id = fake.inject(
+        sm_fake_gmail::Matcher::api("history.list"),
+        sm_fake_gmail::Fault::Status {
+            status: 503,
+            reason: "backendError".to_owned(),
+            retry_after_secs: None,
+        },
+    );
+    assert!(fault_id > 0);
+    core.poll_all();
+    assert!(core.wait_idle(Duration::from_secs(10)).await);
+    assert_eq!(core.clock().advance(30_000), Millis(base_ms + 30_300));
+    assert!(
+        core.activity().busy_count() >= 1,
+        "waking retrying timer must hold activity busy until status persists"
+    );
+    assert!(core.wait_idle(Duration::from_secs(10)).await);
+    let summary = core.get_account_summary(account).await.unwrap().unwrap();
+    assert_eq!(summary.account.sync_status, SyncStatus::Retrying);
+
+    core.stop().await;
+}
+
 fn invoke_mock(
     webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
     cmd: &str,

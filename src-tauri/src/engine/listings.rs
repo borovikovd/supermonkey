@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::ReadPool;
@@ -15,7 +14,7 @@ use crate::model::query::{Query, gmail_query};
 use crate::model::{AccountId, GmailListing, GmailThreadId, PageToken, SystemLabel, ThreadId};
 
 use super::core::SyncEnv;
-use super::runtime::Tasks;
+use super::runtime::{Busy, Kick, Tasks, TrackedSleep};
 use super::sync::AccountManager;
 use super::sync::ingest::{IngestOpts, fetch_and_ingest_thread};
 use super::sync::worker::AccountSlot;
@@ -34,7 +33,7 @@ pub(crate) struct ListingState {
 struct ActiveListing {
     account: AccountId,
     cancel: CancellationToken,
-    more: Arc<Notify>,
+    more: Kick,
     state: ListingState,
     seen_hits: HashSet<ThreadId>,
 }
@@ -89,7 +88,7 @@ impl ListingManager {
         }
         let account = key.account();
         let cancel = self.inner.tasks.token().child_token();
-        let more = Arc::new(Notify::new());
+        let more = Kick::new();
         {
             let mut map = self.inner.active.lock();
             if map.contains_key(&key) {
@@ -100,21 +99,34 @@ impl ListingManager {
                 ActiveListing {
                     account,
                     cancel: cancel.clone(),
-                    more: Arc::clone(&more),
+                    more: more.clone(),
                     state: ListingState::default(),
                     seen_hits: HashSet::new(),
                 },
             );
         }
+        // Arm search debounce or initial view Busy synchronously before spawn
+        // so advancing a manual clock or calling wait_idle cannot beat startup.
+        let start = match &key {
+            ListQuery::Search { .. } => ListingStart::Debounce(
+                self.inner
+                    .env
+                    .clock
+                    .sleep_tracked(SEARCH_DEBOUNCE, &self.inner.env.activity),
+            ),
+            ListQuery::View { .. } => ListingStart::Immediate(self.inner.env.activity.enter()),
+        };
         let inner = Arc::clone(&self.inner);
         self.inner.tasks.spawn(async move {
-            run_listing(inner, key, account, more, cancel).await;
+            run_listing(inner, key, account, more, cancel, start).await;
         });
     }
 
     pub(crate) fn more_results(&self, key: &ListQuery) {
-        if let Some(entry) = self.inner.active.lock().get(key) {
-            entry.more.notify_one();
+        if let Some(entry) = self.inner.active.lock().get(key)
+            && entry.state.more
+        {
+            entry.more.wake(&self.inner.env.activity);
         }
     }
 
@@ -149,6 +161,19 @@ impl ListingManager {
         for (_, entry) in all {
             entry.cancel.cancel();
         }
+    }
+}
+
+enum ListingStart {
+    Debounce(TrackedSleep),
+    Immediate(Busy),
+}
+
+struct CloseKick<'a>(&'a Kick);
+
+impl Drop for CloseKick<'_> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -193,44 +218,52 @@ fn set_listing_flags(
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
+    clippy::too_many_arguments,
     reason = "pagination loop handles search debounce, offline pause/resume, auth failures, and MoreResults"
 )]
 async fn run_listing(
     inner: Arc<ListingInner>,
     key: ListQuery,
     account: AccountId,
-    more: Arc<Notify>,
+    more: Kick,
     cancel: CancellationToken,
+    start: ListingStart,
 ) {
-    let remote_query = match &key {
-        ListQuery::Search { query, .. } => {
-            let sleep = inner.env.clock.sleep(SEARCH_DEBOUNCE);
-            tokio::pin!(sleep);
-            tokio::select! {
+    let _close_more = CloseKick(&more);
+    let (remote_query, mut wake_busy) = match (&key, start) {
+        (ListQuery::Search { query, .. }, ListingStart::Debounce(sleep)) => {
+            let wake = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                () = &mut sleep => {}
-            }
+                busy = sleep => busy,
+            };
             let gmail_q = gmail_query(query);
             if gmail_q.trim().is_empty() {
                 set_listing_flags(&inner, &key, account, false, false);
                 return;
             }
             let parsed = Query::parse_search(query, &inner.env.clock.local_now());
-            RemoteQuery::Search {
-                q: gmail_q,
-                include_spam_trash: parsed.looks_in_trash(),
+            (
+                RemoteQuery::Search {
+                    q: gmail_q,
+                    include_spam_trash: parsed.looks_in_trash(),
+                },
+                wake,
+            )
+        }
+        (ListQuery::View { view, .. }, ListingStart::Immediate(busy)) => {
+            match view.clone().into_gmail_listing() {
+                Some(listing) => (RemoteQuery::View(listing), Some(busy)),
+                None => return,
             }
         }
-        ListQuery::View { view, .. } => match view.clone().into_gmail_listing() {
-            Some(listing) => RemoteQuery::View(listing),
-            None => return,
-        },
+        _ => return,
     };
 
     let mut page_token: Option<PageToken> = None;
     let mut online_rx = inner.env.network.subscribe();
     let mut backoff = Backoff::new();
+    let mut more_guard = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -238,6 +271,8 @@ async fn run_listing(
         }
         if !inner.env.network.is_online() {
             set_listing_flags(&inner, &key, account, false, page_token.is_some());
+            drop(wake_busy.take());
+            drop(more_guard.take());
             if !wait_for_online(&mut online_rx, &cancel).await {
                 return;
             }
@@ -253,6 +288,8 @@ async fn run_listing(
         };
 
         let busy = inner.env.activity.enter();
+        drop(wake_busy.take());
+        drop(more_guard.take());
         set_listing_flags(&inner, &key, account, true, page_token.is_some());
 
         let Some(loaded) = cancel
@@ -284,12 +321,15 @@ async fn run_listing(
             }
             Err(err) if err.is_transient() => {
                 drop(busy);
-                let pause = inner.env.clock.sleep(backoff.next_delay(err.retry_after()));
-                tokio::select! {
+                let pause = inner
+                    .env
+                    .clock
+                    .sleep_tracked(backoff.next_delay(err.retry_after()), &inner.env.activity);
+                wake_busy = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    () = pause => {}
-                }
+                    b = pause => b,
+                };
                 continue;
             }
             Err(_) => {
@@ -318,11 +358,10 @@ async fn run_listing(
         if !has_more {
             return;
         }
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            () = more.notified() => {}
-        }
+        let Some(guard) = more.wait(&inner.env.activity, &cancel).await else {
+            return;
+        };
+        more_guard = Some(guard);
     }
 }
 

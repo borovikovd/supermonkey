@@ -531,6 +531,7 @@ pub(crate) enum WaitOutcome {
 struct KickState {
     pending: bool,
     running: bool,
+    closed: bool,
     busy: Option<Busy>,
 }
 
@@ -551,7 +552,7 @@ impl Drop for KickGuard {
     fn drop(&mut self) {
         let mut st = self.inner.state.lock();
         st.running = false;
-        if st.pending && st.busy.is_none() {
+        if !st.closed && st.pending && st.busy.is_none() {
             st.busy = Some(self.activity.enter());
         }
     }
@@ -582,12 +583,22 @@ impl Kick {
     pub(crate) fn wake(&self, activity: &Activity) {
         {
             let mut st = self.inner.state.lock();
+            if st.closed {
+                return;
+            }
             st.pending = true;
             if !st.running && st.busy.is_none() {
                 st.busy = Some(activity.enter());
             }
         }
         self.inner.notify.notify_one();
+    }
+
+    pub(crate) fn close(&self) {
+        let mut st = self.inner.state.lock();
+        st.closed = true;
+        st.pending = false;
+        st.busy.take();
     }
 
     fn clear_busy(&self) {
