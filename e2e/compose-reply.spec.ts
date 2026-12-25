@@ -765,10 +765,13 @@ test("REP-13 reply keys pressed before the conversation loads open one composer"
   gmail,
 }) => {
   await seeds.standard(gmail, app);
+  await app.page.clock.pauseAt(await app.now());
   await app.highlight("Offsite venue");
   const release = await app.park("get_conversation");
   await app.press("r", "Enter");
   await release();
+  await app.page.clock.resume();
+  await app.page.clock.setFixedTime(await app.now());
   await app.settle();
   await expect(app.editor).toHaveCount(1);
   expect(await app.chipAddresses("Cc")).toEqual(["dave@corp.test", "erin@corp.test"]);
@@ -777,11 +780,14 @@ test("REP-13 reply keys pressed before the conversation loads open one composer"
   await expect(app.draftStubs).toHaveCount(0);
   expect((await gmail.gmail(A)).drafts).toHaveLength(0);
 
+  await app.page.clock.pauseAt(await app.now());
   await app.press("Escape");
   await app.highlight("Person 5");
   const again = await app.park("get_conversation");
   await app.press("r", "Escape", "Enter");
   await again();
+  await app.page.clock.resume();
+  await app.page.clock.setFixedTime(await app.now());
   await app.settle();
   await expect(app.conversationTitle).toHaveText("Person 5");
   await expect(app.editor).toHaveCount(0);
@@ -802,11 +808,14 @@ test("REP-14 compose keys work while focus is inside a message", async ({ app, g
 
 test("REP-15 text typed before the reply opens goes into the reply", async ({ app, gmail }) => {
   await seeds.standard(gmail, app);
+  await app.page.clock.pauseAt(await app.now());
   await app.highlight("Person 3");
   const release = await app.park("get_conversation");
   await app.press("r");
   await app.type("thanks");
   await release();
+  await app.page.clock.resume();
+  await app.page.clock.setFixedTime(await app.now());
   await app.settle();
   await expect(app.editor).toHaveText("thanks");
   await expect(app.editor).toBeFocused();
