@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.7.4](https://github.com/borovikovd/supermonkey/compare/v0.7.3...v0.7.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **engine:** arm listing and retrying timers synchronously with activity tracking ([1d6cbb3](https://github.com/borovikovd/supermonkey/commit/1d6cbb3a21a36304fc78bf9f80e124d6a518561f))
+* harden HTML sanitizer, flush on Dock quit, and parallelize listings ([19075da](https://github.com/borovikovd/supermonkey/commit/19075da7740bc29a69bbe1cdfba45a80b7c0bdfc))
+* **list:** keep default highlight on top row while initial sync streams in ([357d0c6](https://github.com/borovikovd/supermonkey/commit/357d0c64d32327f464176e489f03e24ee4367e3a))
+* **list:** wait for in-flight account refresh before pinning default highlight ([a32f166](https://github.com/borovikovd/supermonkey/commit/a32f1669051b19bfbf052031ca1cfaccc3903504))
+* **security:** patch ammonia XSS, bundled SQLite CVE, and cookie advisory ([b42c5f3](https://github.com/borovikovd/supermonkey/commit/b42c5f38d7be6735ac4429901a2a0132d83ae222))
+* **session:** arm deadline timers synchronously and track wake activity ([1b7fac3](https://github.com/borovikovd/supermonkey/commit/1b7fac3824b8f70e3075ed73fdca3e516b19795d))
+* **state:** serialize listing watch and unwatch IPC calls ([b787778](https://github.com/borovikovd/supermonkey/commit/b78777869e193fbd4490d8361282b3dde05c86d4))
+* **sync:** coalesce OpenConversation into in-flight full thread fetches ([be6d539](https://github.com/borovikovd/supermonkey/commit/be6d539ada92dd86014aed39e5c6890967cb1c71))
+* **unwanted:** target external sender when thread is already trashed ([545d113](https://github.com/borovikovd/supermonkey/commit/545d113a1b16e76db6a35a3771ea39dd00e5ef6f))
+
+
+### Performance
+
+* **compose:** encode attachments off the main thread via FileReader ([3661b36](https://github.com/borovikovd/supermonkey/commit/3661b368d3e6eb7a4f551c6e7198aace5f711e49))
+
 ## [0.7.3](https://github.com/borovikovd/supermonkey/compare/v0.7.2...v0.7.3) (2026-12-05)
 
 
