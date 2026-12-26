@@ -35,28 +35,27 @@ required-features = ["fake"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-serde_json = "1"
+serde_json = { workspace = true }
 
 [dependencies]
 ammonia = "4"
-axum = { version = "0.8", optional = true }
-base64 = "0.23"
+axum = { workspace = true, optional = true }
+base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 encoding_rs = "0.8"
-futures-core = { version = "0.3", optional = true }
 futures-util = { version = "0.3", optional = true }
 html-escape = "0.3"
 mail-builder = "2"
 mail-parser = { version = "1", features = ["full_encoding"] }
-parking_lot = "0.13"
+parking_lot = { workspace = true }
 percent-encoding = "2"
 rand = "0.10"
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls"] }
+reqwest = { workspace = true, features = ["form", "json", "query", "rustls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 sm-fake-gmail = { path = "crates/sm-fake-gmail", optional = true }
 tauri = { version = "2.13", features = [] }
 tauri-plugin-notification = "2"
@@ -65,12 +64,12 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 tempfile = { version = "3", optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ts-rs = "12"
-url = "2"
+url = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 xattr = "1"
 
@@ -79,10 +78,10 @@ chrono-tz = "0.10"
 sm-fake-gmail = { path = "crates/sm-fake-gmail" }
 tauri = { version = "2.13", features = ["test"] }
 tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-web = ["dep:axum", "dep:futures-core", "dep:futures-util"]
+web = ["dep:axum", "dep:futures-util"]
 fake = ["web", "dep:sm-fake-gmail", "dep:tempfile"]
 
 [lints]
@@ -99,6 +98,16 @@ members = [
     "crates/sm-fake-gmail",
 ]
 resolver = "3"
+
+[workspace.dependencies]
+axum = "0.8"
+base64 = "0.23"
+parking_lot = "0.13"
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
+sha2 = "0.11"
+tokio = "1"
+url = "2"
 
 # Optimize codec/parser dependencies in dev builds so 25 MB attachment E2E
 # roundtrips (JSON + base64 + MIME) do not crawl at opt-level = 0.
