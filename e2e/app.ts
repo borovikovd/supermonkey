@@ -152,11 +152,16 @@ export class App {
   }
 
   async settle(timeout = 30_000): Promise<void> {
-    await this.settleRound(Date.now() + timeout, "", timeout);
+    await this.settleRound(Date.now() + timeout, "", false);
   }
 
-  private async settleRound(deadline: number, previous: string, timeout: number): Promise<void> {
-    const core = await this.gmail.idle(timeout);
+  private async settleRound(
+    deadline: number,
+    previous: string,
+    confirming: boolean,
+  ): Promise<void> {
+    const idleBudget = confirming ? 250 : Math.max(100, deadline - Date.now());
+    const core = await this.gmail.idle(idleBudget);
     const page = await this.pagePending();
     const idle =
       page === null ||
@@ -168,12 +173,18 @@ export class App {
     const seen = idle ? JSON.stringify([core, page]) : "";
     if (idle && seen === previous) return;
     if (Date.now() > deadline) {
+      // If work just finished right at the deadline, allow one short check to
+      // confirm the idle snapshot instead of failing with an idle state.
+      if (idle && !confirming) {
+        await this.settleRound(deadline, seen, true);
+        return;
+      }
       throw new Error(
         `settle: still busy. core ${JSON.stringify(core)}, page ${JSON.stringify(page)}`,
       );
     }
     if (!idle) await sleep(5);
-    await this.settleRound(deadline, seen, timeout);
+    await this.settleRound(deadline, seen, false);
   }
 
   private async pagePending(): Promise<PagePending | null> {

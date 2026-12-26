@@ -264,13 +264,18 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Message, GmailError> {
-        let encoded = URL_SAFE_NO_PAD.encode(raw);
-        let body = RawMessageRef {
-            raw: &encoded,
-            thread_id,
-        };
-        self.post_json(&["messages", "send"], &body, p, COST_SEND)
-            .await
+        self.json_raw(
+            &Req {
+                method: Method::POST,
+                segments: &["messages", "send"],
+                query: &[],
+                priority: p,
+                cost: COST_SEND,
+            },
+            raw,
+            RawEnvelope::Message { thread_id },
+        )
+        .await
     }
 
     pub async fn get_attachment(
@@ -328,15 +333,18 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Draft, GmailError> {
-        let encoded = URL_SAFE_NO_PAD.encode(raw);
-        let body = CreateDraftRef {
-            message: RawMessageRef {
-                raw: &encoded,
-                thread_id,
+        self.json_raw(
+            &Req {
+                method: Method::POST,
+                segments: &["drafts"],
+                query: &[],
+                priority: p,
+                cost: COST_DRAFT_CREATE,
             },
-        };
-        self.post_json(&["drafts"], &body, p, COST_DRAFT_CREATE)
-            .await
+            raw,
+            RawEnvelope::CreateDraft { thread_id },
+        )
+        .await
     }
 
     pub async fn update_draft(
@@ -346,15 +354,7 @@ impl Gmail {
         thread_id: Option<&GmailThreadId>,
         p: Priority,
     ) -> Result<Draft, GmailError> {
-        let encoded = URL_SAFE_NO_PAD.encode(raw);
-        let body = UpdateDraftRef {
-            id,
-            message: RawMessageRef {
-                raw: &encoded,
-                thread_id,
-            },
-        };
-        self.json(
+        self.json_raw(
             &Req {
                 method: Method::PUT,
                 segments: &["drafts", id.as_str()],
@@ -362,7 +362,8 @@ impl Gmail {
                 priority: p,
                 cost: COST_DRAFT_UPDATE,
             },
-            Some(&body),
+            raw,
+            RawEnvelope::UpdateDraft { id, thread_id },
         )
         .await
     }
@@ -447,6 +448,19 @@ impl Gmail {
             .map_err(|e| GmailError::new(Outcome::NoResponse, format!("bad Gmail JSON: {e}")))
     }
 
+    async fn json_raw<T: DeserializeOwned>(
+        &self,
+        req: &Req<'_>,
+        raw: &[u8],
+        envelope: RawEnvelope<'_>,
+    ) -> Result<T, GmailError> {
+        let resp = self
+            .send_bytes(req, || encode_raw_json(raw, envelope).map(Some))
+            .await?;
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| GmailError::new(Outcome::NoResponse, format!("bad Gmail JSON: {e}")))
+    }
+
     async fn send_empty<B: Serialize + Sync>(
         &self,
         req: &Req<'_>,
@@ -481,9 +495,20 @@ impl Gmail {
         req: &Req<'_>,
         body: Option<&B>,
     ) -> Result<ReadResponse, GmailError> {
+        self.send_bytes(req, || encode_body(body)).await
+    }
+
+    async fn send_bytes<F>(
+        &self,
+        req: &Req<'_>,
+        mut build_body: F,
+    ) -> Result<ReadResponse, GmailError>
+    where
+        F: FnMut() -> Result<Option<Vec<u8>>, GmailError>,
+    {
         let url = self.endpoint(req.segments)?;
         let token = self.tokens.access_token().await.map_err(not_sent)?;
-        let encoded = encode_body(body)?;
+        let encoded = build_body()?;
 
         let permit = self.scheduler.acquire(req.priority, req.cost).await;
         let first = self
@@ -498,7 +523,7 @@ impl Gmail {
                 .await
                 .map_err(not_sent)?;
             let retry_url = self.endpoint(req.segments)?;
-            let retry_encoded = encode_body(body)?;
+            let retry_encoded = build_body()?;
             let _retry_permit = self.scheduler.acquire(req.priority, req.cost).await;
             let second = self
                 .dispatch_once(req, retry_url, retry_encoded, refreshed.expose())
@@ -572,28 +597,63 @@ struct BatchModifyRef<'a> {
     remove_label_ids: &'a [LabelId],
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMessageRef<'a> {
-    raw: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thread_id: Option<&'a GmailThreadId>,
-}
-
-#[derive(Serialize)]
-struct CreateDraftRef<'a> {
-    message: RawMessageRef<'a>,
-}
-
-#[derive(Serialize)]
-struct UpdateDraftRef<'a> {
-    id: &'a GmailDraftId,
-    message: RawMessageRef<'a>,
+#[derive(Clone, Copy)]
+enum RawEnvelope<'a> {
+    Message {
+        thread_id: Option<&'a GmailThreadId>,
+    },
+    CreateDraft {
+        thread_id: Option<&'a GmailThreadId>,
+    },
+    UpdateDraft {
+        id: &'a GmailDraftId,
+        thread_id: Option<&'a GmailThreadId>,
+    },
 }
 
 #[derive(Serialize)]
 struct SendDraftRef<'a> {
     id: &'a GmailDraftId,
+}
+
+// URL-safe base64 emits only `[A-Za-z0-9_-]`, so writing it directly into the
+// JSON envelope avoids a duplicate buffer and a byte-by-byte JSON escape scan
+// over multi-megabyte attachments.
+fn encode_raw_json(raw: &[u8], envelope: RawEnvelope<'_>) -> Result<Vec<u8>, GmailError> {
+    let encoded_len = base64::encoded_len(raw.len(), false).unwrap_or(raw.len());
+    let mut out = String::with_capacity(encoded_len.saturating_add(128));
+    let thread_id = match envelope {
+        RawEnvelope::Message { thread_id } => {
+            out.push_str(r#"{"raw":""#);
+            thread_id
+        }
+        RawEnvelope::CreateDraft { thread_id } => {
+            out.push_str(r#"{"message":{"raw":""#);
+            thread_id
+        }
+        RawEnvelope::UpdateDraft { id, thread_id } => {
+            let quoted_id = serde_json::to_string(id).map_err(|e| {
+                GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string())
+            })?;
+            out.push_str(r#"{"id":"#);
+            out.push_str(&quoted_id);
+            out.push_str(r#","message":{"raw":""#);
+            thread_id
+        }
+    };
+    URL_SAFE_NO_PAD.encode_string(raw, &mut out);
+    out.push('"');
+    if let Some(tid) = thread_id {
+        let quoted_tid = serde_json::to_string(tid)
+            .map_err(|e| GmailError::new(Outcome::InvalidRequest(e.to_string()), e.to_string()))?;
+        out.push_str(r#","threadId":"#);
+        out.push_str(&quoted_tid);
+    }
+    match envelope {
+        RawEnvelope::Message { .. } => out.push('}'),
+        RawEnvelope::CreateDraft { .. } | RawEnvelope::UpdateDraft { .. } => out.push_str("}}"),
+    }
+    Ok(out.into_bytes())
 }
 
 fn encode_body<B: Serialize>(body: Option<&B>) -> Result<Option<Vec<u8>>, GmailError> {
@@ -777,6 +837,63 @@ mod tests {
         assert!(
             validate_resolved_addrs(&[public, loopback], false).is_err(),
             "mixed public and private DNS records must be rejected"
+        );
+    }
+
+    #[test]
+    fn encode_raw_json_matches_expected_envelopes_and_escapes_ids() {
+        let raw = [0xfb_u8, 0xff, 0xfe, 0x00, 0x01];
+        let expected_b64 = URL_SAFE_NO_PAD.encode(raw);
+        let tid = GmailThreadId(r#"th"1\2"#.to_owned());
+        let did = GmailDraftId(r#"dr"a\b"#.to_owned());
+
+        let msg_plain: serde_json::Value = serde_json::from_slice(
+            &encode_raw_json(&raw, RawEnvelope::Message { thread_id: None }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(msg_plain, serde_json::json!({ "raw": expected_b64 }));
+
+        let msg_thread: serde_json::Value = serde_json::from_slice(
+            &encode_raw_json(
+                &raw,
+                RawEnvelope::Message {
+                    thread_id: Some(&tid),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            msg_thread,
+            serde_json::json!({ "raw": expected_b64, "threadId": r#"th"1\2"# })
+        );
+
+        let create: serde_json::Value = serde_json::from_slice(
+            &encode_raw_json(&raw, RawEnvelope::CreateDraft { thread_id: None }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            create,
+            serde_json::json!({ "message": { "raw": expected_b64 } })
+        );
+
+        let update: serde_json::Value = serde_json::from_slice(
+            &encode_raw_json(
+                &raw,
+                RawEnvelope::UpdateDraft {
+                    id: &did,
+                    thread_id: Some(&tid),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            update,
+            serde_json::json!({
+                "id": r#"dr"a\b"#,
+                "message": { "raw": expected_b64, "threadId": r#"th"1\2"# }
+            })
         );
     }
 }
