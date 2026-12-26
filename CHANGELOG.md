@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/borovikovd/supermonkey/compare/v0.9.0...v0.9.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **security:** harden CID MIME allowlist, unsubscribe SSRF, CSP, and quarantine ([8940b58](https://github.com/borovikovd/supermonkey/commit/8940b582cf17d32dc50abea3842f540c8a6cb6c2))
+
 ## [0.9.0](https://github.com/borovikovd/supermonkey/compare/v0.8.0...v0.9.0) (2026-12-26)
 
 

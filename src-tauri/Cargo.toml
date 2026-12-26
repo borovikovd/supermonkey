@@ -1,6 +1,6 @@
 [package]
 name = "supermonkey"
-version = "0.9.0"
+version = "0.9.1"
 description = "A keyboard-first Gmail client for macOS"
 edition.workspace = true
 rust-version.workspace = true
