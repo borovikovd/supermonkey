@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.1](https://github.com/borovikovd/supermonkey/compare/v0.9.0...v0.9.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **search:** evaluate scope per OR branch and align FTS5 with post-filtering ([85a33be](https://github.com/borovikovd/supermonkey/commit/85a33be293df4295dbe77361cfe344319cbec66b))
+* **search:** ignore stray closing parentheses in lenient search queries ([5b27021](https://github.com/borovikovd/supermonkey/commit/5b270216813fa0321df84add546e02152c02efc2))
+* **security:** harden CID MIME allowlist, unsubscribe SSRF, CSP, and quarantine ([8940b58](https://github.com/borovikovd/supermonkey/commit/8940b582cf17d32dc50abea3842f540c8a6cb6c2))
+
+
+### Performance
+
+* **gmail:** stream raw base64url directly into draft and message JSON envelopes ([020d51c](https://github.com/borovikovd/supermonkey/commit/020d51c3e618ee7fb1125b107028d5e7225b5c4c))
+
 ## [0.9.0](https://github.com/borovikovd/supermonkey/compare/v0.8.0...v0.9.0) (2026-12-26)
 
 
