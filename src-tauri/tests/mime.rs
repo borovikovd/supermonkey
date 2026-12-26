@@ -478,6 +478,46 @@ const CSS_FUZZ_TOKENS: &[&str] = &[
     ";",
 ];
 
+const INLINE_CSS_ENTITY_TOKENS: &[&str] = &[
+    "background:&#117;rl(javascript:css_bad_url);",
+    "background:&#x75;rl(javascript:css_bad_url);",
+    "width:&#101;xpression(css_bad_expr);",
+    "background:url(&#106;avascript:css_bad_url);",
+];
+
+fn pick_fuzz_string(tokens: &[&str], count: usize, next_u64: &mut impl FnMut() -> u64) -> String {
+    let mut out = String::new();
+    for _ in 0..count {
+        let idx =
+            usize::try_from(next_u64() % u64::try_from(tokens.len()).unwrap_or(1)).unwrap_or(0);
+        out.push_str(tokens[idx]);
+    }
+    out
+}
+
+fn assert_inline_style_safe(css: &str, cids: &CidImages, next_u64: &mut impl FnMut() -> u64) {
+    let entity_tok = INLINE_CSS_ENTITY_TOKENS[usize::try_from(
+        next_u64() % u64::try_from(INLINE_CSS_ENTITY_TOKENS.len()).unwrap_or(1),
+    )
+    .unwrap_or(0)];
+    let escaped_attr = format!("{entity_tok}{}", css.replace('"', "&quot;"));
+    let inline = format!("<div style=\"{escaped_attr}\">hi</div>");
+    let clean_inline = sanitize_html(&inline, cids);
+    assert_sanitized_html_safe(&inline, &clean_inline);
+    let inline_lower = clean_inline.to_ascii_lowercase();
+    for forbidden in [
+        "expression(",
+        "import-leak.test",
+        "css_bad_url",
+        "css_bad_expr",
+    ] {
+        assert!(
+            !inline_lower.contains(forbidden),
+            "sanitized inline style leaked {forbidden:?}\ninput: {inline:?}\noutput: {clean_inline:?}"
+        );
+    }
+}
+
 #[test]
 fn sanitizer_fuzzer_enforces_security_invariants_on_html_css_and_cids() {
     let mut cids = CidImages::new();
@@ -503,31 +543,85 @@ fn sanitizer_fuzzer_enforces_security_invariants_on_html_css_and_cids() {
 
     for _ in 0..1_500 {
         let count = 1 + usize::try_from(next_u64() % 10).unwrap_or(0);
-        let mut html = String::new();
-        for _ in 0..count {
-            let idx =
-                usize::try_from(next_u64() % u64::try_from(HTML_FUZZ_TOKENS.len()).unwrap_or(1))
-                    .unwrap_or(0);
-            html.push_str(HTML_FUZZ_TOKENS[idx]);
-        }
+        let html = pick_fuzz_string(HTML_FUZZ_TOKENS, count, &mut next_u64);
         let clean = sanitize_html(&html, &cids);
         assert_sanitized_html_safe(&html, &clean);
     }
 
     for _ in 0..1_500 {
         let count = 1 + usize::try_from(next_u64() % 8).unwrap_or(0);
-        let mut css = String::new();
-        for _ in 0..count {
-            let idx =
-                usize::try_from(next_u64() % u64::try_from(CSS_FUZZ_TOKENS.len()).unwrap_or(1))
-                    .unwrap_or(0);
-            css.push_str(CSS_FUZZ_TOKENS[idx]);
-        }
+        let css = pick_fuzz_string(CSS_FUZZ_TOKENS, count, &mut next_u64);
         let wrapped =
             format!("<style>{css}</style><img src=\"cid:svg\"><img src=\"cid:breakout\">");
         let clean = sanitize_html(&wrapped, &cids);
         assert_sanitized_html_safe(&wrapped, &clean);
         assert_sanitized_style_blocks_safe(&wrapped, &clean);
+        assert_inline_style_safe(&css, &cids, &mut next_u64);
+    }
+
+    fuzz_parse_message_to_render(&mut next_u64);
+}
+
+fn fuzz_parse_message_to_render(next_u64: &mut impl FnMut() -> u64) {
+    const CHARSETS: &[&str] = &[
+        "text/html; charset=utf-8",
+        "text/html; charset=windows-1252",
+        "text/html; charset=bogus-9999",
+        "text/html",
+    ];
+    const HOSTILE_MIMES: &[&str] = &[
+        "image/png",
+        "image/svg+xml",
+        "text/html",
+        "image/png\"><script>alert(1)</script><img src=\"",
+    ];
+    const CID_HEADERS: &[&str] = &[
+        "<good>",
+        "<svg>",
+        "<breakout>",
+        "breakout\" onclick=\"alert(1)",
+    ];
+
+    for _ in 0..500 {
+        let count = 1 + usize::try_from(next_u64() % 6).unwrap_or(0);
+        let html = pick_fuzz_string(HTML_FUZZ_TOKENS, count, next_u64);
+        let ct = CHARSETS[usize::try_from(next_u64() % 4).unwrap_or(0)];
+        let att_mime = HOSTILE_MIMES[usize::try_from(next_u64() % 4).unwrap_or(0)];
+        let cid_hdr = CID_HEADERS[usize::try_from(next_u64() % 4).unwrap_or(0)];
+        let root = WirePart {
+            mime_type: "multipart/related".to_owned(),
+            parts: vec![
+                wire_html("0", &html, vec![wire_header("Content-Type", ct)]),
+                WirePart {
+                    part_id: "1".to_owned(),
+                    mime_type: att_mime.to_owned(),
+                    filename: "pic".to_owned(),
+                    headers: vec![
+                        wire_header("Content-ID", cid_hdr),
+                        wire_header("Content-Disposition", "inline"),
+                    ],
+                    body: WireBody {
+                        attachment_id: None,
+                        size: 21,
+                        data: Some(URL_SAFE_NO_PAD.encode(b"<svg onload=alert(1)>")),
+                    },
+                    parts: Vec::new(),
+                },
+            ],
+            ..WirePart::default()
+        };
+        let parsed = parse_message(root);
+        let mut cids = CidImages::new();
+        for att in &parsed.parts {
+            if let (Some(cid), Some(data)) = (&att.content_id, &att.inline_data) {
+                cids.insert(cid, att.mime_type.clone(), data.clone());
+            }
+        }
+        let rendered = parsed.raw_body.render(&cids, false);
+        assert_sanitized_html_safe(&html, &rendered.html);
+        if let Some(quote) = &rendered.quote_html {
+            assert_sanitized_html_safe(&html, quote);
+        }
     }
 }
 

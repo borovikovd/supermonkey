@@ -395,6 +395,33 @@ impl ChaosRng {
     }
 }
 
+#[derive(Default)]
+struct ChaosStats {
+    offline_actions: usize,
+    drafts_created: usize,
+    drafts_sent: usize,
+    drafts_discarded: usize,
+    attachments_added: usize,
+    remote_deletes: usize,
+    faults_injected: usize,
+    restarts: usize,
+    held_races: usize,
+}
+
+impl ChaosStats {
+    fn merge(&mut self, other: &Self) {
+        self.offline_actions += other.offline_actions;
+        self.drafts_created += other.drafts_created;
+        self.drafts_sent += other.drafts_sent;
+        self.drafts_discarded += other.drafts_discarded;
+        self.attachments_added += other.attachments_added;
+        self.remote_deletes += other.remote_deletes;
+        self.faults_injected += other.faults_injected;
+        self.restarts += other.restarts;
+        self.held_races += other.held_races;
+    }
+}
+
 struct ChaosEnv {
     dir: tempfile::TempDir,
     fake: sm_fake_gmail::FakeGmail,
@@ -405,6 +432,7 @@ struct ChaosEnv {
     protected_msg_id: String,
     drafts: Vec<supermonkey_lib::model::DraftId>,
     draft_seq: usize,
+    stats: ChaosStats,
 }
 
 impl ChaosEnv {
@@ -429,24 +457,23 @@ impl ChaosEnv {
         fake: &sm_fake_gmail::FakeGmail,
         now: Millis,
     ) -> Result<Arc<Core>, CoreError> {
+        Self::open_core_with_clock(data_dir, fake, Clock::manual(now)).await
+    }
+
+    async fn open_core_with_clock(
+        data_dir: &Path,
+        fake: &sm_fake_gmail::FakeGmail,
+        clock: Clock,
+    ) -> Result<Arc<Core>, CoreError> {
         let core = Core::open(
-            Self::config(data_dir, fake, Clock::manual(now)),
+            Self::config(data_dir, fake, clock),
             Box::new(TestPlatform::default()),
         )?;
         core.start().await?;
         Ok(core)
     }
 
-    async fn seed() -> Result<(Self, sm_fake_gmail::AddedMessage), Box<dyn std::error::Error>> {
-        use supermonkey_lib::db::with_write_tx;
-        use supermonkey_lib::gmail::{RefreshToken, TokenFile};
-
-        let dir = tempfile::tempdir()?;
-        let fake = sm_fake_gmail::FakeGmail::start();
-        let user = fake.add_user("ana@acme.test");
-        user.set_display_name("Ana");
-
-        let base_ms = 1_762_000_000_000_i64;
+    fn seed_messages(user: &sm_fake_gmail::FakeUser, base_ms: i64) -> sm_fake_gmail::AddedMessage {
         let mut att_msg = sm_fake_gmail::NewMessage::inbox(
             "Carol <carol@x.test>",
             "With PDF",
@@ -471,13 +498,29 @@ impl ChaosEnv {
             m.internal_date = Some(u64::try_from(base_ms - i * 1_000).unwrap_or(0));
             drop(user.add_message(m));
         }
+        att_added
+    }
+
+    async fn seed() -> Result<(Self, sm_fake_gmail::AddedMessage), Box<dyn std::error::Error>> {
+        use supermonkey_lib::db::with_write_tx;
+        use supermonkey_lib::gmail::{RefreshToken, TokenFile};
+
+        let dir = tempfile::tempdir()?;
+        let base_ms = 1_762_000_000_000_i64;
+        let clock = Clock::manual(Millis(base_ms));
+        let fake = sm_fake_gmail::FakeGmail::start();
+        let fake_clock = clock.clone();
+        fake.set_clock(move || u64::try_from(fake_clock.now().0).unwrap_or(0));
+        let user = fake.add_user("ana@acme.test");
+        user.set_display_name("Ana");
+        let att_added = Self::seed_messages(&user, base_ms);
 
         TokenFile::new(dir.path().join("tokens.json"))
             .store(user.email(), RefreshToken::new(user.refresh_token()))?;
         let account = with_write_tx(&dir.path().join("mail.db"), |tx| {
             Ok::<_, StoreError>(tx.create_account("ana@acme.test", "Ana")?.id)
         })?;
-        let core = Self::open_core(dir.path(), &fake, Millis(base_ms)).await?;
+        let core = Self::open_core_with_clock(dir.path(), &fake, clock).await?;
         assert!(
             core.wait_idle(Duration::from_secs(10)).await,
             "initial sync settles"
@@ -494,6 +537,7 @@ impl ChaosEnv {
                 protected_msg_id,
                 drafts: Vec::new(),
                 draft_seq: 0,
+                stats: ChaosStats::default(),
             },
             att_added,
         ))
@@ -525,7 +569,7 @@ impl ChaosEnv {
             .core
             .read_pool()
             .with(|db| db.thread_sync_states(self.account))?;
-        match rng.pick(9) {
+        match rng.pick(11) {
             0 | 1 if !threads.is_empty() => {
                 let count = 1 + rng.pick(threads.len().min(3));
                 let mut picked = Vec::with_capacity(count);
@@ -540,6 +584,9 @@ impl ChaosEnv {
                     .core
                     .apply_thread_action(self.account, picked, action)
                     .await?;
+                if self.offline {
+                    self.stats.offline_actions += 1;
+                }
             }
             2 => {
                 let top_undo = self
@@ -550,13 +597,54 @@ impl ChaosEnv {
                     .next();
                 if let Some(entry) = top_undo {
                     let _reopen = self.core.undo(self.account, Some(entry.id)).await?;
+                    if self.offline {
+                        self.stats.offline_actions += 1;
+                    }
                 }
             }
-            3 => self.step_draft(rng).await?,
-            4 => self.deliver_remote(step),
-            5 => self.mutate_remote(rng),
-            6 => self.inject_fault(rng),
+            3 | 4 => self.step_draft(rng).await?,
+            5 => self.deliver_remote(step),
+            6 => self.mutate_remote(rng),
+            7 => self.inject_fault(rng),
+            8 if !self.offline && !threads.is_empty() => self.run_held_race(rng, &threads).await?,
             _ => self.perturb_network_or_restart(rng).await?,
+        }
+        Ok(())
+    }
+
+    async fn run_held_race(
+        &mut self,
+        rng: &mut ChaosRng,
+        threads: &[supermonkey_lib::db::ThreadSyncState],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let hold_id = self.fake.inject(
+            sm_fake_gmail::Matcher::api("messages.batchModify").once(),
+            sm_fake_gmail::Fault::Hold,
+        );
+        let tid = threads[rng.pick(threads.len())].id;
+        let first_action = random_thread_action(rng, self.core.clock().now());
+        let _ = self
+            .core
+            .apply_thread_action(self.account, vec![tid], first_action)
+            .await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        while self.fake.held_by(hold_id) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if self.fake.held_by(hold_id) > 0 {
+            self.stats.held_races += 1;
+            // Fire a conflicting local action + remote mutation while batchModify is mid-flight.
+            let second_action = random_thread_action(rng, self.core.clock().now());
+            let _ = self
+                .core
+                .apply_thread_action(self.account, vec![tid], second_action)
+                .await?;
+            self.mutate_remote(rng);
+            let released = self.fake.release(hold_id, None);
+            assert!(released > 0, "held batchModify must release cleanly");
+        } else {
+            self.fake.clear_faults();
         }
         Ok(())
     }
@@ -602,28 +690,25 @@ impl ChaosEnv {
             body_html: format!("<p>Draft body {}</p>", self.draft_seq),
             attachments: Vec::new(),
         };
-        let _updated = self
-            .core
-            .save_draft(
-                draft_id.clone(),
-                DraftSave::Update {
-                    fields,
-                    seen_attachments: Vec::new(),
-                },
-            )
-            .await
-            .is_ok();
+        let update = DraftSave::Update {
+            fields,
+            seen_attachments: Vec::new(),
+        };
+        if self.core.save_draft(draft_id.clone(), update).await.is_ok() {
+            self.stats.drafts_created += 1;
+            self.stats.offline_actions += usize::from(self.offline);
+        }
         if rng.pick(2) == 0 {
-            let _attached = self
+            let name = format!("note-{}.txt", self.draft_seq);
+            let data = STANDARD.encode(format!("hello {}", self.draft_seq));
+            if self
                 .core
-                .add_attachment(
-                    draft_id.clone(),
-                    format!("note-{}.txt", self.draft_seq),
-                    "text/plain".to_owned(),
-                    STANDARD.encode(format!("hello {}", self.draft_seq)),
-                )
+                .add_attachment(draft_id.clone(), name, "text/plain".to_owned(), data)
                 .await
-                .is_ok();
+                .is_ok()
+            {
+                self.stats.attachments_added += 1;
+            }
         }
         self.drafts.push(draft_id);
         Ok(())
@@ -664,7 +749,12 @@ impl ChaosEnv {
                 }
             }
             1 => {
-                let _sent = self.core.send_draft(draft_id).await.is_ok();
+                if self.core.send_draft(draft_id).await.is_ok() {
+                    self.stats.drafts_sent += 1;
+                    if self.offline {
+                        self.stats.offline_actions += 1;
+                    }
+                }
                 self.drafts.remove(idx);
                 if rng.pick(2) == 0 {
                     let now = self.core.clock().advance(12_000);
@@ -672,7 +762,9 @@ impl ChaosEnv {
                 }
             }
             2 => {
-                let _discarded = self.core.discard_draft(draft_id).await.is_ok();
+                if self.core.discard_draft(draft_id).await.is_ok() {
+                    self.stats.drafts_discarded += 1;
+                }
                 self.drafts.remove(idx);
             }
             3 => {
@@ -711,7 +803,7 @@ impl ChaosEnv {
         self.core.poll_all();
     }
 
-    fn mutate_remote(&self, rng: &mut ChaosRng) {
+    fn mutate_remote(&mut self, rng: &mut ChaosRng) {
         let remote: Vec<sm_fake_gmail::FakeMessage> = self
             .user
             .messages()
@@ -745,6 +837,7 @@ impl ChaosEnv {
             _ => {
                 if m.id != self.protected_msg_id {
                     assert!(self.user.delete_message(&m.id));
+                    self.stats.remote_deletes += 1;
                 }
             }
         }
@@ -754,7 +847,7 @@ impl ChaosEnv {
         self.core.poll_all();
     }
 
-    fn inject_fault(&self, rng: &mut ChaosRng) {
+    fn inject_fault(&mut self, rng: &mut ChaosRng) {
         let apis = [
             "threads.get",
             "history.list",
@@ -783,6 +876,7 @@ impl ChaosEnv {
             .fake
             .inject(sm_fake_gmail::Matcher::api(api).once(), fault);
         assert!(fault_id > 0, "injected fault gets a positive id");
+        self.stats.faults_injected += 1;
         self.core.poll_all();
     }
 
@@ -791,35 +885,64 @@ impl ChaosEnv {
         rng: &mut ChaosRng,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = self.core.clock().advance(60_000);
+        assert!(now.0 > 0);
         if rng.pick(2) == 0 {
             self.offline = !self.offline;
             self.fake.set_offline(self.offline).await;
             self.core.probe_network().await;
         } else {
+            let clock = self.core.clock().clone();
             let stopped = tokio::time::timeout(Duration::from_secs(5), self.core.stop()).await;
             assert!(
                 stopped.is_ok(),
                 "mid-run Core::stop finishes within deadline"
             );
-            self.core = Self::open_core(self.dir.path(), &self.fake, now).await?;
+            self.core = Self::open_core_with_clock(self.dir.path(), &self.fake, clock).await?;
             let _info = self.core.connect().await?;
+            self.stats.restarts += 1;
         }
         Ok(())
     }
 
-    fn assert_converged(&self) -> Result<(), StoreError> {
+    fn assert_queues_and_outbox_converged(&self) -> Result<(), StoreError> {
         use supermonkey_lib::model::OpQueue;
 
-        let (mail_op, draft_op, outbox) = self.core.read_pool().with(|db| {
+        let (mail_op, draft_op, unsent_outbox, all_outbox) = self.core.read_pool().with(|db| {
             Ok::<_, StoreError>((
                 db.next_op(self.account, OpQueue::Mail)?,
                 db.next_op(self.account, OpQueue::Drafts)?,
+                db.outbox_unsent(self.account)?,
                 db.outbox_for_account(self.account)?,
             ))
         })?;
         assert!(mail_op.is_none(), "no stuck mail ops after settle");
         assert!(draft_op.is_none(), "no stuck draft ops after settle");
-        assert!(outbox.is_empty(), "no stuck outbox rows after settle");
+        assert!(
+            unsent_outbox.is_empty(),
+            "no stuck unsent outbox rows after settle: {unsent_outbox:?}"
+        );
+        let remote_msg_ids: std::collections::HashSet<String> =
+            self.user.messages().into_iter().map(|m| m.id).collect();
+        for row in &all_outbox {
+            assert_eq!(
+                row.item.state,
+                supermonkey_lib::model::OutboxState::Sent,
+                "remaining outbox row must be Sent"
+            );
+            assert!(
+                row.item
+                    .sent_message_id
+                    .as_ref()
+                    .is_some_and(|id| remote_msg_ids.contains(id.as_str())),
+                "Sent outbox row {:?} must correspond to a message in Gmail",
+                row.item
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_converged(&self) -> Result<(), StoreError> {
+        self.assert_queues_and_outbox_converged()?;
 
         let mut by_thread: std::collections::HashMap<String, Vec<sm_fake_gmail::FakeMessage>> =
             std::collections::HashMap::new();
@@ -856,6 +979,50 @@ impl ChaosEnv {
                     local.gmail_id.as_str()
                 );
             }
+        }
+        self.assert_drafts_converged()?;
+        Ok(())
+    }
+
+    fn assert_drafts_converged(&self) -> Result<(), StoreError> {
+        let (local_drafts, outbox_rows) = self.core.read_pool().with(|db| {
+            Ok::<_, StoreError>((
+                db.drafts_for_account(self.account)?,
+                db.outbox_for_account(self.account)?,
+            ))
+        })?;
+        let sent_draft_ids: std::collections::HashSet<&str> = outbox_rows
+            .iter()
+            .filter(|o| o.item.state == supermonkey_lib::model::OutboxState::Sent)
+            .map(|o| o.item.draft.as_str())
+            .collect();
+        let remote_draft_ids: std::collections::HashSet<String> =
+            self.user.drafts().into_iter().map(|d| d.id).collect();
+        let mut local_remote_ids = std::collections::HashSet::new();
+        for rec in &local_drafts {
+            if rec.in_outbox {
+                assert!(
+                    sent_draft_ids.contains(rec.id.as_str()),
+                    "in_outbox draft {} has no Sent outbox row after settle",
+                    rec.id.as_str()
+                );
+                continue;
+            }
+            if let Some(gid) = &rec.lifecycle.gmail_draft_id {
+                assert!(
+                    remote_draft_ids.contains(gid.as_str()),
+                    "local draft {} points to missing Gmail draft {}",
+                    rec.id.as_str(),
+                    gid.as_str()
+                );
+                local_remote_ids.insert(gid.as_str().to_owned());
+            }
+        }
+        for remote_id in &remote_draft_ids {
+            assert!(
+                local_remote_ids.contains(remote_id),
+                "Gmail draft {remote_id} missing from local drafts after convergence"
+            );
         }
         Ok(())
     }
@@ -1054,17 +1221,40 @@ fn dir_has_files(path: &Path) -> bool {
 
 #[tokio::test]
 async fn stateful_chaos_converges_local_state_to_gmail_and_cleans_up() {
+    let mut totals = ChaosStats::default();
     for seed in [0xA11C_E001_u64, 0xB0B0_0002, 0xCA05_0003] {
         let mut rng = ChaosRng(seed);
         let (mut env, att_added) = ChaosEnv::seed().await.unwrap();
-        for step in 0..24 {
+        for step in 0..48 {
             env.run_step(&mut rng, step).await.unwrap();
         }
         env.exercise_draft_and_metadata(seed, &att_added)
             .await
             .unwrap();
+        totals.merge(&env.stats);
         env.remove_account_and_verify_clean().await.unwrap();
     }
+    assert!(
+        totals.offline_actions > 0,
+        "chaos must execute actions offline"
+    );
+    assert!(totals.drafts_created > 0, "chaos must create drafts");
+    assert!(totals.drafts_sent > 0, "chaos must send drafts");
+    assert!(totals.drafts_discarded > 0, "chaos must discard drafts");
+    assert!(
+        totals.attachments_added > 0,
+        "chaos must attach draft files"
+    );
+    assert!(
+        totals.remote_deletes > 0,
+        "chaos must delete remote messages"
+    );
+    assert!(totals.faults_injected > 0, "chaos must inject faults");
+    assert!(totals.restarts > 0, "chaos must restart core mid-run");
+    assert!(
+        totals.held_races > 0,
+        "chaos must force mid-flight held races"
+    );
 }
 
 fn missing_body_threads(
