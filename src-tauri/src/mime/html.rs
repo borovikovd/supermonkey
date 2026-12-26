@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use cssparser::{ParseError, Parser, ToCss as _, Token};
 use regex::Regex;
 
 use super::outgoing::InlinePart;
@@ -317,91 +318,248 @@ fn sanitize_style_blocks(html: &str) -> Cow<'_, str> {
     })
 }
 
-struct CssUrlReplacer;
+const MAX_CSS_DEPTH: usize = 64;
 
-impl regex::Replacer for CssUrlReplacer {
-    fn replace_append(&mut self, caps: &regex::Captures<'_>, dst: &mut String) {
-        let inner = caps
-            .get(1)
-            .map_or("", |m| m.as_str())
-            .trim()
-            .trim_matches(['\'', '"']);
-        if url_scheme_allowed(inner, false) || is_safe_image_data_uri(inner) {
-            dst.push_str(caps.get(0).map_or("", |m| m.as_str()));
-        } else {
-            dst.push_str("none");
+fn css_url_allowed(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    url_scheme_allowed(trimmed, false) || is_safe_image_data_uri(trimmed)
+}
+
+fn push_token_css(token: &Token<'_>, out: &mut String) {
+    if token.to_css(out).is_err() {}
+}
+
+fn skip_nested(parser: &mut Parser<'_>) {
+    let _res = parser.parse_nested_block(|p| {
+        while p.next_including_whitespace().is_ok() {}
+        Ok::<_, ParseError<()>>(())
+    });
+}
+
+fn skip_at_rule(parser: &mut Parser<'_>) {
+    while let Ok(tok) = parser.next_including_whitespace() {
+        match tok {
+            Token::Semicolon => break,
+            Token::CurlyBracketBlock => {
+                skip_nested(parser);
+                break;
+            }
+            Token::ParenthesisBlock | Token::SquareBracketBlock | Token::Function(_) => {
+                skip_nested(parser);
+            }
+            Token::Ident(_)
+            | Token::AtKeyword(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::QuotedString(_)
+            | Token::UnquotedUrl(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comment(_)
+            | Token::Colon
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::BadUrl(_)
+            | Token::BadString(_)
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => {}
         }
     }
 }
 
-fn cow_replace(s: Cow<'_, str>, f: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'_, str> {
-    match f(&s) {
-        Cow::Borrowed(_) => s,
-        Cow::Owned(next) => Cow::Owned(next),
+fn extract_url_arg(parser: &mut Parser<'_>) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut valid = true;
+    let _res = parser.parse_nested_block(|p| {
+        while let Ok(tok) = p.next_including_whitespace() {
+            match tok {
+                Token::WhiteSpace(_) => {}
+                Token::QuotedString(s) | Token::UnquotedUrl(s) if found.is_none() => {
+                    found = Some(s.as_ref().to_owned());
+                }
+                Token::Ident(_)
+                | Token::AtKeyword(_)
+                | Token::Hash(_)
+                | Token::IDHash(_)
+                | Token::QuotedString(_)
+                | Token::UnquotedUrl(_)
+                | Token::Delim(_)
+                | Token::Number { .. }
+                | Token::Percentage { .. }
+                | Token::Dimension { .. }
+                | Token::Comment(_)
+                | Token::Colon
+                | Token::Semicolon
+                | Token::Comma
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+                | Token::CDO
+                | Token::CDC
+                | Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+                | Token::BadUrl(_)
+                | Token::BadString(_)
+                | Token::CloseParenthesis
+                | Token::CloseSquareBracket
+                | Token::CloseCurlyBracket => {
+                    valid = false;
+                }
+            }
+        }
+        Ok::<_, ParseError<()>>(())
+    });
+    valid.then_some(found).flatten()
+}
+
+fn sanitize_css_function(
+    token: &Token<'_>,
+    name: &str,
+    parser: &mut Parser<'_>,
+    out: &mut String,
+    depth: usize,
+) {
+    if name.eq_ignore_ascii_case("expression") {
+        skip_nested(parser);
+        out.push_str("none");
+        return;
+    }
+    if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") {
+        match extract_url_arg(parser) {
+            Some(url) if css_url_allowed(&url) => {
+                push_token_css(token, out);
+                push_token_css(&Token::QuotedString(url.into()), out);
+                out.push(')');
+            }
+            _ => out.push_str("none"),
+        }
+        return;
+    }
+    if depth >= MAX_CSS_DEPTH {
+        skip_nested(parser);
+        return;
+    }
+    let child_image_set =
+        name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set");
+    push_token_css(token, out);
+    let _res = parser.parse_nested_block(|p| {
+        sanitize_css_stream(p, out, depth + 1, child_image_set);
+        Ok::<_, ParseError<()>>(())
+    });
+    out.push(')');
+}
+
+fn sanitize_css_block(
+    delims: (char, char),
+    parser: &mut Parser<'_>,
+    out: &mut String,
+    depth: usize,
+    in_image_set: bool,
+) {
+    if depth >= MAX_CSS_DEPTH {
+        skip_nested(parser);
+        return;
+    }
+    out.push(delims.0);
+    let _res = parser.parse_nested_block(|p| {
+        sanitize_css_stream(p, out, depth + 1, in_image_set);
+        Ok::<_, ParseError<()>>(())
+    });
+    out.push(delims.1);
+}
+
+fn push_checked_url_token(tok: &Token<'_>, raw: &str, out: &mut String) {
+    if css_url_allowed(raw) {
+        push_token_css(tok, out);
+    } else {
+        out.push_str("none");
+    }
+}
+
+fn sanitize_css_stream(
+    parser: &mut Parser<'_>,
+    out: &mut String,
+    depth: usize,
+    in_image_set: bool,
+) {
+    while let Ok(tok) = parser.next_including_whitespace().cloned() {
+        match &tok {
+            Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => skip_at_rule(parser),
+            Token::Delim('@') => {
+                let checkpoint = parser.state();
+                if matches!(parser.next(), Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("import"))
+                {
+                    skip_at_rule(parser);
+                } else {
+                    parser.reset(&checkpoint);
+                    out.push('@');
+                }
+            }
+            Token::UnquotedUrl(raw) => push_checked_url_token(&tok, raw.as_ref(), out),
+            Token::BadUrl(_) => out.push_str("none"),
+            Token::BadString(_) => {}
+            Token::QuotedString(s) if in_image_set => push_checked_url_token(&tok, s.as_ref(), out),
+            Token::Function(name) => sanitize_css_function(&tok, name.as_ref(), parser, out, depth),
+            Token::ParenthesisBlock => {
+                sanitize_css_block(('(', ')'), parser, out, depth, in_image_set);
+            }
+            Token::SquareBracketBlock => {
+                sanitize_css_block(('[', ']'), parser, out, depth, in_image_set);
+            }
+            Token::CurlyBracketBlock => {
+                sanitize_css_block(('{', '}'), parser, out, depth, in_image_set);
+            }
+            Token::Ident(_)
+            | Token::AtKeyword(_)
+            | Token::Hash(_)
+            | Token::IDHash(_)
+            | Token::QuotedString(_)
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Percentage { .. }
+            | Token::Dimension { .. }
+            | Token::WhiteSpace(_)
+            | Token::Comment(_)
+            | Token::Colon
+            | Token::Semicolon
+            | Token::Comma
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch
+            | Token::CDO
+            | Token::CDC
+            | Token::CloseParenthesis
+            | Token::CloseSquareBracket
+            | Token::CloseCurlyBracket => push_token_css(&tok, out),
+        }
     }
 }
 
 fn sanitize_css(css: &str, decode_entities: bool) -> Cow<'_, str> {
-    static COMMENT_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").ok());
-    static IMPORT_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r#"(?is)@import\b(?:[^;{}'"]|'[^']*'|"[^"]*")*(?:;|$)"#).ok());
-    static URL_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"(?is)url\s*\(([^)]*)\)").ok());
-    static EXPR_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"(?is)expression\s*\([^)]*\)").ok());
-
-    let mut out = if decode_entities {
+    let decoded = if decode_entities {
         html_escape::decode_html_entities(css)
     } else {
         Cow::Borrowed(css)
     };
-    out = cow_replace(out, decode_css_escapes);
-    if let Some(re) = COMMENT_RE.as_ref() {
-        out = cow_replace(out, |s| re.replace_all(s, ""));
-    }
-    if let Some(re) = IMPORT_RE.as_ref() {
-        out = cow_replace(out, |s| re.replace_all(s, ""));
-    }
-    if let Some(re) = URL_RE.as_ref() {
-        out = cow_replace(out, |s| re.replace_all(s, CssUrlReplacer));
-    }
-    if let Some(re) = EXPR_RE.as_ref() {
-        out = cow_replace(out, |s| re.replace_all(s, "none"));
-    }
-    out
-}
-
-fn decode_css_escapes(input: &str) -> Cow<'_, str> {
-    if !input.contains('\\') {
-        return Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let mut code = 0u32;
-        let mut digits = 0u8;
-        while digits < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            if let Some(d) = chars.next().and_then(|c| c.to_digit(16)) {
-                code = (code << 4) | d;
-                digits += 1;
-            }
-        }
-        if digits > 0 {
-            if chars.peek().is_some_and(char::is_ascii_whitespace) {
-                chars.next();
-            }
-            if let Some(decoded) = char::from_u32(code) {
-                out.push(decoded);
-            }
-        } else if let Some(next) = chars.next() {
-            out.push(next);
-        }
-    }
+    let mut parser = Parser::new(&decoded);
+    let mut out = String::with_capacity(decoded.len());
+    sanitize_css_stream(&mut parser, &mut out, 0, false);
     Cow::Owned(out)
 }
 

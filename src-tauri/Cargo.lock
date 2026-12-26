@@ -3731,6 +3731,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
+ "cssparser",
  "encoding_rs",
  "futures-util",
  "html-escape",

@@ -189,6 +189,51 @@ fn sanitizer_blocks_style_block_html_breakout() {
     );
 }
 
+#[test]
+fn sanitizer_handles_nested_css_functions_image_set_and_deep_nesting() {
+    let html = concat!(
+        r#"<div style="width: \65 xpression(alert(1 + 2)); color: green">A</div>"#,
+        r#"<div style="background: \75 rl('javascript:alert(1)')">B</div>"#,
+        r#"<div style='background: image-set("javascript:alert(1)" 1x, "https://cdn.example.com/ok.png" 2x)'>C</div>"#,
+        r#"<div style="background: -webkit-image-set(url(javascript:alert(2)) 1x)">D</div>"#,
+        r#"<style>@import url("https://evil.test/x.css") supports(display: flex); p { background: url("https://cdn.example.com/bg.png"); }</style>"#,
+    );
+    let clean = sanitize_html(html, &CidImages::new());
+    let lower = clean.to_ascii_lowercase();
+    assert!(!lower.contains("javascript:"), "no javascript URL: {clean}");
+    assert!(!lower.contains("expression("), "no expression(): {clean}");
+    assert!(
+        !lower.contains("alert("),
+        "nested expression args stripped: {clean}"
+    );
+    assert!(!lower.contains("@import"), "no @import: {clean}");
+    assert!(!lower.contains("evil.test"), "no evil.test: {clean}");
+    assert!(
+        clean.contains("color: green"),
+        "benign inline style kept: {clean}"
+    );
+    assert!(
+        clean.contains("https://cdn.example.com/ok.png"),
+        "safe image-set URL kept: {clean}"
+    );
+    assert!(
+        clean.contains("https://cdn.example.com/bg.png"),
+        "safe style url() kept: {clean}"
+    );
+
+    // Deeply nested CSS blocks must never overflow the stack.
+    let deep = format!(
+        "<style>{}color:red{}</style>",
+        "(".repeat(256),
+        ")".repeat(256)
+    );
+    let deep_clean = sanitize_html(&deep, &CidImages::new());
+    assert!(
+        deep_clean.contains("<style>"),
+        "deeply nested CSS completes cleanly: {deep_clean}"
+    );
+}
+
 fn wire_header(name: &str, value: &str) -> WireHeader {
     WireHeader {
         name: name.to_owned(),
