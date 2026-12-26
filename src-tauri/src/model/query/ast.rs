@@ -29,6 +29,7 @@ pub enum Scope {
     Spam,
     Anywhere,
     Drafts,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +140,10 @@ impl Query {
 
     #[must_use]
     pub fn looks_in_trash(&self) -> bool {
-        matches!(self.scope(), Scope::Trash | Scope::Spam | Scope::Anywhere)
+        matches!(
+            self.scope(),
+            Scope::Trash | Scope::Spam | Scope::Anywhere | Scope::All
+        )
     }
 
     #[must_use]
@@ -170,6 +174,11 @@ impl Query {
     #[must_use]
     pub fn matches(&self, target: &MatchTarget<'_>) -> bool {
         eval::matches(&self.expr, target)
+    }
+
+    #[must_use]
+    pub fn matches_search(&self, target: &MatchTarget<'_>) -> bool {
+        eval::matches_search(&self.expr, target)
     }
 }
 

@@ -131,37 +131,48 @@ fn format_addrs_lower(addrs: &[Addr]) -> String {
 }
 
 pub(super) fn scope(expr: &Expr) -> Scope {
-    let mut found = Scope::Normal;
-    walk_scope(expr, false, &mut found);
-    found
+    explicit_scope(expr).unwrap_or(Scope::Normal)
 }
 
-fn walk_scope(expr: &Expr, negated: bool, found: &mut Scope) {
+const fn union_scope(a: Scope, b: Scope) -> Scope {
+    match (a, b) {
+        (Scope::Normal, Scope::Normal) => Scope::Normal,
+        (Scope::Trash, Scope::Trash) => Scope::Trash,
+        (Scope::Spam, Scope::Spam) => Scope::Spam,
+        (Scope::Drafts, Scope::Drafts) => Scope::Drafts,
+        (Scope::All | Scope::Drafts, _) | (_, Scope::All | Scope::Drafts) => Scope::All,
+        _ => Scope::Anywhere,
+    }
+}
+
+fn explicit_scope(expr: &Expr) -> Option<Scope> {
     match expr {
-        Expr::Term(Term::Flag(flag)) if !negated => match flag {
-            Flag::InAnywhere => *found = Scope::Anywhere,
-            Flag::InTrash if *found == Scope::Normal => *found = Scope::Trash,
-            Flag::InSpam if *found == Scope::Normal => *found = Scope::Spam,
-            Flag::InDrafts if *found == Scope::Normal => *found = Scope::Drafts,
-            Flag::IsList
-            | Flag::IsUnread
-            | Flag::IsRead
-            | Flag::IsStarred
-            | Flag::IsSnoozed
-            | Flag::InInbox
-            | Flag::InSent
-            | Flag::InTrash
-            | Flag::InSpam
-            | Flag::InDrafts
-            | Flag::HasAttachment => {}
-        },
-        Expr::Term(_) | Expr::Unsupported => {}
-        Expr::Not(inner) => walk_scope(inner, !negated, found),
-        Expr::And(items) | Expr::Or(items) => {
-            for item in items {
-                walk_scope(item, negated, found);
+        Expr::Term(Term::Flag(Flag::InAnywhere)) => Some(Scope::Anywhere),
+        Expr::Term(Term::Flag(Flag::InTrash)) => Some(Scope::Trash),
+        Expr::Term(Term::Flag(Flag::InSpam)) => Some(Scope::Spam),
+        Expr::Term(Term::Flag(Flag::InDrafts)) => Some(Scope::Drafts),
+        Expr::Term(_) | Expr::Not(_) | Expr::Unsupported => None,
+        Expr::And(items) => items.iter().filter_map(explicit_scope).reduce(union_scope),
+        Expr::Or(items) => {
+            if !items.iter().any(|item| explicit_scope(item).is_some()) {
+                return None;
             }
+            items
+                .iter()
+                .map(|item| explicit_scope(item).unwrap_or(Scope::Normal))
+                .reduce(union_scope)
         }
+    }
+}
+
+fn admits_scope(msg: &MessageFacts, scope: Scope) -> bool {
+    match scope {
+        Scope::Normal => msg.is_live(),
+        Scope::Trash => !msg.is_draft && msg.has(SystemLabel::Trash),
+        Scope::Spam => !msg.is_draft && msg.has(SystemLabel::Spam),
+        Scope::Drafts => msg.is_draft,
+        Scope::Anywhere => !msg.is_draft,
+        Scope::All => true,
     }
 }
 
@@ -251,7 +262,9 @@ fn combine_list_req(items: &[Expr], negated: bool, conjunctive: bool) -> ListReq
 
 pub(super) fn needs_post_filter(expr: &Expr) -> bool {
     match expr {
-        Expr::Term(Term::Text { .. }) => false,
+        Expr::Term(Term::Text { value, .. }) => {
+            value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
         Expr::Unsupported | Expr::Term(_) | Expr::Not(_) => true,
         Expr::And(items) | Expr::Or(items) => items.iter().any(needs_post_filter),
     }
@@ -341,16 +354,46 @@ fn fts_term(field: Field, value: &str, prefix: bool) -> Option<String> {
 pub(super) fn matches(expr: &Expr, target: &MatchTarget<'_>) -> bool {
     match expr {
         Expr::Unsupported => false,
-        Expr::Term(term) => match_term(term, target),
+        Expr::Term(term) => match_term(term, target, false),
         Expr::Not(inner) => !matches(inner, target),
         Expr::And(items) => items.iter().all(|item| matches(item, target)),
         Expr::Or(items) => items.iter().any(|item| matches(item, target)),
     }
 }
 
-fn match_term(term: &Term, target: &MatchTarget<'_>) -> bool {
+pub(super) fn matches_search(expr: &Expr, target: &MatchTarget<'_>) -> bool {
+    admits_scope(target.message, scope(expr)) && eval_search(expr, target, false)
+}
+
+fn eval_search(expr: &Expr, target: &MatchTarget<'_>, enclosing_explicit: bool) -> bool {
+    match expr {
+        Expr::Unsupported => false,
+        Expr::Term(term) => match_term(term, target, true),
+        Expr::Not(inner) => !eval_search(inner, target, true),
+        Expr::And(items) => {
+            let explicit = enclosing_explicit || explicit_scope(expr).is_some();
+            items.iter().all(|item| eval_search(item, target, explicit))
+        }
+        Expr::Or(items) => {
+            if enclosing_explicit {
+                items.iter().any(|item| eval_search(item, target, true))
+            } else {
+                items.iter().any(|item| {
+                    admits_scope(target.message, scope(item)) && eval_search(item, target, false)
+                })
+            }
+        }
+    }
+}
+
+fn match_term(term: &Term, target: &MatchTarget<'_>, token_boundaries: bool) -> bool {
     match term {
-        Term::Text { field, lower, .. } => match_text(*field, lower, target),
+        Term::Text {
+            field,
+            lower,
+            prefix,
+            ..
+        } => match_text(*field, lower, *prefix, token_boundaries, target),
         Term::Me(field) => match_me(*field, target),
         Term::Label { value, normalized } => match_label(value, normalized, target),
         Term::Flag(flag) => match flag {
@@ -377,18 +420,61 @@ fn match_term(term: &Term, target: &MatchTarget<'_>) -> bool {
     }
 }
 
-fn match_text(field: Field, needle: &str, target: &MatchTarget<'_>) -> bool {
+fn text_matches(haystack: &str, needle: &str, prefix: bool, token_boundaries: bool) -> bool {
+    if !token_boundaries {
+        return haystack.contains(needle);
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    let starts_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let ends_alnum = !prefix
+        && needle
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = !starts_alnum
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = !ends_alnum
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn match_text(
+    field: Field,
+    needle: &str,
+    prefix: bool,
+    token_boundaries: bool,
+    target: &MatchTarget<'_>,
+) -> bool {
+    let hit = |haystack: &str| text_matches(haystack, needle, prefix, token_boundaries);
     match field {
-        Field::From => target.sender_lower().contains(needle),
-        Field::To => target.to_lower().contains(needle),
-        Field::Cc => target.cc_lower().contains(needle),
-        Field::Subject => target.subject_lower().contains(needle),
+        Field::From => hit(target.sender_lower()),
+        Field::To => hit(target.to_lower()),
+        Field::Cc => hit(target.cc_lower()),
+        Field::Subject => hit(target.subject_lower()),
         Field::Any => {
-            target.subject_lower().contains(needle)
-                || target.sender_lower().contains(needle)
-                || target.to_lower().contains(needle)
-                || target.cc_lower().contains(needle)
-                || target.body_lower().is_some_and(|b| b.contains(needle))
+            hit(target.subject_lower())
+                || hit(target.sender_lower())
+                || hit(target.to_lower())
+                || hit(target.cc_lower())
+                || target.body_lower().is_some_and(hit)
         }
     }
 }

@@ -10,7 +10,7 @@ use supermonkey_lib::db::{
     Db, MessageBodyWrite, NewAttachment, NewMessage, ReadPool, StoreError, with_write_tx,
 };
 use supermonkey_lib::model::ipc::Command;
-use supermonkey_lib::model::query::{ListRequirement, MatchTarget, Query, Scope, gmail_query};
+use supermonkey_lib::model::query::{ListRequirement, MatchTarget, Query, gmail_query};
 use supermonkey_lib::model::snooze::{parse_snooze_text, snooze_options, snooze_picker};
 use supermonkey_lib::model::{
     AccountId, Addr, GmailMessageId, GmailThreadId, IMPORTANT_POSITION, Identity, LabelId,
@@ -174,6 +174,60 @@ fn seed_oracle_db(path: &std::path::Path) -> Result<OracleSeed, StoreError> {
                 },
             ],
         ),
+        (
+            "gt-6",
+            vec![OracleMsg {
+                gmail_id: "gm-6",
+                date_ms: 1_762_300_000_000,
+                from: Addr::named("Promo Bot", "spam@promo.test"),
+                to: vec![Addr::new("ana@acme.test")],
+                cc: Vec::new(),
+                subject: "Spam invoice",
+                snippet: "Spam foo-bar billing",
+                body: "Spam foo-bar billing.",
+                labels: vec![SystemLabel::Spam.label_id()],
+                is_list: false,
+                is_draft: false,
+                has_att: false,
+            }],
+        ),
+        (
+            "gt-7",
+            vec![OracleMsg {
+                gmail_id: "gm-7",
+                date_ms: 1_762_400_000_000,
+                from: Addr::named("Carol Acme", "test@evil.test"),
+                to: vec![Addr::new("ana@acme.test")],
+                cc: Vec::new(),
+                subject: "Foo bar billing",
+                snippet: "Contains foo bar and rebuild",
+                body: "Contains foo bar and rebuild.",
+                labels: vec![
+                    SystemLabel::Inbox.label_id(),
+                    SystemLabel::Unread.label_id(),
+                ],
+                is_list: false,
+                is_draft: false,
+                has_att: false,
+            }],
+        ),
+        (
+            "gt-8",
+            vec![OracleMsg {
+                gmail_id: "gm-8",
+                date_ms: 1_762_500_000_000,
+                from: Addr::named("Ana", "ana@acme.test"),
+                to: vec![Addr::new("bob@corp.test")],
+                cc: Vec::new(),
+                subject: "Draft invoice",
+                snippet: "Draft foo-bar",
+                body: "Draft foo-bar.",
+                labels: vec![SystemLabel::Draft.label_id()],
+                is_list: false,
+                is_draft: true,
+                has_att: false,
+            }],
+        ),
     ];
 
     let mut inserted = Vec::new();
@@ -274,18 +328,10 @@ fn oracle_matches(
     if query.is_empty() {
         return HashSet::new();
     }
-    let scope = query.scope();
     let mut out = HashSet::new();
     for (tid, msgs) in threads {
         let hit = msgs.iter().any(|(m, body)| {
-            let in_scope = match scope {
-                Scope::Normal => m.is_live(),
-                Scope::Trash => !m.is_draft && m.has(SystemLabel::Trash),
-                Scope::Spam => !m.is_draft && m.has(SystemLabel::Spam),
-                Scope::Anywhere => !m.is_draft,
-                Scope::Drafts => m.is_draft,
-            };
-            in_scope && query.matches(&MatchTarget::search(m, body, labels, identity, false))
+            query.matches_search(&MatchTarget::search(m, body, labels, identity, false))
         });
         if hit {
             out.insert(*tid);
@@ -300,15 +346,22 @@ const ORACLE_FUZZ_TOKENS: &[&str] = &[
     "digest",
     "\"be brilliant\"",
     "\"brilliant ideas\"",
+    "\"foo-bar\"",
+    "\"foo bar\"",
     "from:carol@acme.test",
     "from:carol@other.test",
     "from:pat@corp.test",
+    "from:me",
     "to:ana@acme.test",
+    "to:me",
     "cc:bob@corp.test",
     "subject:invoice",
+    "subject:bill",
     "label:Finance",
     "in:sent",
     "in:trash",
+    "in:spam",
+    "in:drafts",
     "in:anywhere",
     "is:list",
     "-is:list",
@@ -316,6 +369,8 @@ const ORACLE_FUZZ_TOKENS: &[&str] = &[
     "is:read",
     "is:starred",
     "has:attachment",
+    "after:2026-10-20",
+    "before:2026-11-01",
     "OR",
     "-",
     "(",
@@ -419,7 +474,75 @@ fn search_sql_and_fts5_match_naive_oracle() {
         !Query::parse_search(") invoice", &now).is_empty(),
         "lenient search must not drop terms after a stray closing parenthesis"
     );
+    assert_search_spec_edge_cases(&pool, *acct, &now, threads);
     assert_fuzzed_search_matches_oracle(&pool, &now, &seed);
+}
+
+fn assert_search_spec_edge_cases(
+    pool: &ReadPool,
+    acct: AccountId,
+    now: &ZonedDateTime,
+    threads: &[(ThreadId, Vec<(MessageFacts, String)>)],
+) {
+    let tid_of = |i: usize| threads[i].0;
+    let run = |raw: &str| -> HashSet<ThreadId> {
+        let q = Query::parse_search(raw, now);
+        pool.with(|db: Db<'_>| db.search_threads(acct, &q, &[]))
+            .unwrap()
+            .into_iter()
+            .collect()
+    };
+
+    // Scope-OR must union branches without dropping non-trash matches or leaking spam into normal branches.
+    assert_eq!(
+        run("in:trash OR in:spam"),
+        HashSet::from([tid_of(3), tid_of(4), tid_of(5)]),
+        "in:trash OR in:spam must return both trash and spam threads"
+    );
+    assert_eq!(
+        run("in:trash OR invoice"),
+        HashSet::from([tid_of(0), tid_of(1), tid_of(2), tid_of(3), tid_of(4)]),
+        "in:trash OR invoice must return trash + live invoice threads, excluding spam and drafts"
+    );
+    assert_eq!(
+        run("in:drafts OR from:pat@corp.test"),
+        HashSet::from([tid_of(4), tid_of(7)]),
+        "in:drafts OR from:pat@corp.test must return draft + matching live thread"
+    );
+
+    // Punctuated terms must not produce FTS5 false positives on space-separated tokens.
+    assert_eq!(
+        run("from:carol@acme.test"),
+        HashSet::from([tid_of(1)]),
+        "from:carol@acme.test must not match 'Carol Acme <test@evil.test>'"
+    );
+    assert_eq!(
+        run("\"foo-bar\""),
+        HashSet::new(),
+        "quoted 'foo-bar' must not match 'foo bar' in live mail"
+    );
+    assert_eq!(
+        run("\"foo-bar\" is:unread"),
+        HashSet::new(),
+        "narrowing 'foo-bar' with is:unread must stay consistent"
+    );
+
+    // Prefix vs whole-token matching must stay consistent between FTS5 and full-scan fallback.
+    assert_eq!(
+        run("subject:bill"),
+        HashSet::from([tid_of(6)]),
+        "trailing prefix token subject:bill matches 'Foo bar billing'"
+    );
+    assert_eq!(
+        run("subject:bill is:unread"),
+        run("subject:bill OR from:nobody@none.test"),
+        "non-trailing subject:bill must match identically via FTS5 and via OR fallback"
+    );
+    assert_eq!(
+        run("uild"),
+        HashSet::new(),
+        "mid-word substring 'uild' must not match 'rebuild'"
+    );
 }
 
 const QUERY_FUZZ_PIECES: &[&str] = &[

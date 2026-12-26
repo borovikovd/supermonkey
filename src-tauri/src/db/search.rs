@@ -28,7 +28,10 @@ impl Db<'_> {
         let mut by_id: HashMap<ThreadId, Millis> = local.into_iter().collect();
         let encoded = id_list(gmail_hits)?;
         let scope = query.scope();
-        let normal_scope = !matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
+        let normal_scope = !matches!(
+            scope,
+            Scope::Trash | Scope::Spam | Scope::Anywhere | Scope::All
+        );
         self.visit(
             "SELECT id, sort_time, has_live, EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 0 AND (NOT ?3 OR m.is_live = 1) AND m.is_list = 1) FROM threads WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
             params![account, encoded, normal_scope],
@@ -38,8 +41,11 @@ impl Db<'_> {
                 let time: Millis = r.get(1)?;
                 let has_live: bool = r.get(2)?;
                 let from_list: bool = r.get(3)?;
-                let in_scope =
-                    has_live || matches!(scope, Scope::Trash | Scope::Spam | Scope::Anywhere);
+                let in_scope = has_live
+                    || matches!(
+                        scope,
+                        Scope::Trash | Scope::Spam | Scope::Anywhere | Scope::All
+                    );
                 let list_ok = match list_requirement {
                     ListRequirement::Any => true,
                     ListRequirement::OnlyList => from_list,
@@ -169,7 +175,7 @@ impl Db<'_> {
                 continue;
             }
             let target = MatchTarget::search(&msg, &body, user_labels, identity, snoozed);
-            if query.matches(&target) {
+            if query.matches_search(&target) {
                 return Ok(true);
             }
         }
@@ -201,5 +207,6 @@ fn admits_message(msg: &MessageFacts, scope: Scope) -> bool {
         Scope::Spam => !msg.is_draft && msg.has(SystemLabel::Spam),
         Scope::Drafts => msg.is_draft,
         Scope::Anywhere => !msg.is_draft,
+        Scope::All => true,
     }
 }
