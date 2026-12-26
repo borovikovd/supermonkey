@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use rand::RngExt as _;
@@ -6,9 +7,10 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, redirec
 use serde::Deserialize;
 use thiserror::Error;
 
+const USER_AGENT: &str = concat!("Supermonkey/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const LISTS_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const LISTS_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOWEST_UPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
 const LARGE_UPLOAD_BYTES: usize = 256 * 1024;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
@@ -34,7 +36,6 @@ impl HttpClient {
     }
 
     pub fn with_limits(idle: Duration, slowest_upload: u64) -> Result<Self, HttpClientError> {
-        const USER_AGENT: &str = concat!("Supermonkey/", env!("CARGO_PKG_VERSION"));
         let google = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -44,12 +45,7 @@ impl HttpClient {
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()?;
-        let lists = Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(LISTS_TIMEOUT)
-            .redirect(redirect::Policy::none())
-            .build()?;
+        let lists = Self::lists_builder().build()?;
         Ok(Self {
             google,
             uploads,
@@ -57,6 +53,23 @@ impl HttpClient {
             idle,
             slowest_upload,
         })
+    }
+
+    fn lists_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(LISTS_TIMEOUT)
+            .redirect(redirect::Policy::none())
+    }
+
+    pub(super) fn pinned_lists_client(
+        domain: &str,
+        addrs: &[SocketAddr],
+    ) -> Result<Client, reqwest::Error> {
+        Self::lists_builder()
+            .resolve_to_addrs(domain, addrs)
+            .build()
     }
 
     #[must_use]

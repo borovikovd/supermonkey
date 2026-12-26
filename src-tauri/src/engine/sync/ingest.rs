@@ -683,7 +683,11 @@ async fn save_inline_attachment(
         if std::fs::write(&path, &bytes).is_err() {
             return None;
         }
-        super::super::log_err("quarantine inline attachment", apply_quarantine(&path, now));
+        if let Err(err) = apply_quarantine(&path, now) {
+            tracing::warn!(error = %err, "quarantine inline attachment failed; removing file");
+            let _removed = std::fs::remove_file(&path).is_ok();
+            return None;
+        }
         Some(path.to_string_lossy().into_owned())
     })
     .await

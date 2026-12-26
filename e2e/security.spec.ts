@@ -85,6 +85,8 @@ async function expectLockedDown(frame: Locator): Promise<void> {
   expect(dom?.firstInHead).toMatch(/^<meta http-equiv="Content-Security-Policy"/i);
   expect(dom?.csp).toContain("default-src 'none'");
   expect(dom?.csp).toContain("script-src 'none'");
+  expect(dom?.csp).toContain("form-action 'none'");
+  expect(dom?.csp).toContain("base-uri 'none'");
   expect(dom?.scripts).toBe(0);
   expect(dom?.handlers).toEqual([]);
   expect(dom?.jsUrls).toEqual([]);

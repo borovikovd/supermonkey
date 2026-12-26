@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -15,7 +15,7 @@ use crate::model::{
     PageToken, SystemLabel,
 };
 
-use super::http::{GmailError, HttpClient, Outcome, ReadResponse};
+use super::http::{GmailError, HttpClient, LISTS_TIMEOUT, Outcome, ReadResponse};
 use super::oauth::Tokens;
 use super::quota::{
     AccountScheduler, COST_ATTACHMENT, COST_BATCH_MODIFY, COST_DRAFT_CREATE, COST_DRAFT_DELETE,
@@ -626,8 +626,33 @@ pub async fn one_click_unsubscribe(http: &HttpClient, raw_url: &str) -> Result<(
             "unsubscribe link must use HTTPS",
         ));
     }
-    let response = http
-        .lists()
+
+    let pinned = if cfg!(debug_assertions) {
+        None
+    } else {
+        let host = parsed.host_str().ok_or_else(|| {
+            GmailError::new(
+                Outcome::InvalidRequest("missing unsubscribe host".to_owned()),
+                "unsubscribe link has no host",
+            )
+        })?;
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let resolved: Vec<SocketAddr> =
+            tokio::time::timeout(LISTS_TIMEOUT, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_elapsed| {
+                    GmailError::new(Outcome::NoResponse, "unsubscribe host lookup timed out")
+                })?
+                .map_err(|err| GmailError::new(Outcome::NoResponse, err.to_string()))?
+                .collect();
+        validate_resolved_addrs(&resolved, false)?;
+        let client = HttpClient::pinned_lists_client(host, &resolved)
+            .map_err(|err| GmailError::from_transport(&err))?;
+        Some(client)
+    };
+
+    let client = pinned.as_ref().unwrap_or_else(|| http.lists());
+    let response = client
         .post(parsed)
         .header("content-type", "application/x-www-form-urlencoded")
         .body("List-Unsubscribe=One-Click")
@@ -646,6 +671,22 @@ pub async fn one_click_unsubscribe(http: &HttpClient, raw_url: &str) -> Result<(
             format!("unsubscribe endpoint returned HTTP {}", status.as_u16()),
         ))
     }
+}
+
+fn validate_resolved_addrs(addrs: &[SocketAddr], allow_local: bool) -> Result<(), GmailError> {
+    if addrs.is_empty() {
+        return Err(GmailError::new(
+            Outcome::NoResponse,
+            "unsubscribe host resolved to no addresses",
+        ));
+    }
+    if !allow_local && addrs.iter().any(|addr| is_private_ip(addr.ip())) {
+        return Err(GmailError::new(
+            Outcome::InvalidRequest("refused private unsubscribe address".to_owned()),
+            "unsubscribe link resolved to a private or loopback address",
+        ));
+    }
+    Ok(())
 }
 
 fn may_post_unsubscribe(url: &Url) -> bool {
@@ -673,11 +714,14 @@ fn is_loopback_or_private(url: &Url) -> bool {
 
 const fn is_private_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
-    v4.is_loopback()
+    octets[0] == 0
+        || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_unspecified()
         || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
@@ -690,6 +734,7 @@ const fn is_private_ip(ip: IpAddr) -> bool {
             }
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
@@ -703,7 +748,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_ip_blocks_ipv4_mapped_ipv6_and_cgnat() {
+    fn private_ip_blocks_ipv4_mapped_ipv6_cgnat_and_special_ranges() {
         let mapped_loopback: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
         let mapped_private: Ipv6Addr = "::ffff:10.0.0.1".parse().unwrap();
         let mapped_public: Ipv6Addr = "::ffff:93.184.216.34".parse().unwrap();
@@ -713,5 +758,25 @@ mod tests {
         assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
         assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
         assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+    }
+
+    #[test]
+    fn validate_resolved_addrs_blocks_private_loopback_and_mixed_records() {
+        let public = SocketAddr::from((Ipv4Addr::new(93, 184, 216, 34), 443));
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let metadata = SocketAddr::from((Ipv4Addr::new(169, 254, 169, 254), 443));
+        let v6_mapped = SocketAddr::from(("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap(), 443));
+
+        assert!(validate_resolved_addrs(&[public], false).is_ok());
+        assert!(validate_resolved_addrs(&[], false).is_err());
+        assert!(validate_resolved_addrs(&[loopback], false).is_err());
+        assert!(validate_resolved_addrs(&[metadata], false).is_err());
+        assert!(validate_resolved_addrs(&[v6_mapped], false).is_err());
+        assert!(
+            validate_resolved_addrs(&[public, loopback], false).is_err(),
+            "mixed public and private DNS records must be rejected"
+        );
     }
 }

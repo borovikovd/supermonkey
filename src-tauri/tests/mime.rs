@@ -234,6 +234,36 @@ fn sanitizer_handles_nested_css_functions_image_set_and_deep_nesting() {
     );
 }
 
+#[test]
+fn sanitizer_rejects_svg_and_crafted_mime_types_in_cid_rewrites() {
+    let mut cids = CidImages::new();
+    cids.insert("svg@1", "image/svg+xml".to_owned(), b"<svg/>".to_vec());
+    cids.insert(
+        "evil@1",
+        r#"image/png"><form action="https://evil.test">"#.to_owned(),
+        vec![1, 2, 3],
+    );
+    cids.insert("ok@1", "IMAGE/PNG".to_owned(), vec![1, 2, 3, 4]);
+
+    let html = r#"<img src="cid:svg@1"><img src="cid:evil@1"><img src="cid:ok@1">"#;
+    let clean = sanitize_html(html, &cids);
+    let lower = clean.to_ascii_lowercase();
+
+    assert!(
+        !lower.contains("data:image/svg"),
+        "SVG CID part must not become data URI: {clean}"
+    );
+    assert!(
+        !lower.contains("<form"),
+        "crafted CID MIME type must not inject HTML post-ammonia: {clean}"
+    );
+    let ok_uri = format!("data:image/png;base64,{}", STANDARD.encode([1u8, 2, 3, 4]));
+    assert!(
+        clean.contains(&ok_uri),
+        "safe raster CID image is normalized and embedded: {clean}"
+    );
+}
+
 fn wire_header(name: &str, value: &str) -> WireHeader {
     WireHeader {
         name: name.to_owned(),

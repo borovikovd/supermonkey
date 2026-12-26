@@ -45,15 +45,26 @@ impl CidImages {
         let Some((mime, bytes)) = self.by_cid.get(&norm) else {
             return false;
         };
-        if !mime.starts_with("image/") {
+        let Some(safe_mime) = safe_raster_mime(mime) else {
             return false;
-        }
+        };
         dst.push_str("data:");
-        dst.push_str(mime);
+        dst.push_str(safe_mime);
         dst.push_str(";base64,");
         STANDARD.encode_string(bytes, dst);
         true
     }
+}
+
+fn safe_raster_mime(mime: &str) -> Option<&'static str> {
+    const SAFE: [&str; 5] = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/gif",
+        "image/webp",
+    ];
+    SAFE.into_iter().find(|s| mime.eq_ignore_ascii_case(s))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
