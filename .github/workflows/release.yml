@@ -1,8 +1,9 @@
-# Releases. On every push to main, release-please keeps a "release X.Y.Z" pull
-# request up to date: it bumps the version and writes CHANGELOG.md from the
-# Conventional Commit subjects. Merging that pull request creates a draft
-# release and its tag; this workflow then builds the macOS app, attaches the
-# .dmg, and publishes the release.
+# Releases. After CI (gate + audit) succeeds on a push to main, release-please
+# keeps a "release X.Y.Z" pull request up to date: it bumps the version and
+# writes CHANGELOG.md from the Conventional Commit subjects. Merging that pull
+# request creates a draft release and its tag once CI passes on main; this
+# workflow then builds the macOS app from that tag, attaches the .dmg, and
+# publishes the release.
 #
 # Run it by hand (Actions → Release → Run workflow) for a dry run: it builds the
 # .dmg and keeps it as a workflow artifact, without releasing anything.
@@ -10,7 +11,9 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -24,7 +27,10 @@ permissions:
 
 jobs:
   release-please:
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     outputs:
       created: ${{ steps.release.outputs.release_created }}
@@ -33,6 +39,7 @@ jobs:
       - id: release
         uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
+          target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
@@ -43,6 +50,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.created == 'true' && needs.release-please.outputs.tag || github.sha }}
 
       - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
         with:
