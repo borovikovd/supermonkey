@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/borovikovd/supermonkey/compare/v0.8.0...v0.9.0) (2026-12-26)
+
+
+### Features
+
+* **sync:** batch outbound modify ops and show outbound sync progress ([17413c9](https://github.com/borovikovd/supermonkey/commit/17413c98196f554ef3832179f941cd5fc8d638af))
+
 ## [0.8.0](https://github.com/borovikovd/supermonkey/compare/v0.7.5...v0.8.0) (2026-12-25)
 
 
