@@ -217,7 +217,7 @@ impl Gmail {
 
     pub async fn batch_modify(
         &self,
-        ids: &[GmailMessageId],
+        ids: &[&GmailMessageId],
         add: &[LabelId],
         remove: &[LabelId],
         p: Priority,
@@ -592,7 +592,7 @@ struct CreateTrashFilterRef<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchModifyRef<'a> {
-    ids: &'a [GmailMessageId],
+    ids: &'a [&'a GmailMessageId],
     add_label_ids: &'a [LabelId],
     remove_label_ids: &'a [LabelId],
 }

@@ -193,20 +193,20 @@ async fn execute_mail_ops(slot: &AccountSlot, gmail: &Gmail, ops: Vec<OpRecord>)
     }
 }
 
-fn canonical_labels(labels: &[LabelId]) -> Vec<LabelId> {
-    let mut out: Vec<LabelId> = labels.to_vec();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+fn canonical_label_strs<'a>(labels: impl IntoIterator<Item = &'a LabelId>) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = labels.into_iter().map(LabelId::as_str).collect();
+    out.sort_unstable();
     out.dedup();
     out
 }
 
-fn collect_unique_ids(batch: &[ParsedModify]) -> Vec<GmailMessageId> {
-    let mut seen = HashSet::new();
+fn collect_unique_ids(batch: &[ParsedModify]) -> Vec<&GmailMessageId> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut ids = Vec::new();
     for op in batch {
         for id in &op.payload.gmail_msg_ids {
-            if seen.insert(id.clone()) {
-                ids.push(id.clone());
+            if seen.insert(id.as_str()) {
+                ids.push(id);
             }
         }
     }
@@ -220,8 +220,11 @@ fn coalesce_modify_ops(
     add_wire: &[LabelId],
     remove_wire: &[LabelId],
 ) -> Vec<ParsedModify> {
-    let key = (canonical_labels(add_wire), canonical_labels(remove_wire));
-    let mut seen: HashSet<GmailMessageId> = first.payload.gmail_msg_ids.iter().cloned().collect();
+    let key = (
+        canonical_label_strs(add_wire),
+        canonical_label_strs(remove_wire),
+    );
+    let mut seen: Option<HashSet<GmailMessageId>> = None;
     let mut batch = vec![first];
 
     for rec in rest {
@@ -236,18 +239,27 @@ fn coalesce_modify_ops(
         }
         let (cand_add, cand_remove) =
             translate_wire_labels(label_map, &payload.add, &payload.remove);
-        if (canonical_labels(&cand_add), canonical_labels(&cand_remove)) != key {
+        if (
+            canonical_label_strs(cand_add),
+            canonical_label_strs(cand_remove),
+        ) != key
+        {
             break;
         }
+        let seen_set = seen.get_or_insert_with(|| {
+            batch
+                .first()
+                .map_or_default(|op| op.payload.gmail_msg_ids.iter().cloned().collect())
+        });
         let added = payload
             .gmail_msg_ids
             .iter()
-            .filter(|id| !seen.contains(*id))
+            .filter(|id| !seen_set.contains(*id))
             .count();
-        if seen.len().saturating_add(added) > MAX_BATCH_MODIFY_IDS {
+        if seen_set.len().saturating_add(added) > MAX_BATCH_MODIFY_IDS {
             break;
         }
-        seen.extend(payload.gmail_msg_ids.iter().cloned());
+        seen_set.extend(payload.gmail_msg_ids.iter().cloned());
         batch.push(ParsedModify {
             id: rec.id,
             payload,
@@ -275,6 +287,9 @@ async fn execute_modify_batch(slot: &AccountSlot, gmail: &Gmail, ops: Vec<OpReco
         delete_op_now(slot, first_rec.id).await;
         return OpOutcome::Done;
     }
+
+    let add_wire: Vec<LabelId> = add_wire.into_iter().cloned().collect();
+    let remove_wire: Vec<LabelId> = remove_wire.into_iter().cloned().collect();
 
     let first = ParsedModify {
         id: first_rec.id,
@@ -317,13 +332,9 @@ async fn execute_single_modify_op(
     add_wire: &[LabelId],
     remove_wire: &[LabelId],
 ) -> OpOutcome {
+    let ids: Vec<&GmailMessageId> = op.payload.gmail_msg_ids.iter().collect();
     match gmail
-        .batch_modify(
-            &op.payload.gmail_msg_ids,
-            add_wire,
-            remove_wire,
-            GmailPriority::P1,
-        )
+        .batch_modify(&ids, add_wire, remove_wire, GmailPriority::P1)
         .await
     {
         Ok(()) => {
@@ -392,13 +403,9 @@ async fn recover_modify_not_found(
     }
 
     payload.gmail_msg_ids = survivors;
+    let survivor_refs: Vec<&GmailMessageId> = payload.gmail_msg_ids.iter().collect();
     match gmail
-        .batch_modify(
-            &payload.gmail_msg_ids,
-            add_wire,
-            remove_wire,
-            GmailPriority::P1,
-        )
+        .batch_modify(&survivor_refs, add_wire, remove_wire, GmailPriority::P1)
         .await
     {
         Ok(()) => {
@@ -497,18 +504,18 @@ async fn load_wire_label_map(
     Some(labels.into_iter().map(|l| (l.id, l.gmail_id)).collect())
 }
 
-fn translate_wire_labels(
-    map: &HashMap<LabelId, Option<LabelId>>,
-    add: &[LabelId],
-    remove: &[LabelId],
-) -> (Vec<LabelId>, Vec<LabelId>) {
-    let translate = |list: &[LabelId]| -> Vec<LabelId> {
+fn translate_wire_labels<'a>(
+    map: &'a HashMap<LabelId, Option<LabelId>>,
+    add: &'a [LabelId],
+    remove: &'a [LabelId],
+) -> (Vec<&'a LabelId>, Vec<&'a LabelId>) {
+    let translate = |list: &'a [LabelId]| -> Vec<&'a LabelId> {
         list.iter()
             .filter_map(|id| {
                 if SystemLabel::is_system_id(id.as_str()) {
-                    Some(id.clone())
+                    Some(id)
                 } else {
-                    map.get(id).and_then(Clone::clone)
+                    map.get(id).and_then(Option::as_ref)
                 }
             })
             .collect()
