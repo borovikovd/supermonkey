@@ -271,6 +271,9 @@ fn oracle_matches(
     labels: &HashMap<LabelId, String>,
     threads: &[(ThreadId, Vec<(MessageFacts, String)>)],
 ) -> HashSet<ThreadId> {
+    if query.is_empty() {
+        return HashSet::new();
+    }
     let scope = query.scope();
     let mut out = HashSet::new();
     for (tid, msgs) in threads {
@@ -291,11 +294,75 @@ fn oracle_matches(
     out
 }
 
+const ORACLE_FUZZ_TOKENS: &[&str] = &[
+    "invoice",
+    "brilliant",
+    "digest",
+    "\"be brilliant\"",
+    "\"brilliant ideas\"",
+    "from:carol@acme.test",
+    "from:carol@other.test",
+    "from:pat@corp.test",
+    "to:ana@acme.test",
+    "cc:bob@corp.test",
+    "subject:invoice",
+    "label:Finance",
+    "in:sent",
+    "in:trash",
+    "in:anywhere",
+    "is:list",
+    "-is:list",
+    "is:unread",
+    "is:read",
+    "is:starred",
+    "has:attachment",
+    "OR",
+    "-",
+    "(",
+    ")",
+];
+
+fn assert_fuzzed_search_matches_oracle(pool: &ReadPool, now: &ZonedDateTime, seed: &OracleSeed) {
+    let (acct, identity, labels, threads) = seed;
+    let mut state: u64 = 0x0AC1_E000_5EA2_C401;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..500 {
+        let count = 1 + usize::try_from(next() % 7).unwrap_or(0);
+        let mut raw = String::new();
+        for i in 0..count {
+            if i > 0 {
+                raw.push(' ');
+            }
+            let idx =
+                usize::try_from(next() % u64::try_from(ORACLE_FUZZ_TOKENS.len()).unwrap_or(1))
+                    .unwrap_or(0);
+            raw.push_str(ORACLE_FUZZ_TOKENS[idx]);
+        }
+        let q = Query::parse_search(&raw, now);
+        let actual: HashSet<ThreadId> = pool
+            .with(|db: Db<'_>| db.search_threads(*acct, &q, &[]))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected = oracle_matches(&q, identity, labels, threads);
+        assert_eq!(
+            actual, expected,
+            "SQL/FTS5 search diverged from oracle on fuzzed query {raw:?}"
+        );
+    }
+}
+
 #[test]
 fn search_sql_and_fts5_match_naive_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("oracle.db");
-    let (acct, identity, labels, threads) = seed_oracle_db(&db_path).unwrap();
+    let seed = seed_oracle_db(&db_path).unwrap();
+    let (acct, identity, labels, threads) = &seed;
     let pool = ReadPool::open(&db_path, NonZeroUsize::new(2).unwrap()).unwrap();
     let now = date(2026, 11, 2)
         .at(15, 0, 0, 0)
@@ -324,21 +391,35 @@ fn search_sql_and_fts5_match_naive_oracle() {
         "in:anywhere invoice",
         "invoice -brilliant",
         "invoice - trash",
+        ") invoice",
+        "invoice) brilliant",
+        "(from:carol@acme.test OR from:pat@corp.test)) invoice",
+        ") )",
     ];
 
     for raw in queries {
         let q = Query::parse_search(raw, &now);
         let actual: HashSet<ThreadId> = pool
-            .with(|db: Db<'_>| db.search_threads(acct, &q, &[]))
+            .with(|db: Db<'_>| db.search_threads(*acct, &q, &[]))
             .unwrap()
             .into_iter()
             .collect();
-        let expected = oracle_matches(&q, &identity, &labels, &threads);
+        let expected = oracle_matches(&q, identity, labels, threads);
         assert_eq!(
             actual, expected,
             "SQL/FTS5 search diverged from oracle for {raw:?}"
         );
     }
+
+    assert!(
+        Query::parse_rule(") invoice").is_err(),
+        "split rules must still reject stray closing parentheses"
+    );
+    assert!(
+        !Query::parse_search(") invoice", &now).is_empty(),
+        "lenient search must not drop terms after a stray closing parenthesis"
+    );
+    assert_fuzzed_search_matches_oracle(&pool, &now, &seed);
 }
 
 const QUERY_FUZZ_PIECES: &[&str] = &[

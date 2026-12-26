@@ -210,7 +210,23 @@ pub(super) fn parse_lenient(input: &str, now: Option<&ZonedDateTime>) -> Query {
         now,
         errors: Vec::new(),
     };
-    let expr = parser.parse_or();
+    let mut parts = Vec::new();
+    loop {
+        let part = parser.parse_or();
+        if !matches!(&part, Expr::And(items) if items.is_empty()) {
+            parts.push(part);
+        }
+        if matches!(parser.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+            parser.tokens.pop_front();
+            continue;
+        }
+        break;
+    }
+    let expr = match parts.len() {
+        0 => Expr::And(Vec::new()),
+        1 => parts.into_iter().next().unwrap_or(Expr::And(Vec::new())),
+        _ => Expr::And(parts),
+    };
     Query { expr }
 }
 
