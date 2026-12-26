@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, Local, Offset as _, TimeZone as _, Utc};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 use parking_lot::Mutex;
 #[cfg(any(test, feature = "fake"))]
 use tokio::sync::oneshot;
@@ -17,11 +18,9 @@ use tokio_util::task::TaskTracker;
 use crate::model::Millis;
 
 #[must_use]
-pub(crate) fn local_offset_at(at: Millis) -> FixedOffset {
-    Local
-        .timestamp_millis_opt(at.0)
-        .single()
-        .map_or_else(|| Local::now().offset().fix(), |dt| dt.offset().fix())
+pub(crate) fn local_offset_at(at: Millis) -> Offset {
+    let ts = Timestamp::from_millisecond(at.0).unwrap_or_else(|_| Timestamp::now());
+    TimeZone::system().to_offset(ts)
 }
 
 #[derive(Debug, Clone)]
@@ -53,18 +52,17 @@ impl Clock {
     #[must_use]
     pub fn now(&self) -> Millis {
         match self {
-            Self::System => Millis(Utc::now().timestamp_millis()),
+            Self::System => Millis(Timestamp::now().as_millisecond()),
             #[cfg(any(test, feature = "fake"))]
             Self::Manual(m) => m.now(),
         }
     }
 
     #[must_use]
-    pub fn local_now(&self) -> DateTime<Local> {
-        Local
-            .timestamp_millis_opt(self.now().0)
-            .single()
-            .unwrap_or_else(Local::now)
+    pub fn local_now(&self) -> ZonedDateTime {
+        Timestamp::from_millisecond(self.now().0)
+            .unwrap_or_else(|_| Timestamp::now())
+            .to_zoned_datetime(TimeZone::system())
     }
 
     #[must_use]

@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use chrono::{TimeZone as _, Utc};
+use jiff::ZonedDateTime;
 use supermonkey_lib::db::ReadPool;
 use supermonkey_lib::model::contacts::{contact_matches, is_excluded, rank};
 use supermonkey_lib::model::query::Query;
@@ -30,8 +30,8 @@ fn search_and_autocomplete_meet_latency_budgets() {
     let first = accounts.into_iter().next().unwrap();
     let acct: AccountId = first.id;
     let identity = first.into_identity();
-    let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
-    let now_ms = Millis(now.timestamp_millis());
+    let now: ZonedDateTime = "2026-11-02T15:00:00Z[UTC]".parse().unwrap();
+    let now_ms = Millis(now.timestamp().as_millisecond());
 
     for raw_q in [
         "quarterly",

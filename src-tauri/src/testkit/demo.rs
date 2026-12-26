@@ -82,7 +82,7 @@ fn seed_demo_world(fake: &FakeGmail, data_dir: &std::path::Path) -> std::io::Res
     })
     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let now_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
     let min = 60_000_u64;
 
     let plan = ana.add_message(NewMessage {

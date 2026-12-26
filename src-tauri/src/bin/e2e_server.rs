@@ -55,7 +55,7 @@ async fn main() {
 
 fn parse_args() -> (u16, i64) {
     let mut port: u16 = 0;
-    let mut now_ms: i64 = chrono::Utc::now().timestamp_millis();
+    let mut now_ms: i64 = jiff::Timestamp::now().as_millisecond();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {

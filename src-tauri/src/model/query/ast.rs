@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeZone};
+use jiff::ZonedDateTime;
 use thiserror::Error;
 
 use crate::model::Millis;
@@ -100,11 +100,11 @@ pub struct Query {
 impl Query {
     #[must_use]
     pub fn parse(input: &str) -> Self {
-        parse::parse_lenient::<chrono::Utc>(input, None)
+        parse::parse_lenient(input, None)
     }
 
     #[must_use]
-    pub fn parse_search<Tz: TimeZone>(input: &str, now: &DateTime<Tz>) -> Self {
+    pub fn parse_search(input: &str, now: &ZonedDateTime) -> Self {
         parse::parse_lenient(input, Some(now))
     }
 
@@ -186,7 +186,8 @@ fn contains_unsupported(expr: &Expr) -> bool {
 mod tests {
     use std::collections::HashMap;
 
-    use chrono::Utc;
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
     use rusqlite::Connection;
 
     use super::super::gmail_query;
@@ -251,7 +252,10 @@ mod tests {
 
     #[test]
     fn search_operators_scope_and_unsupported_detection() {
-        let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+        let now = date(2026, 11, 2)
+            .at(15, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
         assert_eq!(
             Query::parse_search("in:trash wombat", &now).scope(),
             Scope::Trash
@@ -280,7 +284,10 @@ mod tests {
 
     #[test]
     fn local_matching_and_fts5_escaping_work_with_sqlite() {
-        let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+        let now = date(2026, 11, 2)
+            .at(15, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
         let msg = sample_msg();
         let id = Identity::new("ana@acme.test", "Ana", vec![]);
         let labels = HashMap::from([(LabelId("L_rec".to_owned()), "Receipts".to_owned())]);
@@ -317,7 +324,10 @@ mod tests {
 
     #[test]
     fn relative_date_with_a_non_ascii_unit_is_left_to_gmail() {
-        let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+        let now = date(2026, 11, 2)
+            .at(15, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
         for raw in ["older_than:1年", "newer_than:2д", "newer_than:é"] {
             assert!(
                 Query::parse_search(raw, &now).needs_gmail(),
@@ -329,7 +339,10 @@ mod tests {
 
     #[test]
     fn and_binds_tighter_than_or_and_spaced_hyphens_negate_nothing() {
-        let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+        let now = date(2026, 11, 2)
+            .at(15, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
         let msg = sample_msg();
         let id = Identity::new("ana@acme.test", "Ana", vec![]);
         let labels = HashMap::new();

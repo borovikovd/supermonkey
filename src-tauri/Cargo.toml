@@ -41,11 +41,11 @@ serde_json = { workspace = true }
 ammonia = "4"
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cssparser = "0.38"
 encoding_rs = "0.8"
 futures-util = { version = "0.3", optional = true }
 html-escape = "0.3"
+jiff = "1"
 mail-builder = "2"
 mail-parser = { version = "1", features = ["full_encoding"] }
 parking_lot = { workspace = true }
@@ -75,7 +75,6 @@ uuid = { version = "1", features = ["v4"] }
 xattr = "1"
 
 [dev-dependencies]
-chrono-tz = "0.10"
 sm-fake-gmail = { path = "crates/sm-fake-gmail" }
 tauri = { version = "2.13", features = ["test"] }
 tempfile = "3"

@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
-use chrono::{TimeZone as _, Timelike as _, Utc};
-use chrono_tz::{America::New_York, Europe::Berlin};
+use jiff::ZonedDateTime;
+use jiff::civil::date;
+use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use supermonkey_lib::db::{
@@ -296,7 +297,10 @@ fn search_sql_and_fts5_match_naive_oracle() {
     let db_path = dir.path().join("oracle.db");
     let (acct, identity, labels, threads) = seed_oracle_db(&db_path).unwrap();
     let pool = ReadPool::open(&db_path, NonZeroUsize::new(2).unwrap()).unwrap();
-    let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+    let now = date(2026, 11, 2)
+        .at(15, 0, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap();
 
     let queries = [
         "invoice",
@@ -373,7 +377,10 @@ const QUERY_FUZZ_PIECES: &[&str] = &[
 
 #[test]
 fn query_parsers_and_fts5_never_panic_on_seeded_unicode_fuzz() {
-    let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+    let now = date(2026, 11, 2)
+        .at(15, 0, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap();
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE VIRTUAL TABLE t USING fts5(from_text, to_text, cc_text, subject, body, tokenize='unicode61 remove_diacritics 2');",
@@ -694,7 +701,7 @@ const SNOOZE_FUZZ_TOKENS: &[&str] = &[
     "",
 ];
 
-fn assert_snooze_fuzz_invariants(anchor: &chrono::DateTime<chrono_tz::Tz>) {
+fn assert_snooze_fuzz_invariants(anchor: &ZonedDateTime) {
     let mut seed: u64 = 0x5002_E000_CAFE_0001;
     let mut next = || {
         seed ^= seed << 13;
@@ -723,21 +730,29 @@ fn assert_snooze_fuzz_invariants(anchor: &chrono::DateTime<chrono_tz::Tz>) {
 
 #[test]
 fn snooze_parser_and_picker_hold_invariants_across_dst_and_fuzz() {
+    let ny = TimeZone::get("America/New_York").unwrap();
+    let berlin = TimeZone::get("Europe/Berlin").unwrap();
     let anchors_ny = [
-        New_York.with_ymd_and_hms(2026, 3, 7, 14, 30, 0).unwrap(),
-        New_York.with_ymd_and_hms(2026, 10, 31, 14, 30, 0).unwrap(),
+        date(2026, 3, 7)
+            .at(14, 30, 0, 0)
+            .to_zoned_datetime(ny.clone())
+            .unwrap(),
+        date(2026, 10, 31)
+            .at(14, 30, 0, 0)
+            .to_zoned_datetime(ny)
+            .unwrap(),
     ];
-    for now in anchors_ny {
-        let now_ms = now.timestamp_millis();
-        let opts = snooze_options(&now);
+    for now in &anchors_ny {
+        let now_ms = now.timestamp().as_millisecond();
+        let opts = snooze_options(now);
         assert!(!opts.is_empty(), "snooze_options returns preset choices");
         for opt in &opts {
             assert!(
-                opt.at.timestamp_millis() > now_ms,
+                opt.at.timestamp().as_millisecond() > now_ms,
                 "preset must be in the future"
             );
         }
-        let in_two_days = parse_snooze_text("in 2 days", &now).expect("parses in 2 days");
+        let in_two_days = parse_snooze_text("in 2 days", now).expect("parses in 2 days");
         assert_eq!(
             in_two_days.hour(),
             14,
@@ -748,7 +763,7 @@ fn snooze_parser_and_picker_hold_invariants_across_dst_and_fuzz() {
             30,
             "wall-clock minute preserved across NY DST"
         );
-        let picks = snooze_picker("tomorrow 9am", &now);
+        let picks = snooze_picker("tomorrow 9am", now);
         assert!(
             !picks.is_empty(),
             "picker matches tomorrow 9am across NY DST"
@@ -759,7 +774,10 @@ fn snooze_parser_and_picker_hold_invariants_across_dst_and_fuzz() {
         );
     }
 
-    let berlin_spring = Berlin.with_ymd_and_hms(2026, 3, 28, 10, 0, 0).unwrap();
+    let berlin_spring = date(2026, 3, 28)
+        .at(10, 0, 0, 0)
+        .to_zoned_datetime(berlin)
+        .unwrap();
     let berlin_next =
         parse_snooze_text("tomorrow 2:30am", &berlin_spring).expect("handles Berlin gap");
     assert!(
@@ -828,7 +846,7 @@ fn list_req_probe_message(is_list: bool, has_wombat: bool, from_bob: bool) -> Me
     }
 }
 
-fn assert_list_req_fuzz_soundness(now: chrono::DateTime<Utc>) {
+fn assert_list_req_fuzz_soundness(now: &ZonedDateTime) {
     let identity = Identity::new("ana@acme.test", "Ana", Vec::new());
     let labels = HashMap::new();
     let mut seed: u64 = 0x1157_BEEF_9999_0001;
@@ -846,7 +864,7 @@ fn assert_list_req_fuzz_soundness(now: chrono::DateTime<Utc>) {
                 .unwrap_or(0);
             raw.push_str(LIST_REQ_PIECES[idx]);
         }
-        let q = Query::parse_search(&raw, &now);
+        let q = Query::parse_search(&raw, now);
         let req = q.list_requirement();
         for is_list in [false, true] {
             for has_wombat in [false, true] {
@@ -877,7 +895,10 @@ fn assert_list_req_fuzz_soundness(now: chrono::DateTime<Utc>) {
 
 #[test]
 fn list_requirement_is_sound_over_boolean_combinations_and_negated_groups() {
-    let now = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+    let now = date(2026, 11, 2)
+        .at(15, 0, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap();
 
     assert_eq!(
         Query::parse_search("-(is:list wombat)", &now).list_requirement(),
@@ -905,5 +926,5 @@ fn list_requirement_is_sound_over_boolean_combinations_and_negated_groups() {
         "negated contradiction matches both list and non-list mail"
     );
 
-    assert_list_req_fuzz_soundness(now);
+    assert_list_req_fuzz_soundness(&now);
 }

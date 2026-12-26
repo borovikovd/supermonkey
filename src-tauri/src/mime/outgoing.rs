@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use jiff::Timestamp;
+use jiff::tz::{Offset, TimeZone};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
@@ -102,7 +103,7 @@ pub fn forward_subject(subject: &str) -> String {
 }
 
 #[must_use]
-pub fn reply_quote_html(source: QuoteSource<'_>, offset: FixedOffset) -> String {
+pub fn reply_quote_html(source: QuoteSource<'_>, offset: Offset) -> String {
     let when = format_quote_date(source.date, offset);
     let who = format_quote_addr(source.from);
     let escaped_who = html_escape::encode_text(&who);
@@ -114,7 +115,7 @@ pub fn reply_quote_html(source: QuoteSource<'_>, offset: FixedOffset) -> String 
 }
 
 #[must_use]
-pub fn forward_quote_html(source: QuoteSource<'_>, offset: FixedOffset) -> String {
+pub fn forward_quote_html(source: QuoteSource<'_>, offset: Offset) -> String {
     let when = format_quote_date(source.date, offset);
     let from_raw = format_quote_addr(source.from);
     let from = html_escape::encode_text(&from_raw);
@@ -340,11 +341,11 @@ fn format_quote_list(addrs: &[Addr]) -> String {
     out
 }
 
-fn format_quote_date(ms: Millis, offset: FixedOffset) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms.0)
-        .unwrap_or(DateTime::UNIX_EPOCH)
-        .with_timezone(&offset)
-        .format("%a, %b %-d, %Y at %-I:%M %p")
+fn format_quote_date(ms: Millis, offset: Offset) -> String {
+    Timestamp::from_millisecond(ms.0)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(TimeZone::fixed(offset))
+        .strftime("%a, %b %-d, %Y at %-I:%M %p")
         .to_string()
 }
 

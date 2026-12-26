@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use chrono::{DateTime, Days, Months, NaiveTime, TimeZone};
+use jiff::civil::Time;
+use jiff::{Span, ZonedDateTime};
 
 use super::{Expr, Field, Flag, Query, RuleError, Term};
 use crate::model::Millis;
@@ -193,15 +194,15 @@ fn scan_balanced_parens(input: &str, start: usize) -> (usize, bool) {
     (i, true)
 }
 
-struct Parser<'a, Tz: TimeZone> {
+struct Parser<'a> {
     input: &'a str,
     tokens: VecDeque<Token<'a>>,
     rule_mode: bool,
-    now: Option<&'a DateTime<Tz>>,
+    now: Option<&'a ZonedDateTime>,
     errors: Vec<RuleError>,
 }
 
-pub(super) fn parse_lenient<Tz: TimeZone>(input: &str, now: Option<&DateTime<Tz>>) -> Query {
+pub(super) fn parse_lenient(input: &str, now: Option<&ZonedDateTime>) -> Query {
     let mut parser = Parser {
         input,
         tokens: VecDeque::from(lex(input)),
@@ -214,7 +215,7 @@ pub(super) fn parse_lenient<Tz: TimeZone>(input: &str, now: Option<&DateTime<Tz>
 }
 
 pub(super) fn parse_rule(input: &str) -> Result<Query, RuleError> {
-    let mut parser: Parser<'_, chrono::Utc> = Parser {
+    let mut parser = Parser {
         input,
         tokens: VecDeque::from(lex(input)),
         rule_mode: true,
@@ -232,7 +233,7 @@ pub(super) fn parse_rule(input: &str) -> Result<Query, RuleError> {
     Ok(Query { expr })
 }
 
-impl<'a, Tz: TimeZone> Parser<'a, Tz> {
+impl<'a> Parser<'a> {
     fn push_error(&mut self, offset: usize, make: impl FnOnce() -> String) {
         if self.rule_mode {
             self.errors.push(RuleError {
@@ -557,23 +558,22 @@ fn unquote_value(raw: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
-fn parse_date<Tz: TimeZone>(val: &str, now: &DateTime<Tz>) -> Option<Millis> {
+fn parse_date(val: &str, now: &ZonedDateTime) -> Option<Millis> {
     let date = parse_ymd(val)?;
-    let dt = resolve_local(&now.timezone(), date.and_time(NaiveTime::MIN))?;
-    Some(Millis(dt.timestamp_millis()))
+    let dt = resolve_local(now.time_zone(), date.to_datetime(Time::MIN))?;
+    Some(Millis(dt.timestamp().as_millisecond()))
 }
 
-fn parse_relative<Tz: TimeZone>(val: &str, now: &DateTime<Tz>) -> Option<Millis> {
+fn parse_relative(val: &str, now: &ZonedDateTime) -> Option<Millis> {
     let trimmed = val.trim();
     let unit = trimmed.chars().last()?;
     let count: u32 = trimmed.strip_suffix(unit)?.parse().ok()?;
-    let target = match unit.to_ascii_lowercase() {
-        'd' => now.clone().checked_sub_days(Days::new(u64::from(count)))?,
-        'm' => now.clone().checked_sub_months(Months::new(count))?,
-        'y' => now
-            .clone()
-            .checked_sub_months(Months::new(count.checked_mul(12)?))?,
+    let span = match unit.to_ascii_lowercase() {
+        'd' => Span::new().try_days(i64::from(count)).ok()?,
+        'm' => Span::new().try_months(i64::from(count)).ok()?,
+        'y' => Span::new().try_years(i64::from(count)).ok()?,
         _ => return None,
     };
-    Some(Millis(target.timestamp_millis()))
+    let target = now.checked_sub(span).ok()?;
+    Some(Millis(target.timestamp().as_millisecond()))
 }
