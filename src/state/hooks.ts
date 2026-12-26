@@ -64,6 +64,8 @@ export const useNeedsSignin = (account: number | null): boolean =>
   useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.needsSignin ?? false);
 export const useSyncStatus = (account: number | null): AccountInfo["syncStatus"] | null =>
   useQueries((s) => s.app?.accounts.find((a) => a.id === account)?.syncStatus ?? null);
+export const useQueuedOps = (account: number | null): number =>
+  useQueries((s) => (account === null ? 0 : (s.accounts[account]?.queuedOps ?? 0)));
 export const useSummary = (account: number | null): AccountSummary | null =>
   useQueries((s) => (account === null ? null : (s.accounts[account] ?? null)));
 export const useDraft = (draft: string | null): DraftState | null =>

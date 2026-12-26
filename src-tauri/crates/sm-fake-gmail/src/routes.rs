@@ -386,6 +386,11 @@ async fn batch_modify(caller: Caller, body: Bytes) -> ApiResult<StatusCode> {
         if ids.is_empty() || ids.iter().any(|&id| !mb.messages.contains_key(id)) {
             return Err(ApiError::NotFound);
         }
+        if ids.len() > 1000 {
+            return Err(ApiError::BadRequest(
+                "Too many message ids for batchModify".into(),
+            ));
+        }
         for id in &ids {
             mb.modify(id, &add, &remove)?;
         }

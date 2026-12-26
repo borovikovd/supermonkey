@@ -1314,3 +1314,221 @@ async fn event_seq_and_db_rev_stay_separate_for_missing_draft_reads() {
 
     core.stop().await;
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies modify coalescing, FIFO barrier on non-matching ops, and 1,000-ID batch cap"
+)]
+async fn modify_ops_coalesce_matching_runs_and_respect_barriers_and_limit() {
+    use supermonkey_lib::db::with_write_tx;
+    use supermonkey_lib::gmail::{RefreshToken, TokenFile};
+    use supermonkey_lib::model::ipc::ListQuery;
+    use supermonkey_lib::model::{ThreadId, View};
+
+    let base_ms = 1_762_000_000_000_i64;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = sm_fake_gmail::FakeGmail::start();
+    let user = fake.add_user("ana@acme.test");
+    user.set_display_name("Ana");
+
+    // 22 threads x 50 messages = 1,100 messages (> 1,000 batchModify cap), plus 1 barrier thread
+    // and 3 trailing threads to test FIFO ordering across a non-matching action.
+    for t in 0..26_i64 {
+        let count = if t < 22 { 50_i64 } else { 1_i64 };
+        let mut first = sm_fake_gmail::NewMessage::inbox(
+            "Bob <bob@x.test>",
+            &format!("Batch thread {t:02}"),
+            "First message",
+        );
+        first.internal_date = Some(u64::try_from(base_ms - t * 60_000).unwrap_or(0));
+        let added = user.add_message(first);
+        for m in 1..count {
+            let mut reply = sm_fake_gmail::NewMessage::inbox(
+                "Bob <bob@x.test>",
+                &format!("Re: Batch thread {t:02}"),
+                &format!("Reply {m}"),
+            );
+            reply.thread_id = Some(added.thread_id.clone());
+            reply.internal_date = Some(u64::try_from(base_ms - t * 60_000 + m * 10).unwrap_or(0));
+            drop(user.add_message(reply));
+        }
+    }
+
+    TokenFile::new(dir.path().join("tokens.json"))
+        .store(user.email(), RefreshToken::new(user.refresh_token()))
+        .unwrap();
+    let account = with_write_tx(&dir.path().join("mail.db"), |tx| {
+        Ok::<_, StoreError>(tx.create_account("ana@acme.test", "Ana")?.id)
+    })
+    .unwrap();
+
+    let core = ChaosEnv::open_core(dir.path(), &fake, Millis(base_ms))
+        .await
+        .unwrap();
+    assert!(
+        core.wait_idle(Duration::from_secs(15)).await,
+        "initial sync settles"
+    );
+
+    let list = core
+        .get_list(ListQuery::View {
+            account,
+            view: View::Inbox,
+        })
+        .await
+        .unwrap();
+    let tids: Vec<ThreadId> = list
+        .ids
+        .iter()
+        .map(|e| ThreadId(e.key.parse().unwrap()))
+        .collect();
+    assert_eq!(tids.len(), 26, "all 26 inbox threads synced");
+
+    fake.set_offline(true).await;
+    core.probe_network().await;
+
+    // Queue: 22 MarkDone (1,100 msgs), 1 Trash barrier (1 msg), 3 MarkDone (3 msgs).
+    core.apply_thread_action(account, tids[0..22].to_vec(), ThreadAction::MarkDone)
+        .await
+        .unwrap();
+    core.apply_thread_action(account, vec![tids[22]], ThreadAction::Trash)
+        .await
+        .unwrap();
+    core.apply_thread_action(account, tids[23..26].to_vec(), ThreadAction::MarkDone)
+        .await
+        .unwrap();
+
+    let since = fake.requests().last().map_or(0, |r| r.seq + 1);
+    fake.set_offline(false).await;
+    core.probe_network().await;
+    assert!(
+        core.wait_idle(Duration::from_secs(15)).await,
+        "batched ops drain cleanly"
+    );
+
+    let reqs: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.seq >= since && r.info.api == "messages.batchModify")
+        .collect();
+    let counts: Vec<usize> = reqs
+        .iter()
+        .map(|r| {
+            r.body
+                .as_ref()
+                .and_then(|b| b.get("ids"))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len)
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        vec![1000, 100, 1, 3],
+        "22 identical MarkDone ops split at 1,000 IDs, Trash acts as a FIFO barrier, and trailing 3 coalesce"
+    );
+    assert!(
+        reqs.iter()
+            .all(|r| r.answer == Some(sm_fake_gmail::Answer::Status(204))),
+        "every batchModify call succeeds"
+    );
+
+    let inbox_left: usize = user
+        .messages()
+        .into_iter()
+        .filter(|m| m.label_ids.iter().any(|l| l == "INBOX"))
+        .count();
+    assert_eq!(inbox_left, 0, "every message left Inbox on Gmail");
+    core.stop().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies binary-split isolation when one thread inside a coalesced batch was deleted on Gmail"
+)]
+async fn modify_batch_isolates_deleted_thread_without_reversing_valid_ops() {
+    use supermonkey_lib::db::with_write_tx;
+    use supermonkey_lib::gmail::{RefreshToken, TokenFile};
+    use supermonkey_lib::model::ipc::ListQuery;
+    use supermonkey_lib::model::{ThreadId, View};
+
+    let base_ms = 1_762_000_000_000_i64;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = sm_fake_gmail::FakeGmail::start();
+    let user = fake.add_user("ana@acme.test");
+    user.set_display_name("Ana");
+
+    let mut gmail_threads = Vec::new();
+    for i in 0..5_i64 {
+        let mut msg =
+            sm_fake_gmail::NewMessage::inbox("Bob <bob@x.test>", &format!("Thread {i}"), "Body");
+        msg.internal_date = Some(u64::try_from(base_ms - i * 1_000).unwrap_or(0));
+        gmail_threads.push(user.add_message(msg).thread_id);
+    }
+
+    TokenFile::new(dir.path().join("tokens.json"))
+        .store(user.email(), RefreshToken::new(user.refresh_token()))
+        .unwrap();
+    let account = with_write_tx(&dir.path().join("mail.db"), |tx| {
+        Ok::<_, StoreError>(tx.create_account("ana@acme.test", "Ana")?.id)
+    })
+    .unwrap();
+
+    let core = ChaosEnv::open_core(dir.path(), &fake, Millis(base_ms))
+        .await
+        .unwrap();
+    assert!(
+        core.wait_idle(Duration::from_secs(10)).await,
+        "initial sync settles"
+    );
+
+    let list = core
+        .get_list(ListQuery::View {
+            account,
+            view: View::Inbox,
+        })
+        .await
+        .unwrap();
+    let tids: Vec<ThreadId> = list
+        .ids
+        .iter()
+        .map(|e| ThreadId(e.key.parse().unwrap()))
+        .collect();
+    assert_eq!(tids.len(), 5, "all 5 threads synced");
+
+    fake.set_offline(true).await;
+    core.probe_network().await;
+    core.apply_thread_action(account, tids, ThreadAction::MarkDone)
+        .await
+        .unwrap();
+
+    // Delete thread #2 remotely while the batch is queued offline.
+    user.delete_thread(&gmail_threads[2]);
+
+    fake.set_offline(false).await;
+    core.probe_network().await;
+    assert!(
+        core.wait_idle(Duration::from_secs(10)).await,
+        "batch isolates missing thread and finishes"
+    );
+
+    let summary = core
+        .get_account_summary(account)
+        .await
+        .unwrap()
+        .expect("account exists");
+    assert_eq!(summary.queued_ops, 0, "all ops drained");
+    assert!(
+        summary.notices.is_empty(),
+        "404 prune produces no error notice"
+    );
+
+    let inbox_left: usize = user
+        .messages()
+        .into_iter()
+        .filter(|m| m.label_ids.iter().any(|l| l == "INBOX"))
+        .count();
+    assert_eq!(inbox_left, 0, "all 4 surviving threads archived on Gmail");
+    core.stop().await;
+}

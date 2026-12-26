@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +6,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{NewNotice, OpRecord, ReadPool, StoreError, WriteTx};
 use crate::gmail::{Backoff, Format, Gmail, GmailError, Outcome, Priority as GmailPriority};
-use crate::model::{AccountId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange};
+use crate::model::{
+    AccountId, GmailMessageId, LabelId, OpId, OpKind, OpQueue, SystemLabel, ThreadChange,
+};
 
 use super::super::events::Effect;
 use super::super::ops_payload::{CreateLabelOpPayload, ModifyOpPayload, TrashSentOpPayload};
@@ -14,6 +16,9 @@ use super::super::runtime::{Kick, KickGuard, WaitOutcome};
 use super::super::writer_state::LandedOp;
 use super::draft_upload::execute_draft_op;
 use super::worker::AccountSlot;
+
+// Gmail's messages.batchModify accepts at most 1,000 message IDs per call.
+const MAX_BATCH_MODIFY_IDS: usize = 1000;
 
 pub(super) enum OpOutcome {
     Done,
@@ -64,6 +69,27 @@ pub(super) async fn apply_worker_outcome(
     }
 }
 
+async fn read_next_ops(slot: &AccountSlot, queue: OpQueue) -> Vec<OpRecord> {
+    let acct = slot.account;
+    match queue {
+        OpQueue::Mail => slot
+            .env
+            .pool
+            .read(move |db| db.next_ops(acct, OpQueue::Mail, MAX_BATCH_MODIFY_IDS))
+            .await
+            .unwrap_or_default(),
+        OpQueue::Drafts => slot
+            .env
+            .pool
+            .read(move |db| db.next_op(acct, OpQueue::Drafts))
+            .await
+            .ok()
+            .flatten()
+            .into_iter()
+            .collect(),
+    }
+}
+
 pub(crate) async fn run_op_worker(
     slot: Arc<AccountSlot>,
     queue: OpQueue,
@@ -89,18 +115,11 @@ pub(crate) async fn run_op_worker(
                 drop(guard);
                 return;
             }
-            let acct = slot.account;
-            let Some(op) = slot
-                .env
-                .pool
-                .read(move |db| db.next_op(acct, queue))
-                .await
-                .ok()
-                .flatten()
-            else {
+            let ops = read_next_ops(&slot, queue).await;
+            if ops.is_empty() {
                 backoff.reset();
                 break;
-            };
+            }
             if !slot.is_online() {
                 break;
             }
@@ -110,8 +129,11 @@ pub(crate) async fn run_op_worker(
             let Some(outcome) = cancel
                 .run_until_cancelled(async {
                     match queue {
-                        OpQueue::Mail => execute_mail_op(&slot, &gmail, &op).await,
-                        OpQueue::Drafts => execute_draft_op(&slot, &gmail, &op).await,
+                        OpQueue::Mail => execute_mail_ops(&slot, &gmail, ops).await,
+                        OpQueue::Drafts => match ops.first() {
+                            Some(op) => execute_draft_op(&slot, &gmail, op).await,
+                            None => OpOutcome::Done,
+                        },
                     }
                 })
                 .await
@@ -146,54 +168,175 @@ pub(super) async fn delete_op_now(slot: &AccountSlot, op_id: OpId) {
     .await;
 }
 
-async fn execute_mail_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> OpOutcome {
+struct ParsedModify {
+    id: OpId,
+    payload: ModifyOpPayload,
+}
+
+async fn execute_mail_ops(slot: &AccountSlot, gmail: &Gmail, ops: Vec<OpRecord>) -> OpOutcome {
+    let Some(first_kind) = ops.first().map(|op| op.kind) else {
+        return OpOutcome::Done;
+    };
+    if first_kind == OpKind::Modify {
+        return execute_modify_batch(slot, gmail, ops).await;
+    }
+    let Some(op) = ops.into_iter().next() else {
+        return OpOutcome::Done;
+    };
     match op.kind {
-        OpKind::Modify => execute_modify_op(slot, gmail, op).await,
-        OpKind::CreateLabel => execute_create_label_op(slot, gmail, op).await,
-        OpKind::TrashMessage => execute_trash_op(slot, gmail, op).await,
-        OpKind::DraftUpsert | OpKind::DraftDelete => {
+        OpKind::CreateLabel => execute_create_label_op(slot, gmail, &op).await,
+        OpKind::TrashMessage => execute_trash_op(slot, gmail, &op).await,
+        OpKind::Modify | OpKind::DraftUpsert | OpKind::DraftDelete => {
             delete_op_now(slot, op.id).await;
             OpOutcome::Done
         }
     }
 }
 
-async fn execute_modify_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> OpOutcome {
-    let Ok(payload) = op.parse_payload::<ModifyOpPayload>() else {
-        delete_op_now(slot, op.id).await;
+fn canonical_labels(labels: &[LabelId]) -> Vec<LabelId> {
+    let mut out: Vec<LabelId> = labels.to_vec();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup();
+    out
+}
+
+fn collect_unique_ids(batch: &[ParsedModify]) -> Vec<GmailMessageId> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for op in batch {
+        for id in &op.payload.gmail_msg_ids {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn coalesce_modify_ops(
+    first: ParsedModify,
+    rest: impl IntoIterator<Item = OpRecord>,
+    label_map: &HashMap<LabelId, Option<LabelId>>,
+    add_wire: &[LabelId],
+    remove_wire: &[LabelId],
+) -> Vec<ParsedModify> {
+    let key = (canonical_labels(add_wire), canonical_labels(remove_wire));
+    let mut seen: HashSet<GmailMessageId> = first.payload.gmail_msg_ids.iter().cloned().collect();
+    let mut batch = vec![first];
+
+    for rec in rest {
+        if rec.kind != OpKind::Modify {
+            break;
+        }
+        let Ok(payload) = rec.parse_payload::<ModifyOpPayload>() else {
+            break;
+        };
+        if payload.gmail_msg_ids.is_empty() {
+            break;
+        }
+        let (cand_add, cand_remove) =
+            translate_wire_labels(label_map, &payload.add, &payload.remove);
+        if (canonical_labels(&cand_add), canonical_labels(&cand_remove)) != key {
+            break;
+        }
+        let added = payload
+            .gmail_msg_ids
+            .iter()
+            .filter(|id| !seen.contains(*id))
+            .count();
+        if seen.len().saturating_add(added) > MAX_BATCH_MODIFY_IDS {
+            break;
+        }
+        seen.extend(payload.gmail_msg_ids.iter().cloned());
+        batch.push(ParsedModify {
+            id: rec.id,
+            payload,
+        });
+    }
+    batch
+}
+
+async fn execute_modify_batch(slot: &AccountSlot, gmail: &Gmail, ops: Vec<OpRecord>) -> OpOutcome {
+    let mut iter = ops.into_iter();
+    let Some(first_rec) = iter.next() else {
         return OpOutcome::Done;
     };
-    let Some((add_wire, remove_wire)) =
-        resolve_wire_labels(&slot.env.pool, slot.account, &payload.add, &payload.remove).await
-    else {
-        delete_op_now(slot, op.id).await;
+    let Ok(first_payload) = first_rec.parse_payload::<ModifyOpPayload>() else {
+        delete_op_now(slot, first_rec.id).await;
         return OpOutcome::Done;
     };
-    if payload.gmail_msg_ids.is_empty() || (add_wire.is_empty() && remove_wire.is_empty()) {
-        delete_op_now(slot, op.id).await;
+    let Some(label_map) = load_wire_label_map(&slot.env.pool, slot.account).await else {
+        delete_op_now(slot, first_rec.id).await;
+        return OpOutcome::Done;
+    };
+    let (add_wire, remove_wire) =
+        translate_wire_labels(&label_map, &first_payload.add, &first_payload.remove);
+    if first_payload.gmail_msg_ids.is_empty() || (add_wire.is_empty() && remove_wire.is_empty()) {
+        delete_op_now(slot, first_rec.id).await;
         return OpOutcome::Done;
     }
 
+    let first = ParsedModify {
+        id: first_rec.id,
+        payload: first_payload,
+    };
+    let mut active = coalesce_modify_ops(first, iter, &label_map, &add_wire, &remove_wire);
+
+    loop {
+        if active.len() == 1 {
+            let Some(single) = active.into_iter().next() else {
+                return OpOutcome::Done;
+            };
+            return execute_single_modify_op(slot, gmail, single, &add_wire, &remove_wire).await;
+        }
+        let ids = collect_unique_ids(&active);
+        match gmail
+            .batch_modify(&ids, &add_wire, &remove_wire, GmailPriority::P1)
+            .await
+        {
+            Ok(()) => {
+                finish_modify_batch_success(slot, active).await;
+                return OpOutcome::Done;
+            }
+            Err(err) if err.is_transient() => return OpOutcome::Retry(err),
+            Err(err) if err.is_auth_failed() => return OpOutcome::AuthFailed,
+            Err(_) => {
+                // Shrink to the first half so a 404/400 on one op isolates it
+                // without reverting or probing innocent ops in the batch.
+                let half = (active.len() / 2).max(1);
+                active.truncate(half);
+            }
+        }
+    }
+}
+
+async fn execute_single_modify_op(
+    slot: &AccountSlot,
+    gmail: &Gmail,
+    op: ParsedModify,
+    add_wire: &[LabelId],
+    remove_wire: &[LabelId],
+) -> OpOutcome {
     match gmail
         .batch_modify(
-            &payload.gmail_msg_ids,
-            &add_wire,
-            &remove_wire,
+            &op.payload.gmail_msg_ids,
+            add_wire,
+            remove_wire,
             GmailPriority::P1,
         )
         .await
     {
         Ok(()) => {
-            finish_modify_success(slot, op.id, payload).await;
+            finish_modify_batch_success(slot, vec![op]).await;
             OpOutcome::Done
         }
         Err(err) if err.outcome == Outcome::NotFound => {
-            recover_modify_not_found(slot, gmail, op, payload, &add_wire, &remove_wire).await
+            recover_modify_not_found(slot, gmail, op.id, op.payload, add_wire, remove_wire).await
         }
         Err(err) if err.is_transient() => OpOutcome::Retry(err),
         Err(err) if err.is_auth_failed() => OpOutcome::AuthFailed,
         Err(err) => {
-            revert_rejected_modify(slot, op.id, payload, &err.detail).await;
+            revert_rejected_modify(slot, op.id, op.payload, &err.detail).await;
             OpOutcome::Done
         }
     }
@@ -207,7 +350,7 @@ async fn execute_modify_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> 
 async fn recover_modify_not_found(
     slot: &AccountSlot,
     gmail: &Gmail,
-    op: &OpRecord,
+    op_id: OpId,
     mut payload: ModifyOpPayload,
     add_wire: &[LabelId],
     remove_wire: &[LabelId],
@@ -244,7 +387,7 @@ async fn recover_modify_not_found(
     }
 
     if survivors.is_empty() {
-        delete_op_now(slot, op.id).await;
+        delete_op_now(slot, op_id).await;
         return OpOutcome::Done;
     }
 
@@ -259,32 +402,35 @@ async fn recover_modify_not_found(
         .await
     {
         Ok(()) => {
-            finish_modify_success(slot, op.id, payload).await;
+            finish_modify_batch_success(slot, vec![ParsedModify { id: op_id, payload }]).await;
             OpOutcome::Done
         }
         Err(err) if err.is_transient() => OpOutcome::Retry(err),
         Err(err) if err.is_auth_failed() => OpOutcome::AuthFailed,
         Err(err) => {
-            revert_rejected_modify(slot, op.id, payload, &err.detail).await;
+            revert_rejected_modify(slot, op_id, payload, &err.detail).await;
             OpOutcome::Done
         }
     }
 }
 
-async fn finish_modify_success(slot: &AccountSlot, op_id: OpId, payload: ModifyOpPayload) {
+async fn finish_modify_batch_success(slot: &AccountSlot, batch: Vec<ParsedModify>) {
     let acct = slot.account;
     slot.write_sync("record completed modify op", move |tx, state| {
         let rev = tx.stamp();
-        tx.delete_op(op_id, acct)?;
-        state.freshness.record_landed(
-            acct,
-            LandedOp {
-                gmail_msg_ids: payload.gmail_msg_ids,
-                add: payload.add,
-                remove: payload.remove,
-                at_rev: rev,
-            },
-        );
+        let ids: Vec<OpId> = batch.iter().map(|op| op.id).collect();
+        tx.delete_ops(&ids, acct)?;
+        for op in batch {
+            state.freshness.record_landed(
+                acct,
+                LandedOp {
+                    gmail_msg_ids: op.payload.gmail_msg_ids,
+                    add: op.payload.add,
+                    remove: op.payload.remove,
+                    at_rev: rev,
+                },
+            );
+        }
         Ok(())
     })
     .await;
@@ -343,15 +489,19 @@ fn revert_thread_change(
     Ok(())
 }
 
-async fn resolve_wire_labels(
+async fn load_wire_label_map(
     pool: &Arc<ReadPool>,
     account: AccountId,
+) -> Option<HashMap<LabelId, Option<LabelId>>> {
+    let labels = pool.read(move |db| db.labels(account)).await.ok()?;
+    Some(labels.into_iter().map(|l| (l.id, l.gmail_id)).collect())
+}
+
+fn translate_wire_labels(
+    map: &HashMap<LabelId, Option<LabelId>>,
     add: &[LabelId],
     remove: &[LabelId],
-) -> Option<(Vec<LabelId>, Vec<LabelId>)> {
-    let labels = pool.read(move |db| db.labels(account)).await.ok()?;
-    let map: HashMap<LabelId, Option<LabelId>> =
-        labels.into_iter().map(|l| (l.id, l.gmail_id)).collect();
+) -> (Vec<LabelId>, Vec<LabelId>) {
     let translate = |list: &[LabelId]| -> Vec<LabelId> {
         list.iter()
             .filter_map(|id| {
@@ -363,7 +513,7 @@ async fn resolve_wire_labels(
             })
             .collect()
     };
-    Some((translate(add), translate(remove)))
+    (translate(add), translate(remove))
 }
 
 async fn execute_create_label_op(slot: &AccountSlot, gmail: &Gmail, op: &OpRecord) -> OpOutcome {

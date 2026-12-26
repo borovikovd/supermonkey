@@ -682,3 +682,92 @@ test("SYN-17 initial sync shows a syncing indicator and avoids false Inbox zero 
   await expect(app.page.getByText("You're all done.")).toBeVisible();
   await expect(app.page.getByText("Inbox zero.")).toBeVisible();
 });
+
+test("SYN-18 queued outbound changes show progress, batch matching modifies, and keep Inbox zero honest", async ({
+  app,
+  gmail,
+}) => {
+  await seeds.empty(gmail, app, { open: false });
+  const m1 = await gmail.deliver({
+    account: A,
+    from: "Ana One <ana@one.test>",
+    subject: "One",
+    text: "Body 1.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(4),
+    poll: false,
+  });
+  const m2 = await gmail.deliver({
+    account: A,
+    from: "Ben Two <ben@two.test>",
+    subject: "Two",
+    text: "Body 2.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(3),
+    poll: false,
+  });
+  const m3 = await gmail.deliver({
+    account: A,
+    from: "Cal Three <cal@three.test>",
+    subject: "Three",
+    text: "Body 3.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(2),
+    poll: false,
+  });
+  const m4 = await gmail.deliver({
+    account: A,
+    from: "Dee Four <dee@four.test>",
+    subject: "Four",
+    text: "Body 4.",
+    labels: ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+    date: seeds.dates.minutesAgo(1),
+    poll: false,
+  });
+
+  await app.open();
+  await app.settle();
+  const status = app.page.getByRole("status");
+
+  await gmail.offline(true);
+  await app.press("e", "e", "e");
+  await expect(app.row("Four")).toHaveCount(0);
+  await expect(app.row("Three")).toHaveCount(0);
+  await expect(app.row("Two")).toHaveCount(0);
+  await app.settle();
+  await expect(status).toHaveCount(0);
+  await expect(app.syncingMarker(A)).toHaveCount(0);
+
+  const hold = await gmail.hold("messages.batchModify", { account: A });
+  await gmail.offline(false);
+  await expect(status).toHaveText("Syncing 3 changes…");
+  await expect(app.syncingMarker(A)).toBeVisible();
+  await expect(app.account(A)).toHaveAttribute("title", /· Syncing 3 changes…$/);
+
+  await hold.release();
+  await app.settle();
+  await expect(status).toHaveCount(0);
+  await expect(app.syncingMarker(A)).toHaveCount(0);
+  await expect(app.account(A)).not.toHaveAttribute("title", /Syncing/);
+
+  const batchReqs = await gmail.requests("messages.batchModify", { account: A });
+  expect(batchReqs).toHaveLength(1);
+  const rawBody = batchReqs[0]?.body;
+  const rawIds: unknown =
+    typeof rawBody === "object" && rawBody !== null ? Reflect.get(rawBody, "ids") : null;
+  const ids = Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : [];
+  expect(ids.toSorted()).toEqual([m2.id, m3.id, m4.id].toSorted());
+
+  // Archiving the last email still shows Inbox zero immediately while outbound sync is in flight.
+  const lastHold = await gmail.hold("messages.batchModify", { account: A });
+  await app.press("e");
+  await expect(app.page.getByText("You're all done.")).toBeVisible();
+  await expect(app.page.getByText("Inbox zero.")).toBeVisible();
+  await expect(status).toHaveText("Syncing 1 change…");
+  await lastHold.release();
+  await app.settle();
+  await expect(status).toHaveCount(0);
+  const inbox = (await gmail.gmail(A)).messages.filter((m) => m.labels.includes("INBOX"));
+  expect(inbox).toEqual([]);
+  expect(m1.id).toBeTruthy();
+});

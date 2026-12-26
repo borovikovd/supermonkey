@@ -8,7 +8,7 @@ use crate::model::{
     OutboxId, OutboxState, PinKind, Rev, SplitId, ThreadChange, ThreadId, UndoEntryId,
 };
 
-use super::sql::{json_col, to_json};
+use super::sql::{id_list, json_col, to_json};
 use super::{Db, StoreError, Table, UNDO_KEPT, WriteTx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +220,21 @@ impl Db<'_> {
         )
     }
 
+    pub fn next_ops(
+        self,
+        account: AccountId,
+        queue: OpQueue,
+        limit: usize,
+    ) -> Result<Vec<OpRecord>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.all(
+            "SELECT id, account_id, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 AND (kind IN (?2, ?3)) = ?4 ORDER BY id LIMIT ?5",
+            params![account, OpKind::DraftUpsert, OpKind::DraftDelete, queue == OpQueue::Drafts, limit],
+            "read next ops",
+            OpRecord::from_row,
+        )
+    }
+
     pub fn all_ops(self, account: AccountId) -> Result<Vec<OpRecord>, StoreError> {
         self.all(
             "SELECT id, account_id, kind, draft_id, gmail_draft_id, payload FROM ops WHERE account_id = ?1 ORDER BY id",
@@ -411,6 +426,22 @@ impl WriteTx<'_> {
         let changed = self
             .read()
             .execute("DELETE FROM ops WHERE id = ?1", [id], "delete op")?;
+        if changed > 0 {
+            self.touch(Some(account), Table::Ops);
+        }
+        Ok(())
+    }
+
+    pub fn delete_ops(&mut self, ids: &[OpId], account: AccountId) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let encoded = id_list(ids)?;
+        let changed = self.read().execute(
+            "DELETE FROM ops WHERE id IN (SELECT value FROM json_each(?1))",
+            [encoded],
+            "delete ops",
+        )?;
         if changed > 0 {
             self.touch(Some(account), Table::Ops);
         }

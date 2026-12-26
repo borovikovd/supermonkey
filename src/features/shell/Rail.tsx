@@ -3,7 +3,7 @@ import { Archive, Clock, File, Inbox, Send, Star } from "lucide-react";
 import type { AccountInfo, View } from "../../api/types";
 import type { CommandId } from "../../commands/table";
 import { openSheet, switchAccount } from "../../commands/navigation";
-import { useCurrent } from "../../state/hooks";
+import { useAppState, useCurrent, useQueuedOps } from "../../state/hooks";
 import { CommandButton } from "../../components/CommandButton";
 import { countLabel } from "../../components/format";
 
@@ -37,10 +37,13 @@ function ViewButton({
   );
 }
 
-function status(a: AccountInfo): string {
+function status(a: AccountInfo, queuedOps: number, online: boolean): string {
   if (a.needsSignin) return " · Sign in again";
   if (a.syncStatus === "retrying") return " · Can't reach Gmail";
   if (a.syncStatus === "syncing") return " · Syncing…";
+  if (online && queuedOps > 0) {
+    return ` · Syncing ${queuedOps} ${queuedOps === 1 ? "change" : "changes"}…`;
+  }
   return "";
 }
 
@@ -56,8 +59,58 @@ function Avatar({ account }: { account: AccountInfo }) {
   );
 }
 
+function AccountButton({
+  a,
+  index,
+  active,
+  online,
+}: {
+  a: AccountInfo;
+  index: number;
+  active: boolean;
+  online: boolean;
+}) {
+  const queuedOps = useQueuedOps(a.id);
+  const syncing = a.syncStatus === "syncing" || (online && queuedOps > 0);
+  return (
+    <button
+      title={`${a.email} (Ctrl+${index + 1})${status(a, queuedOps, online)}`}
+      onClick={() => (active ? openSheet("settings") : switchAccount(a.id))}
+      className={`relative rounded-full p-0.5 ${
+        active ? "ring-avatar ring-accent" : "hover:ring-avatar hover:ring-border"
+      }`}
+    >
+      <Avatar account={a} />
+      {a.inboxUnread > 0 && (
+        <span className="tabular absolute -top-1.5 left-1/2 ml-1 rounded-full bg-unread px-1 text-badge font-semibold text-inverse">
+          {countLabel(a.inboxUnread)}
+        </span>
+      )}
+      {a.needsSignin ? (
+        <span
+          data-marker="signin"
+          className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-danger"
+        />
+      ) : a.syncStatus === "retrying" ? (
+        <span
+          data-marker="retrying"
+          className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-text-3"
+        />
+      ) : (
+        syncing && (
+          <span
+            data-marker="syncing"
+            className="sync-fade absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-accent"
+          />
+        )
+      )}
+    </button>
+  );
+}
+
 export function Rail({ accounts }: { accounts: AccountInfo[] }) {
   const { account, cur } = useCurrent();
+  const online = useAppState()?.online ?? true;
   const active = cur?.where.kind === "view" ? cur.where.view.kind : null;
   return (
     <nav className="flex w-rail shrink-0 flex-col items-center pt-1 pb-4">
@@ -71,39 +124,7 @@ export function Rail({ accounts }: { accounts: AccountInfo[] }) {
       <div className="flex-1" />
       <div className="flex flex-col items-center gap-2">
         {accounts.map((a, i) => (
-          <button
-            key={a.id}
-            title={`${a.email} (Ctrl+${i + 1})${status(a)}`}
-            onClick={() => (a.id === account ? openSheet("settings") : switchAccount(a.id))}
-            className={`relative rounded-full p-0.5 ${
-              a.id === account ? "ring-avatar ring-accent" : "hover:ring-avatar hover:ring-border"
-            }`}
-          >
-            <Avatar account={a} />
-            {a.inboxUnread > 0 && (
-              <span className="tabular absolute -top-1.5 left-1/2 ml-1 rounded-full bg-unread px-1 text-badge font-semibold text-inverse">
-                {countLabel(a.inboxUnread)}
-              </span>
-            )}
-            {a.needsSignin ? (
-              <span
-                data-marker="signin"
-                className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-danger"
-              />
-            ) : a.syncStatus === "retrying" ? (
-              <span
-                data-marker="retrying"
-                className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-text-3"
-              />
-            ) : (
-              a.syncStatus === "syncing" && (
-                <span
-                  data-marker="syncing"
-                  className="absolute -right-0.5 -bottom-0.5 h-2 w-2 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
-                />
-              )
-            )}
-          </button>
+          <AccountButton key={a.id} a={a} index={i} active={a.id === account} online={online} />
         ))}
       </div>
     </nav>

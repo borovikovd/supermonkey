@@ -8,6 +8,7 @@ import {
   useAppState,
   useCurrent,
   useCurrentList,
+  useQueuedOps,
   useSplitCounts,
   useSummary,
   useSyncStatus,
@@ -90,9 +91,22 @@ function ViewTitle() {
   return <span className="text-row font-semibold">{viewTitle(where.view, name)}</span>;
 }
 
+function syncLabel(
+  syncStatus: ReturnType<typeof useSyncStatus>,
+  queuedOps: number,
+  online: boolean,
+): string | null {
+  if (syncStatus === "syncing") return "Syncing…";
+  if (online && syncStatus !== "retrying" && syncStatus !== "needsSignin" && queuedOps > 0) {
+    return `Syncing ${queuedOps} ${queuedOps === 1 ? "change" : "changes"}…`;
+  }
+  return null;
+}
+
 export function TopBar() {
   const { account, cur } = useCurrent();
-  const syncing = useSyncStatus(account) === "syncing";
+  const online = useAppState()?.online ?? true;
+  const label = syncLabel(useSyncStatus(account), useQueuedOps(account), online);
   const searchOpen = useChrome((s) => s.search !== null);
   const composing = useComposeState(composerKind) === "screen";
 
@@ -130,10 +144,10 @@ export function TopBar() {
         <>
           <ViewTitle />
           <div className="flex-1" data-tauri-drag-region />
-          {syncing && (
-            <output className="sync-fade flex shrink-0 items-center gap-1.5 text-hint text-text-3">
+          {label !== null && (
+            <output className="sync-fade tabular flex shrink-0 items-center gap-1.5 text-hint text-text-3">
               <span aria-hidden="true" className="size-1.5 rounded-full bg-accent" />
-              Syncing…
+              {label}
             </output>
           )}
           <IconButton command="search">
@@ -141,7 +155,7 @@ export function TopBar() {
           </IconButton>
         </>
       )}
-      {syncing && <div aria-hidden="true" className="loading-bar inset-x-0 bottom-0" />}
+      {label !== null && <div aria-hidden="true" className="loading-bar inset-x-0 bottom-0" />}
     </div>
   );
 }

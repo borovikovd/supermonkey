@@ -427,7 +427,7 @@ test("OFF-06 losing the network during replay leaves the rest queued", async ({ 
   );
   await gmail.offline(true);
   await app.highlight("Person 1", { settle: true });
-  await app.press("e", "e", "e");
+  await app.press("e", "#", "!");
   await expect(app.row("Person 3")).toHaveCount(0);
   await expect(app.highlighted).toContainText("Person 4");
   await app.settle();
@@ -448,6 +448,10 @@ test("OFF-06 losing the network during replay leaves the rest queued", async ({ 
   for (const key of ["p1", "p2", "p3"]) {
     expect(liveMessageHas(a, s.thread(key).threadId, "INBOX"), key).toBe(false);
   }
+  expect(messagesOf(a, s.thread("p2").threadId).every((m) => m.labels.includes("TRASH"))).toBe(
+    true,
+  );
+  expect(messagesOf(a, s.thread("p3").threadId).every((m) => m.labels.includes("SPAM"))).toBe(true);
   const tries = (await gmail.requests("messages.batchModify")).filter((r) => r.seq > since);
   expect(tries.filter((r) => r.answer === "dropped")).toHaveLength(1);
   const done = tries.filter((r) => r.answer === 204 || r.answer === 200).map(modifyBody);
