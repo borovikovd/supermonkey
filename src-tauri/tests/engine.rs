@@ -401,6 +401,10 @@ struct ChaosEnv {
     user: sm_fake_gmail::FakeUser,
     account: AccountId,
     core: Arc<Core>,
+    offline: bool,
+    protected_msg_id: String,
+    drafts: Vec<supermonkey_lib::model::DraftId>,
+    draft_seq: usize,
 }
 
 impl ChaosEnv {
@@ -478,6 +482,7 @@ impl ChaosEnv {
             core.wait_idle(Duration::from_secs(10)).await,
             "initial sync settles"
         );
+        let protected_msg_id = att_added.id.clone();
         Ok((
             Self {
                 dir,
@@ -485,13 +490,18 @@ impl ChaosEnv {
                 user,
                 account,
                 core,
+                offline: false,
+                protected_msg_id,
+                drafts: Vec::new(),
+                draft_seq: 0,
             },
             att_added,
         ))
     }
 
-    async fn settle(&self) {
+    async fn settle(&mut self) {
         self.fake.clear_faults();
+        self.offline = false;
         self.fake.set_offline(false).await;
         self.core.probe_network().await;
         for _ in 0..4 {
@@ -515,13 +525,20 @@ impl ChaosEnv {
             .core
             .read_pool()
             .with(|db| db.thread_sync_states(self.account))?;
-        match rng.pick(7) {
+        match rng.pick(9) {
             0 | 1 if !threads.is_empty() => {
-                let tid = threads[rng.pick(threads.len())].id;
+                let count = 1 + rng.pick(threads.len().min(3));
+                let mut picked = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let tid = threads[rng.pick(threads.len())].id;
+                    if !picked.contains(&tid) {
+                        picked.push(tid);
+                    }
+                }
                 let action = random_thread_action(rng, self.core.clock().now());
                 let _ = self
                     .core
-                    .apply_thread_action(self.account, vec![tid], action)
+                    .apply_thread_action(self.account, picked, action)
                     .await?;
             }
             2 => {
@@ -535,12 +552,152 @@ impl ChaosEnv {
                     let _reopen = self.core.undo(self.account, Some(entry.id)).await?;
                 }
             }
-            3 => self.deliver_remote(step),
-            4 => self.mutate_remote(rng),
-            5 => self.inject_fault(rng),
+            3 => self.step_draft(rng).await?,
+            4 => self.deliver_remote(step),
+            5 => self.mutate_remote(rng),
+            6 => self.inject_fault(rng),
             _ => self.perturb_network_or_restart(rng).await?,
         }
         Ok(())
+    }
+
+    async fn step_draft(&mut self, rng: &mut ChaosRng) -> Result<(), Box<dyn std::error::Error>> {
+        if self.drafts.is_empty() || rng.pick(3) == 0 {
+            self.create_chaos_draft(rng).await
+        } else {
+            self.mutate_chaos_draft(rng).await
+        }
+    }
+
+    async fn create_chaos_draft(
+        &mut self,
+        rng: &mut ChaosRng,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use supermonkey_lib::model::ipc::{DraftFields, DraftSave};
+        use supermonkey_lib::model::{DraftId, DraftKind};
+
+        self.draft_seq += 1;
+        let draft_id = DraftId(format!("chaos-d-{}", self.draft_seq));
+        self.core
+            .save_draft(
+                draft_id.clone(),
+                DraftSave::Create {
+                    account: self.account,
+                    kind: DraftKind::New,
+                    reply_all: false,
+                    thread: None,
+                    target: None,
+                    started_on_latest: false,
+                },
+            )
+            .await?;
+        let fields = DraftFields {
+            from: Some(Addr::named("Ana", "ana@acme.test")),
+            to: vec![Addr::new("bob@x.test")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: format!("Chaos draft {}", self.draft_seq),
+            body_html: format!("<p>Draft body {}</p>", self.draft_seq),
+            attachments: Vec::new(),
+        };
+        let _updated = self
+            .core
+            .save_draft(
+                draft_id.clone(),
+                DraftSave::Update {
+                    fields,
+                    seen_attachments: Vec::new(),
+                },
+            )
+            .await
+            .is_ok();
+        if rng.pick(2) == 0 {
+            let _attached = self
+                .core
+                .add_attachment(
+                    draft_id.clone(),
+                    format!("note-{}.txt", self.draft_seq),
+                    "text/plain".to_owned(),
+                    STANDARD.encode(format!("hello {}", self.draft_seq)),
+                )
+                .await
+                .is_ok();
+        }
+        self.drafts.push(draft_id);
+        Ok(())
+    }
+
+    async fn mutate_chaos_draft(
+        &mut self,
+        rng: &mut ChaosRng,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use supermonkey_lib::model::ipc::{DraftFields, DraftSave};
+
+        let idx = rng.pick(self.drafts.len());
+        let draft_id = self.drafts[idx].clone();
+        match rng.pick(5) {
+            0 => {
+                if let Some(rec) = self.core.read_pool().with(|db| db.draft(&draft_id))? {
+                    let seen = rec.attachments.iter().map(|a| a.id.clone()).collect();
+                    let fields = DraftFields {
+                        from: rec.from,
+                        to: vec![Addr::new("bob@x.test")],
+                        cc: Vec::new(),
+                        bcc: Vec::new(),
+                        subject: format!("Edited {}", rng.next_u64() % 1000),
+                        body_html: format!("<p>Edited {}</p>", rng.next_u64() % 1000),
+                        attachments: Vec::new(),
+                    };
+                    let _updated = self
+                        .core
+                        .save_draft(
+                            draft_id,
+                            DraftSave::Update {
+                                fields,
+                                seen_attachments: seen,
+                            },
+                        )
+                        .await
+                        .is_ok();
+                }
+            }
+            1 => {
+                let _sent = self.core.send_draft(draft_id).await.is_ok();
+                self.drafts.remove(idx);
+                if rng.pick(2) == 0 {
+                    let now = self.core.clock().advance(12_000);
+                    assert!(now.0 > 0);
+                }
+            }
+            2 => {
+                let _discarded = self.core.discard_draft(draft_id).await.is_ok();
+                self.drafts.remove(idx);
+            }
+            3 => {
+                let _closed = self.core.close_composer(draft_id).await.is_ok();
+            }
+            _ => self.mutate_remote_draft(rng),
+        }
+        Ok(())
+    }
+
+    fn mutate_remote_draft(&self, rng: &mut ChaosRng) {
+        let remote_drafts = self.user.drafts();
+        if let Some(d) = remote_drafts.get(rng.pick(remote_drafts.len().max(1))) {
+            if rng.pick(2) == 0 {
+                let _deleted = self.user.delete_draft(&d.id);
+            } else {
+                let edited = sm_fake_gmail::NewMessage::inbox(
+                    "ana@acme.test",
+                    "Remote edited draft",
+                    "Edited on Gmail.",
+                );
+                let _updated = self.user.update_draft(&d.id, edited).is_some();
+            }
+            self.core.poll_all();
+        }
     }
 
     fn deliver_remote(&self, step: usize) {
@@ -555,26 +712,46 @@ impl ChaosEnv {
     }
 
     fn mutate_remote(&self, rng: &mut ChaosRng) {
-        let remote = self.user.messages();
-        if let Some(m) = remote
-            .iter()
-            .find(|m| !m.label_ids.iter().any(|l| l == "DRAFT"))
-        {
-            let add = if rng.pick(2) == 0 {
-                ["STARRED"]
-            } else {
-                ["UNREAD"]
-            };
-            let empty: &[&str] = &[];
-            assert!(
-                self.user.modify_labels(&m.id, &add, empty),
-                "remote label modification applies to existing fake message"
-            );
-            if rng.pick(3) == 0 {
-                self.user.expire_history();
-            }
-            self.core.poll_all();
+        let remote: Vec<sm_fake_gmail::FakeMessage> = self
+            .user
+            .messages()
+            .into_iter()
+            .filter(|m| !m.label_ids.iter().any(|l| l == "DRAFT"))
+            .collect();
+        if remote.is_empty() {
+            return;
         }
+        let m = &remote[rng.pick(remote.len())];
+        let empty: &[&str] = &[];
+        match rng.pick(5) {
+            0 => {
+                let label = if rng.pick(2) == 0 {
+                    "STARRED"
+                } else {
+                    "UNREAD"
+                };
+                assert!(self.user.modify_labels(&m.id, &[label], empty));
+            }
+            1 => {
+                let label = if rng.pick(2) == 0 { "STARRED" } else { "INBOX" };
+                assert!(self.user.modify_labels(&m.id, empty, &[label]));
+            }
+            2 => {
+                assert!(self.user.modify_labels(&m.id, &["TRASH"], &["INBOX"]));
+            }
+            3 => {
+                assert!(self.user.modify_labels(&m.id, &["SPAM"], &["INBOX"]));
+            }
+            _ => {
+                if m.id != self.protected_msg_id {
+                    assert!(self.user.delete_message(&m.id));
+                }
+            }
+        }
+        if rng.pick(3) == 0 {
+            self.user.expire_history();
+        }
+        self.core.poll_all();
     }
 
     fn inject_fault(&self, rng: &mut ChaosRng) {
@@ -583,16 +760,28 @@ impl ChaosEnv {
             "history.list",
             "messages.batchModify",
             "drafts.list",
+            "drafts.create",
+            "drafts.update",
+            "drafts.delete",
+            "drafts.send",
         ];
         let api = apis[rng.pick(apis.len())];
-        let fault_id = self.fake.inject(
-            sm_fake_gmail::Matcher::api(api).once(),
-            sm_fake_gmail::Fault::Status {
+        let fault = match rng.pick(3) {
+            0 => sm_fake_gmail::Fault::Status {
                 status: 503,
                 reason: "backendError".to_owned(),
                 retry_after_secs: None,
             },
-        );
+            1 => sm_fake_gmail::Fault::Status {
+                status: 429,
+                reason: "rateLimitExceeded".to_owned(),
+                retry_after_secs: Some(1),
+            },
+            _ => sm_fake_gmail::Fault::NoResponse,
+        };
+        let fault_id = self
+            .fake
+            .inject(sm_fake_gmail::Matcher::api(api).once(), fault);
         assert!(fault_id > 0, "injected fault gets a positive id");
         self.core.poll_all();
     }
@@ -603,9 +792,8 @@ impl ChaosEnv {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = self.core.clock().advance(60_000);
         if rng.pick(2) == 0 {
-            self.fake.set_offline(true).await;
-            self.core.probe_network().await;
-            self.fake.set_offline(false).await;
+            self.offline = !self.offline;
+            self.fake.set_offline(self.offline).await;
             self.core.probe_network().await;
         } else {
             let stopped = tokio::time::timeout(Duration::from_secs(5), self.core.stop()).await;
@@ -635,7 +823,9 @@ impl ChaosEnv {
 
         let mut by_thread: std::collections::HashMap<String, Vec<sm_fake_gmail::FakeMessage>> =
             std::collections::HashMap::new();
+        let mut all_remote_threads = std::collections::HashSet::new();
         for msg in self.user.messages() {
+            all_remote_threads.insert(msg.thread_id.clone());
             if !msg.label_ids.iter().any(|l| l == "DRAFT") {
                 by_thread
                     .entry(msg.thread_id.clone())
@@ -643,8 +833,29 @@ impl ChaosEnv {
                     .push(msg);
             }
         }
-        for (gtid, msgs) in by_thread {
-            self.assert_thread_converged(&gtid, &msgs)?;
+        for (gtid, msgs) in &by_thread {
+            self.assert_thread_converged(gtid, msgs)?;
+        }
+
+        // Reverse check: no ghost local threads deleted from Gmail and no expired snoozes.
+        let local_threads = self
+            .core
+            .read_pool()
+            .with(|db| db.thread_sync_states(self.account))?;
+        for local in local_threads {
+            assert!(
+                all_remote_threads.contains(local.gmail_id.as_str()),
+                "ghost local thread {} remains after remote deletion",
+                local.gmail_id.as_str()
+            );
+            let row = self.core.read_pool().with(|db| db.thread_row(local.id))?;
+            if let Some(row) = row {
+                assert!(
+                    row.snooze_until.is_none(),
+                    "expired snooze remained on thread {} after settle",
+                    local.gmail_id.as_str()
+                );
+            }
         }
         Ok(())
     }
@@ -655,31 +866,6 @@ impl ChaosEnv {
         msgs: &[sm_fake_gmail::FakeMessage],
     ) -> Result<(), StoreError> {
         use supermonkey_lib::model::GmailThreadId;
-
-        let live: Vec<&sm_fake_gmail::FakeMessage> = msgs
-            .iter()
-            .filter(|m| !m.label_ids.iter().any(|l| l == "TRASH" || l == "SPAM"))
-            .collect();
-        let has_live = !live.is_empty();
-        let expected_inbox = has_live
-            && live
-                .iter()
-                .any(|m| m.label_ids.iter().any(|l| l == "INBOX"));
-        let expected_trash = msgs
-            .iter()
-            .any(|m| m.label_ids.iter().any(|l| l == "TRASH"));
-        let counted: Vec<&sm_fake_gmail::FakeMessage> = if has_live {
-            live
-        } else {
-            msgs.iter().collect()
-        };
-        let expected_unread = counted
-            .iter()
-            .any(|m| m.label_ids.iter().any(|l| l == "UNREAD"));
-        let expected_starred = has_live
-            && counted
-                .iter()
-                .any(|m| m.label_ids.iter().any(|l| l == "STARRED"));
 
         let row = self.core.read_pool().with(|db| {
             let tid = db.thread_by_gmail(self.account, &GmailThreadId(gtid.to_owned()))?;
@@ -692,32 +878,22 @@ impl ChaosEnv {
             .iter()
             .map(|m| (m.id.as_str(), m.label_ids.as_slice()))
             .collect();
-        assert!(
-            row.is_some(),
-            "thread {gtid} missing locally after convergence (msgs={labels_summary:?}, acct_history={:?}, acct_connected={:?})",
-            acct_row.as_ref().and_then(|a| a.history_id),
-            acct_row.as_ref().map(|a| a.connected),
-        );
+        if thread_in_sync_scope(msgs) {
+            assert!(
+                row.is_some(),
+                "in-scope thread {gtid} missing locally after convergence (msgs={labels_summary:?}, acct_history={:?}, acct_connected={:?})",
+                acct_row.as_ref().and_then(|a| a.history_id),
+                acct_row.as_ref().map(|a| a.connected),
+            );
+        }
         if let Some(row) = row {
-            assert_eq!(row.has_live, has_live, "has_live converged for {gtid}");
-            assert_eq!(row.in_inbox, expected_inbox, "inbox converged for {gtid}");
-            assert_eq!(
-                row.labels.contains(&SystemLabel::Trash.label_id()),
-                expected_trash,
-                "trash converged for {gtid}"
-            );
-            assert_eq!(row.unread, expected_unread, "unread converged for {gtid}");
-            assert_eq!(
-                row.labels.contains(&SystemLabel::Starred.label_id()),
-                expected_starred,
-                "starred converged for {gtid}"
-            );
+            assert_thread_flags_match(gtid, msgs, &row);
         }
         Ok(())
     }
 
     async fn exercise_draft_and_metadata(
-        &self,
+        &mut self,
         seed: u64,
         att_added: &sm_fake_gmail::AddedMessage,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -789,8 +965,68 @@ impl ChaosEnv {
     }
 }
 
+fn thread_in_sync_scope(msgs: &[sm_fake_gmail::FakeMessage]) -> bool {
+    msgs.iter().any(|m| {
+        let is_live = !m.label_ids.iter().any(|l| l == "TRASH" || l == "SPAM");
+        is_live
+            && m.label_ids
+                .iter()
+                .any(|l| matches!(l.as_str(), "INBOX" | "STARRED" | "SENT"))
+    })
+}
+
+fn assert_thread_flags_match(
+    gtid: &str,
+    msgs: &[sm_fake_gmail::FakeMessage],
+    row: &supermonkey_lib::db::ThreadRow,
+) {
+    let live: Vec<&sm_fake_gmail::FakeMessage> = msgs
+        .iter()
+        .filter(|m| !m.label_ids.iter().any(|l| l == "TRASH" || l == "SPAM"))
+        .collect();
+    let has_live = !live.is_empty();
+    let expected_inbox = has_live
+        && live
+            .iter()
+            .any(|m| m.label_ids.iter().any(|l| l == "INBOX"));
+    let expected_trash = msgs
+        .iter()
+        .any(|m| m.label_ids.iter().any(|l| l == "TRASH"));
+    let expected_spam = msgs.iter().any(|m| m.label_ids.iter().any(|l| l == "SPAM"));
+    let counted: Vec<&sm_fake_gmail::FakeMessage> = if has_live {
+        live
+    } else {
+        msgs.iter().collect()
+    };
+    let expected_unread = counted
+        .iter()
+        .any(|m| m.label_ids.iter().any(|l| l == "UNREAD"));
+    let expected_starred = has_live
+        && counted
+            .iter()
+            .any(|m| m.label_ids.iter().any(|l| l == "STARRED"));
+    assert_eq!(row.has_live, has_live, "has_live converged for {gtid}");
+    assert_eq!(row.in_inbox, expected_inbox, "inbox converged for {gtid}");
+    assert_eq!(
+        row.labels.contains(&SystemLabel::Trash.label_id()),
+        expected_trash,
+        "trash converged for {gtid}"
+    );
+    assert_eq!(
+        row.labels.contains(&SystemLabel::Spam.label_id()),
+        expected_spam,
+        "spam converged for {gtid}"
+    );
+    assert_eq!(row.unread, expected_unread, "unread converged for {gtid}");
+    assert_eq!(
+        row.labels.contains(&SystemLabel::Starred.label_id()),
+        expected_starred,
+        "starred converged for {gtid}"
+    );
+}
+
 fn random_thread_action(rng: &mut ChaosRng, now: Millis) -> ThreadAction {
-    match rng.pick(8) {
+    match rng.pick(9) {
         0 => ThreadAction::MarkDone,
         1 => ThreadAction::ReturnToInbox,
         2 => ThreadAction::Star,
@@ -798,6 +1034,7 @@ fn random_thread_action(rng: &mut ChaosRng, now: Millis) -> ThreadAction {
         4 => ThreadAction::MarkRead,
         5 => ThreadAction::MarkUnread,
         6 => ThreadAction::Trash,
+        7 => ThreadAction::Spam,
         _ => ThreadAction::Snooze(Millis(now.0 + 3_600_000)),
     }
 }
@@ -820,7 +1057,7 @@ async fn stateful_chaos_converges_local_state_to_gmail_and_cleans_up() {
     for seed in [0xA11C_E001_u64, 0xB0B0_0002, 0xCA05_0003] {
         let mut rng = ChaosRng(seed);
         let (mut env, att_added) = ChaosEnv::seed().await.unwrap();
-        for step in 0..16 {
+        for step in 0..24 {
             env.run_step(&mut rng, step).await.unwrap();
         }
         env.exercise_draft_and_metadata(seed, &att_added)

@@ -434,6 +434,182 @@ fn parsers_and_sanitizer_never_panic_on_3000_seeded_inputs() {
     }
 }
 
+const HTML_FUZZ_TOKENS: &[&str] = &[
+    "<style>",
+    "</style>",
+    "<script>",
+    "</script>",
+    "<iframe src=\"https://evil.test\">",
+    "<form action=\"https://evil.test\">",
+    "<base href=\"https://evil.test/\">",
+    "<svg onload=alert(1)>",
+    "<math>",
+    "<img src=\"cid:good\">",
+    "<img src=\"cid:svg\">",
+    "<img src=\"cid:breakout\">",
+    "<a href=\"javascript:alert(1)\">x</a>",
+    "<a href=\"vbscript:msgbox(1)\">x</a>",
+    "<div style=\"background:url(javascript:css_bad_url)\">",
+    "<div style=\"width:expression(css_bad_expr)\">",
+    "<div onclick=\"alert(1)\" onerror=alert(1)>",
+    "<!--",
+    "-->",
+    "p { color: red; }",
+    "\"'",
+    "<>",
+    "\0",
+];
+
+const CSS_FUZZ_TOKENS: &[&str] = &[
+    "@import url(\"https://import-leak.test/i.css\");",
+    "@\\69mport \"https://import-leak.test/e.css\";",
+    "background:url(javascript:css_bad_url);",
+    "background:\\75rl(javascript:css_bad_url);",
+    "background:src(\"data:image/svg+xml,css_bad_url\");",
+    "background:image-set(url(javascript:css_bad_url) 1x);",
+    "background:-webkit-image-set(\"data:image/svg+xml,css_bad_url\" 1x);",
+    "width:expression(css_bad_expr);",
+    "/*comment*/",
+    "p { color: red; }",
+    "a { ",
+    " }",
+    "(",
+    ")",
+    ";",
+];
+
+#[test]
+fn sanitizer_fuzzer_enforces_security_invariants_on_html_css_and_cids() {
+    let mut cids = CidImages::new();
+    cids.insert("good", "image/png".to_owned(), vec![0x89, b'P', b'N', b'G']);
+    cids.insert(
+        "svg",
+        "image/svg+xml".to_owned(),
+        b"<svg onload=alert(1)>".to_vec(),
+    );
+    cids.insert(
+        "breakout",
+        "image/png\"><script>alert(1)</script><img src=\"".to_owned(),
+        vec![1, 2, 3],
+    );
+
+    let mut seed: u64 = 0x5EC0_F022_C1D0_9999;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for _ in 0..1_500 {
+        let count = 1 + usize::try_from(next_u64() % 10).unwrap_or(0);
+        let mut html = String::new();
+        for _ in 0..count {
+            let idx =
+                usize::try_from(next_u64() % u64::try_from(HTML_FUZZ_TOKENS.len()).unwrap_or(1))
+                    .unwrap_or(0);
+            html.push_str(HTML_FUZZ_TOKENS[idx]);
+        }
+        let clean = sanitize_html(&html, &cids);
+        assert_sanitized_html_safe(&html, &clean);
+    }
+
+    for _ in 0..1_500 {
+        let count = 1 + usize::try_from(next_u64() % 8).unwrap_or(0);
+        let mut css = String::new();
+        for _ in 0..count {
+            let idx =
+                usize::try_from(next_u64() % u64::try_from(CSS_FUZZ_TOKENS.len()).unwrap_or(1))
+                    .unwrap_or(0);
+            css.push_str(CSS_FUZZ_TOKENS[idx]);
+        }
+        let wrapped =
+            format!("<style>{css}</style><img src=\"cid:svg\"><img src=\"cid:breakout\">");
+        let clean = sanitize_html(&wrapped, &cids);
+        assert_sanitized_html_safe(&wrapped, &clean);
+        assert_sanitized_style_blocks_safe(&wrapped, &clean);
+    }
+}
+
+fn assert_sanitized_html_safe(input: &str, clean: &str) {
+    let lower = clean.to_ascii_lowercase();
+    let mut html_outside_style = String::with_capacity(lower.len());
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find("<style") {
+        html_outside_style.push_str(&rest[..start]);
+        let after_tag = &rest[start..];
+        let Some(gt) = after_tag.find('>') else {
+            html_outside_style.push_str(after_tag);
+            rest = "";
+            break;
+        };
+        let body = &after_tag[gt + 1..];
+        let (css, tail) = match body.find("</style>") {
+            Some(end) => (&body[..end], &body[end + 8..]),
+            None => (body, ""),
+        };
+        assert!(
+            !css.contains('<'),
+            "sanitized <style> contained unescaped '<'\ninput: {input:?}\noutput: {clean:?}"
+        );
+        rest = tail;
+    }
+    html_outside_style.push_str(rest);
+
+    for forbidden in [
+        "<script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<form",
+        "<base",
+        "<svg",
+        "<math",
+        "javascript:",
+        "vbscript:",
+        "data:image/svg",
+        "data:text/html",
+        "onclick=",
+        "onerror=",
+        "onload=",
+        "css_bad_url",
+        "css_bad_expr",
+    ] {
+        assert!(
+            !html_outside_style.contains(forbidden),
+            "sanitized HTML leaked {forbidden:?}\ninput: {input:?}\noutput: {clean:?}"
+        );
+    }
+}
+
+fn assert_sanitized_style_blocks_safe(input: &str, clean: &str) {
+    let lower = clean.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find("<style") {
+        let after_tag = &rest[start..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let body = &after_tag[gt + 1..];
+        let (css, tail) = match body.find("</style>") {
+            Some(end) => (&body[..end], &body[end + 8..]),
+            None => (body, ""),
+        };
+        for forbidden_css in [
+            "expression(",
+            "css_bad_url",
+            "css_bad_expr",
+            "import-leak.test",
+        ] {
+            assert!(
+                !css.contains(forbidden_css),
+                "sanitized <style> leaked {forbidden_css:?}\ninput: {input:?}\noutput: {clean:?}"
+            );
+        }
+        rest = tail;
+    }
+}
+
 #[test]
 fn only_a_quote_that_ends_the_message_is_folded_away() {
     let attribution = r#"<div class="moz-cite-prefix">On 02/11/26 09:00, Ana wrote:<br></div>"#;
